@@ -1,0 +1,66 @@
+[
+  {
+    "id": "F1",
+    "severity": "critical",
+    "file": "mods/duelcore/42.21/media/lua/server/DuelCore.lua",
+    "line": 992,
+    "summary": "The in-world hold claims four levers but three are inert on 42.22.2, so a held player is still detected, shoved and killed.",
+    "evidence": "Match 3360255b (29/11/2026): hold_applied at +206 s with calls=[setInvulnerable,setZombiesDontAttack,setInvisible,setIgnoreMovement], moved_tiles 0.0; hold_leaked 0.36/0.79/1.18 tiles at +320.8 s; damage_taken {hp:0, attacker:zombie, damage:100, source:health, x:10722,y:10631} at +326.3 s; service log 'camp A mort avant le debut du match' at 20:49:34."
+  },
+  {
+    "id": "F2",
+    "severity": "critical",
+    "file": "zombie/characters/IsoGameCharacter.class (projectzomboid.jar 42.22.2)",
+    "line": 0,
+    "summary": "setInvisible(boolean) and setZombiesDontAttack(boolean) are capability-gated and refuse silently: without the capability they set the cheat flag to false and return without throwing.",
+    "evidence": "javap -p -c IsoGameCharacter: setInvisible starts with Role.hasCapability(this, Capability.ToggleInvisibleHimself); if absent -> getCheats().set(CheatType.INVISIBLE,false); return. Same shape for setZombiesDontAttack with Capability.UseZombieDontAttackCheat. Role 'user' in ~/Zomboid/db/duelA.db has no capability at all ('Have no capabilities', defaultForNewUser=2). pcall therefore succeeds and hold_applied calls are not proof."
+  },
+  {
+    "id": "F3",
+    "severity": "high",
+    "file": "zombie/characters/IsoZombie.class (projectzomboid.jar 42.22.2)",
+    "line": 1680,
+    "summary": "Even when granted, two of the levers have no live reader: isZombiesDontAttack is read only by the private IsoZombie.getShouldAttack() which has no call site, and no zombie AI reads isInvisible.",
+    "evidence": "grep over every class of the jar: 'getShouldAttack' appears only in IsoZombie (declaration) and as a doc string; no invokevirtual anywhere. isInvisible readers: ExtraInfoPacket, GameServer, CombatManager, WorldMap, radio, UI, AnimalAttackState, PlayerSitOnFurnitureState, PlayerDataRequestPacket, ParameterOverlapFoliageType - none of the human-zombie states."
+  },
+  {
+    "id": "F4",
+    "severity": "critical",
+    "file": "zombie/network/fields/hit/Bite.class (projectzomboid.jar 42.22.2)",
+    "line": 191,
+    "summary": "God mode does not cover a bite: the bite never goes through CombatManager, and a drag-down calls IsoGameCharacter.Kill() directly.",
+    "evidence": "ZombieHitPlayerPacket.process -> Bite.process(zombie, character) -> BodyDamage.AddRandomDamageFromZombie(zombie, type, damage) -> if character.isDeathDragDown() then IsoGameCharacter.Kill(zombie). setInvulnerable(true) only feeds CheatType.GOD_MODE, read by CombatManager.applyDamage(character|BodyPart, ...) - a path the bite does not take. AddRandomDamageFromZombie has no invulnerable check either."
+  },
+  {
+    "id": "F5",
+    "severity": "high",
+    "file": "mods/duelcore/42.21/media/lua/server/DuelCore.lua",
+    "line": 924,
+    "summary": "GameTime:setMultiplier(0.0001) freezes the clock only, not the world: zombie AI and movement run on real ticks.",
+    "evidence": "Beats kept age: 2 for the whole hold (multiplier applied) while the held guest was bitten 120 s after connecting. PauseEmpty=true cannot help: it pauses an EMPTY server, and the first player connecting makes it non-empty."
+  },
+  {
+    "id": "F6",
+    "severity": "high",
+    "file": "service/engine.py",
+    "line": 1224,
+    "summary": "The referee's hold protocol (hold_time / release_time / hold_command, drift suspension) exists only to keep one player from playing alone - the failure it is meant to prevent, and it cannot prevent it.",
+    "evidence": "engine.py:176-180 HOLD_KIND/RELEASE_KIND/HOLD_RECORD; _hold_commands_to (1224); _suspend_drift (1428); lobby text 'Start not frozen' when a lever is missing; mod atoms hold_applied/hold_leaked; client lock in DuelHud.lua (hold channel, HOLD_STALE_MS 30 s)."
+  },
+  {
+    "id": "F7",
+    "severity": "info",
+    "file": "service/servers.py",
+    "line": 760,
+    "summary": "PauseEmpty=true ships in the generated ini and the old deadlock is gone: caps are now published from Events.OnServerStarted (plus an OnTickEvenPaused listener).",
+    "evidence": "servers.py:760 writes runtime managed_ini PauseEmpty; DuelCore.lua:1689-1708 registers Events.OnServerStarted and OnTickEvenPaused; the 29/11 real match reached 'contract' 19 s after start with PauseEmpty=true."
+  },
+  {
+    "id": "F8",
+    "severity": "info",
+    "file": "service/guest_launcher.py",
+    "line": 95,
+    "summary": "The guest launcher is a batch+PowerShell polyglot with a marker line and already talks HTTP to the host share server, so a readiness wait needs no new dependency.",
+    "evidence": "JOIN_MARK '::PZDUEL-JOIN <host> <port> <password>' (line 71); _BATCH_RUN bootstraps PowerShell with -ExecutionPolicy Bypass and reads its own lines (line 95); build_launcher (487); launcher_code = sha256 prefix (482). The .bat is served from memory by ShareServer at /<token>/pz-duel-join.bat (share.py:143-155) only while the lobby is open."
+  }
+]
