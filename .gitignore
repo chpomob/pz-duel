@@ -16,3 +16,5 @@ docs/campaigns/**/campaign.log
 /docs/campaigns/phase3/plan-run/
 /docs/campaigns/phase4/spec-run/
 /docs/campaigns/phase4/spec-run.log
+/docs/campaigns/phase4/plan-run*
+/docs/campaigns/phase4/plan-run*.log
