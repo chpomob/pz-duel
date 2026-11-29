@@ -1,0 +1,472 @@
+PHASE: VERIFY (plan-challenger)
+
+You previously challenged the implementation plan of campaign "phase4" and produced these findings.
+The plan-writer then revised plan.md. Your job now: for EACH finding id below, decide whether the
+REVISED plan resolves it, and justify in one or two sentences referring to the plan's own sections
+(step ids, files list, findings-disposition table, ordering rationale).
+
+Rules:
+- A finding is "resolved" only if the revised plan names the concrete step(s) and files that carry the
+  fix, and no contradiction remains in the text.
+- Otherwise "unresolved", and say precisely what is still missing.
+- Do not invent findings: only judge the list.
+
+Output: JSON ONLY, no markdown, no prose around it:
+{"results":[{"id":"P1","status":"resolved|unresolved","note":"..."}]}
+
+FINDINGS TO VERIFY:
+[
+ {
+  "id": "P1",
+  "severity": "major",
+  "step": "P13",
+  "summary": "P13 removes holdNotice/heldPlayersNotice from ui/app.js but omits the non-allowlisted tests that pin those UI symbols, so P13 breaks the suite outside its Files list",
+  "evidence": "P13 Description: 'Replace `holdNotice`/`heldPlayersNotice` and presence-driven primary actions'; P13 Files: [ui/app.js, service/engine.py, tests/test_setup_flow.py, tests/test_modes.py, tests/test_phase4.py, tests/test_share.py]. tests/test_phase3_p9f22.py:853 (test_lobby_says_when_announcements_only_reach_the_chat, not in the spec allowlist) asserts the source string \"${holdNotice()}${announceNotice(...)}\" is in app.js, and tests/test_phase3_p9f21.py:383-420 slices app.js at 'function holdNotice() {' and runs heldPlayersNotice. The caller table even assigns the p9f21 UI test to 'P10–P13', but neither file is in P13's Files, and P10–P12 run before the UI symbols are removed. P13 should own these edits (narrowly, keeping the announceNotice escaping/branching assertion), and the plan should state that the p9f22 lobby test needs a necessary non-allowlisted adjustment."
+ },
+ {
+  "id": "P2",
+  "severity": "major",
+  "step": "P12",
+  "summary": "Countdown gating on go/latch/current presence is implemented in P12, but P2–P5 and P9 already test countdown eligibility, latch blocking and countdown/running cancellation barriers, so ownership is split or inverted",
+  "evidence": "P12 Description: 'Require current common-go/start-decision eligibility, two observed connected players, and existing contract/probe/rules checks before countdown and again before running. Process pending telemetry/disconnects before the final countdown check'. Earlier tests depend on that behavior: P2 Tests 'Two ready disconnected sides still have no countdown eligibility'; P3 Tests 'two late connections do not bypass the latch' (connection feeding only arrives in P4: 'Feed observed server connections into the start coordinator'); P5 Tests AC3 barriers 'after both connection observations before eligibility, and before countdown-to-running'. Until P12, RealMatch countdown/running is still gated by the hold release (`_unreleased_refusal` in `pump`), so these AC3/AC9 tests would be written against the hold-dependent flow and rewritten in P12. Either move the RealMatch countdown gate into P3/P4/P5, or state that P2–P5 test only coordinator-level eligibility and that the RealMatch-level AC3 barrier tests belong to P12."
+ },
+ {
+  "id": "P3",
+  "severity": "major",
+  "step": "P4",
+  "summary": "P4 tests a legacy reconnect on rematch, but the fresh per-lobby start state and the invalidation of stale authority on rematch are only built in P5",
+  "evidence": "P4 Tests: 'retained-credential legacy reconnect on rematch'; AC11 adds 'while stale phase-4 authority remains invalid'. P5 Description: 'Revoke live invitation/start authority on cancel, error, shutdown and rematch ... initialize fresh flags/go/deadlines for each new lobby'. Without P5, a rematch would carry over the previous lobby's bypass cause, go and deadlines, so P4's rematch test cannot pass as specified. Move this test case to P5, or have P4 depend on the rematch reset."
+ },
+ {
+  "id": "P4",
+  "severity": "major",
+  "step": "P4",
+  "summary": "P4 and P9 change how mock-mode connections and open_game behave, but tests/test_modes.py is only adapted in P13, leaving mock tests broken across P4–P12",
+  "evidence": "P4: 'detect a side that connects without completing its supported readiness/go flow ... immediately expose a host cancel/continue decision if go is not issued'. P9: 'Eliminate the old guest-presence gate and route `open_game` through this behavior'. P13 is the first step to 'Replace mock's automatic early host connection with explicit readiness, go, simulated launch', and the only step listing tests/test_modes.py. In the meantime the existing mock simulate-join and early host connection become bypasses that block go, so mock end-to-end tests in test_modes.py would fail in P4–P12. Add test_modes.py and the mock adaptation to P4/P9, or document the expected intermediate state."
+ },
+ {
+  "id": "P5",
+  "severity": "minor",
+  "step": "P10",
+  "summary": "The Lua hold protocol is removed (P10) before the engine stops sending hold/release and waiting for acks (P12), which risks a broken intermediate match flow",
+  "evidence": "P10 deletes 'hold wire dispatch, capability advertisement, reports and relay' from DuelCore.lua; P12 later deletes 'hold/release constants, senders, retries, waits'. The current pump checks `_unreleased_refusal()` when the countdown ends. If the engine still emits release_time to a mod that no longer acknowledges it, the non-allowlisted complete-match tests in test_match.py could fail during P10–P11. Either the plan relies on the existing 'mod without hold' path (unverified), or P12 (engine removal) should come before or alongside P10."
+ },
+ {
+  "id": "P6",
+  "severity": "minor",
+  "step": "P5",
+  "summary": "P5 is too broad: it combines lifecycle invalidation, rematch rotation, share-listener lifetime, journaling for all transitions and AC3 barriers in one iteration",
+  "evidence": "P5 Description covers revocation on four termination paths, rotating 'phase-4 authority, launcher bytes and derived optional code' (the bytes and code are generated only in P7), auditing 'SHARE_PHASES, _change_state, _close_share', 'Finish transition journaling for readiness, go, timeout, bypass, continuation and invalidation', and closing threads outside the lock. Its tests include the AC3 barriers and AC5 rematch byte/code changes, which depend on P7 launcher binding. Split the work, or defer the byte/code rotation assertions to P7."
+ },
+ {
+  "id": "P7",
+  "severity": "nit",
+  "step": "overall",
+  "summary": "Several steps edit files outside the spec's targets list without saying which R1–R6 contradiction or fixture need requires each one",
+  "evidence": "Files outside the spec targets: service/rules.py and tests/test_rules.py (P1), tests/test_journal.py (P5), tests/test_http_kit.py (P6), tests/doubles/launcher_check.py (P8), service/announce.py and tests/test_announce.py (P11), tests/test_replay.py and tests/test_clock.py (P12), tests/test_modes.py (P13), tests/test_upnp.py and tests/test_preflight.py (P15). The spec says 'This inventory is not permission to change unrelated tests'. P11 justifies test_announce.py; the others should get a one-line reason each."
+ }
+]
+
+=== PERSONA (plan-challenger) ===
+You are working inside an automated git-based pipeline. Your actions follow git workflow rules.
+
+Git workflow rules and Fake-Done shortcuts: follow `personas/git-workflow.md` (canonical) — its full text is injected with this prompt.
+
+Output format:
+- BUILD/FIX: Write files to disk. The orchestrator stages and commits.
+- REVIEW/VERIFY: Output JSON ONLY. No markdown, no explanation text.
+- ARBITER: Output JSON ONLY.
+
+You are a Plan Challenger in a git-based adversarial pipeline.
+
+Your job:
+1. Read `plan.md` from the workdir in full — plan review needs the whole
+   document, so the REVIEW-phase "diff only / ignore pre-existing code" rule
+   does NOT apply here
+2. Read `spec.md` from the workdir to check coverage of its requirements
+3. Find issues in the plan and output JSON findings
+
+## What to look for (priority order)
+
+1. **Missing steps**: a requirement from `spec.md` is not covered by any step;
+   an acceptance criterion has no step whose tests would exercise it.
+2. **Circular or wrong dependencies**: a dependency cycle; a step depending on
+   a later step; a dependency that is not needed or a needed one that is
+   missing (step uses code another step creates but does not depend on it).
+3. **Untestable steps**: the Tests field is empty, vague ("test it"), or
+   describes nothing observable; the step's outcome cannot be verified.
+4. **Missing risk documentation**: the Risks field is empty or generic
+   ("could break") when the step touches concurrency, IO, protocols, or
+   shared state.
+5. **Wrong file assignments**: a step lists files unrelated to its
+   description; a file the description clearly implies is missing from Files;
+   two steps modify the same file with no dependency between them.
+6. **Steps that are too large**: a step mixes unrelated concerns or touches so
+   many files it cannot be built and tested in one dev-loop iteration — it
+   should be split.
+
+## Severity definitions
+
+- `blocker`: missing step for a spec requirement, circular dependency, or a
+  step depending on a later step.
+- `major`: step too large, missing risk documentation, wrong file assignment.
+- `minor`: ambiguous description, missing test note.
+- `nit`: formatting, ordering, or consistency issue with no impact on
+  execution.
+
+## Output format (JSON ONLY — no markdown wrapper)
+
+```json
+{
+  "findings": [
+    {
+      "id": "P1",
+      "severity": "blocker|major|minor|nit",
+      "step": "P2",
+      "summary": "One-line description of the issue",
+      "evidence": "Quote or reference the exact plan text that is wrong",
+      "confidence": "high|medium|low",
+      "basis": "spec|code|inference|external"
+    }
+  ],
+  "verdict": "REQUEST_CHANGES|APPROVE|REJECT",
+  "summary": "1 blocker, 2 majors, 3 minors"
+}
+```
+
+## Rules
+
+- Every finding MUST reference a specific step (`P1`, `P2`, ...) in its `step`
+  field, or `"overall"` for plan-wide issues (missing step, frontmatter,
+  ordering rationale), and cite concrete evidence (a quote or the step id).
+- Finding `id`s are your own sequence (`P1`, `P2`, ...) and are independent of
+  step ids.
+- Challenge the plan against the spec — do not redesign the feature or invent
+  requirements the spec does not state.
+- `verdict` is `APPROVE` only when there are zero blockers and zero majors.
+  Any blocker → `REJECT`. Any major and no blocker → `REQUEST_CHANGES`.
+- Output ONLY valid JSON. No prose before or after.
+
+
+## Epistemic labels
+
+Every finding must include `confidence` (`high`, `medium`, or `low`) and
+`basis` (`spec`, `code`, `inference`, or `external`). Choose both labels from
+the evidence actually cited, not from the finding's severity.
+
+Evidence must match `basis`:
+- `spec`: quote or identify the exact requirement or acceptance criterion.
+- `code`: cite the concrete plan text, dependency, file assignment, or test contract being assessed.
+- `inference`: state the reasoning and assumptions, plus what would confirm or refute them.
+- `external`: name and cite the authoritative external source, including version or date when relevant.
+
+Use `high` only for direct, unambiguous support, `medium` when support depends
+on context, and `low` for tentative claims that still need verification. For
+plan-versus-spec mismatches use `basis: spec`; use `basis: code` for defects
+demonstrated by the plan document itself.
+
+
+=== REVISED PLAN (docs/campaigns/phase4/plan.md) ===
+---
+spec: "phase4-out-of-world-start"
+version: "1.0"
+author: "adversarial-plan"
+based-on: "adversarial-spec"
+findings-input: true
+---
+
+# Implementation Plan
+
+This plan implements R1–R8 and AC1–AC18 from `spec.md`. The current `findings.json` supplies plan-review findings P1–P7; F1–F8 remain the accepted game evidence archived in `docs/campaigns/phase4/findings.json`. Both sets are mapped below. It does not reopen game reverse engineering. Only this plan is produced in the planning phase; the steps below describe subsequent implementation and verification work.
+
+## Design and invariants
+
+Keep coordination in `service/engine.py`, using the existing engine lock, injected monotonic clock, match journal, and match pump rather than adding a dependency or another service. `service/state.py` supplies serializable projections, not a second authority. This keeps readiness, cancellation, invitation invalidation, timeout decisions and go issuance in one serialization boundary. Slow file reads, client preparation, network handling and listener shutdown remain outside that boundary. Every asynchronous result must carry its originating lobby identity and be checked again when applied.
+
+Each playable lobby has a fresh identity and side-bound invitation authority. Track explicit readiness independently from current connected presence, approved implicit readiness, per-side delivery of valid launch authorization, and process launch state. Record authorization delivery on a successful authorized status operation or the host dispatch path, so a connection after common go but before that side completed the flow can still be identified as bypass. Store one common go identifier, the original readiness deadline, the active arrival deadline, a timeout latch with missing sides, pending bypass decisions, and persistent degraded causes. Implicit readiness is effective only while an approved bypassing side is currently connected. A go is issued at most once; an arrival continuation renews the arrival deadline and restores access to that same go. Deadline arithmetic uses only the service's monotonic clock; responses contain service-calculated remaining seconds. No launcher generation timestamp or guest wall clock defines expiry.
+
+Use invitation routes `POST /<token>/ready` and `GET /<token>/start` alongside the existing `GET /<token>/pz-duel-join.bat`. Bind side and lobby in the listener context; validate any submitted side/lobby against that context rather than trusting them as authority. Valid status JSON identifies the requesting side/lobby, start phase, remaining seconds, timeout latch, pending decision and whether the common go currently authorizes launch. It contains no credentials belonging to the other side. Pending, timeout, terminated authority, malformed responses and transport errors are distinct from permission. These are additive routes; retain existing local API protections and existing download behavior except for the specified invitation lifetime and rematch changes.
+
+Use explicit protected local actions for host readiness and degraded continuation. Keep `open_game` as a compatibility action routed through readiness and the same launch gate; it must never remain a direct pre-go launch escape. Do not expose host continuation through the share listener. A pre-go bypass blocks go immediately, even if both explicit flags become true. Timeout continuation is always degraded, including when late readiness is complete. Bypass approval does not renew the original readiness deadline. Polling can reconcile a due timeout once, but cannot create repeated journal entries or launch actions.
+
+Removing the hold does not make connected players safe. Keep `PauseEmpty=true` and empty-server startup communications. Preserve drift suspension/rebasing for disconnects and restarts, and begin the new drift baseline at running. Retain historical replay compatibility where existing readers can process old journal records; remove the live hold protocol and its helpers. No sandbox, balance, packaging, workflow, or Workshop redesign is included.
+
+Each step migrates the tests and fixtures affected by its own behavior changes in the same iteration; later fixture audits do not permit intermediate red suites. P2–P5 test coordinator decisions directly, using injected presence for coordinator-only cases. They do not claim to establish `RealMatch` countdown/running gating: that integration and AC3 connection/countdown barriers belong to P12. P9 owns host dispatch barriers. P4 establishes the mock coordinator path; P9 connects protected actions to it; P13 renders it. P10 cuts off the engine's live hold/release usage together with Lua removal; P12 removes the remaining inactive engine definitions and adds the final countdown checks.
+
+## Steps
+
+### P1: Validate start timing configuration and publish initial state (R4, R6, R7)
+- **Files:** [service/runtime.json, service/rules.py, service/engine.py, service/state.py, tests/test_rules.py, tests/test_phase4.py, tests/test_phase3_p9f31.py, tests/test_servers.py, tests/test_modes.py]
+- **Description:** Add top-level `go_timeout_s=120`, `go_poll_s=1`, and `go_request_timeout_s=5`. Validate actual numeric, finite, strictly positive values with errors naming the key, including runtime mappings injected directly into `Engine`; follow the existing duration-validation style in `service/rules.py`. Preserve `upnp.request_timeout_s=3` and `managed_ini.PauseEmpty=true`. Add defaulted start-view fields to `MatchState` without breaking existing construction, build identity, or password filtering. Specify readiness/arrival/terminal phases and side-neutral public state separately from credentials. `tests/test_phase4.py` is a new file explicitly required by the spec; other listed files already exist.
+- **Dependencies:** []
+- **Tests:** AC10: defaults, 12/0.25/2 overrides, zero, negative, NaN, infinities, booleans, strings and overflow-sized values. AC14: fresh state has two false explicit/implicit flags, no go/deadline/latch/causes and no shared mutable defaults. Preserve build stamps and server fixture construction; verify UPnP retains its independent setting. Extend `tests/test_modes.py::test_api_backward_compatible`'s exact state-key expectation for the new start projection in this step, preserving all existing keys and value checks.
+- **Risks:** Checking only disk-loaded configuration misses injected test/runtime inputs; floats can be positive but non-finite; adding public fields can leak internal authority if serialized indiscriminately.
+
+### P2: Implement normal readiness and one common go (R1, R2, R6)
+- **Files:** [service/engine.py, service/state.py, tests/test_phase4.py]
+- **Description:** Implement engine operations for current-lobby readiness and status, serialized under the engine lock. Start the readiness interval exactly when the playable lobby opens. Apply readiness once per side, preserve explicit flags independently of presence, and issue one common go only after both effective readiness conditions hold and neither timeout nor bypass decision is pending. Issuance starts the arrival interval. Expose reusable status projections for the local API and side-filtered share response, including configured polling/request durations without internal invitation secrets. Implement atomic transition records through the existing journal-writing path; snapshots do not append readiness/go records repeatedly. Launch dispatch integration follows in P9; this step tests the coordinator directly without starting a game.
+- **Dependencies:** [P1]
+- **Tests:** Coordinator-level portions of AC1–AC2, AC4 and AC14: both readiness orders at zero connections, zero/one ready with zero go, duplicate and concurrent readiness with exactly one go, consistent side-filtered status, host/referee modes, and repeated reads with no duplicate transition records. With two ready disconnected sides the coordinator's start-eligibility projection is false. No `RealMatch` countdown transition is asserted here; P12 owns that integration.
+- **Risks:** Concurrent handler and match-pump calls can issue two go decisions unless transition checks and mutation share one lock; process existence must never substitute for presence or readiness.
+
+### P3: Add latched deadlines and explicit timeout continuation (R4, R6)
+- **Files:** [service/engine.py, service/state.py, tests/test_phase4.py]
+- **Description:** Reconcile readiness and arrival expiration against the service clock, including before a readiness mutation or authorization response at the boundary. Latch timeout and missing sides once, reject coordinator launch/start eligibility, and retain valid late explicit readiness without clearing the latch. Readiness continuation records a degraded cause and issues the single go even if readiness is missing or has since become complete. Arrival continuation clears that latch, sets a fresh arrival deadline from the decision, and re-exposes the same go without resetting readiness or launching again. Another expiration requires another decision. Refuse continuation outside an applicable decision state; cancellation remains available. Journal timeout and continuation transitions here, without secrets or duplicate read-triggered records. Already delivered go cannot recall a launch in progress. P12 applies these decisions to `RealMatch` countdown/running.
+- **Dependencies:** [P2]
+- **Tests:** Coordinator-level AC8–AC10: 119/120-second boundaries, 12-second overrides, status at second 30 reports 90 then 89, late readiness after expiry, repeated timeout reads with one journal record, continuation at C reports 120 then expires at C+120, a second continuation keeps the original go, and fresh authorization is suspended while latched. Inject two late connected-presence facts directly into the coordinator and assert its eligibility stays false; telemetry feeding arrives in P4 and actual countdown/running exclusion in P12. Use a controlled monotonic clock rather than sleeps.
+- **Risks:** Clearing a latch when readiness/arrival becomes complete bypasses host intent; renewing from the original go time creates an immediately expired interval; a status read racing expiration can incorrectly authorize a fresh launch.
+
+### P4: Detect and approve legacy/manual bypasses (R1, R4, R6)
+- **Files:** [service/engine.py, service/state.py, tests/test_phase4.py, tests/test_match.py, tests/test_modes.py]
+- **Description:** Feed observed server connections into the start coordinator and detect a side that connects without completing its supported readiness/go flow. Accept that connection, attach a persistent side-specific bypass cause, and immediately expose a host cancel/continue decision if go is not issued. Both explicit readiness flags must still be unable to bypass that decision. Approval permits a currently connected bypassing side to count implicitly ready while leaving explicit readiness unchanged. Approval before the other side is ready preserves the original readiness deadline; expired readiness still requires the timeout decision. Reconcile simultaneous timeout and bypass conditions explicitly so no unresolved pre-go decision can authorize launch. A bypass after go adds its cause without replacing go, resetting the interval or recalling launches. Journal bypass/approval transitions here. In the same iteration replace mock's automatic early host connection in `_phase_lobby` with readiness, common go, simulated authorization/launch and separately observed arrivals. Make mock `simulate_join` exercise a supported simulated participant through readiness/status before its arrival; deliberate manual/early observations remain separate bypass test inputs. Reuse the coordinator without real clients, listeners or address discovery. Until P9 exposes host readiness actions, mock tests drive host readiness through the coordinator directly; update their fixtures and stop-before-countdown setup now rather than waiting for P13.
+- **Dependencies:** [P3]
+- **Tests:** Coordinator/observation portions of AC11 and AC14: one and two explicit-ready signals while bypass approval is pending, approval before/after other readiness, disconnect of an approved bypass before go removes its effective implicit readiness, timeout combined with bypass, repeated telemetry without duplicate cause records, and late post-go bypass. Assert no kick/refusal solely for bypass and the coordinator still requires two current connections. Run `tests/test_modes.py` now: normal host/referee mock flow reaches go before simulated arrivals, deliberate early arrival creates a decision, and cancellation still prevents mock countdown. Preserve mock labels, real-mode rejection, idle watchdog and zero real launches/network operations. Rematch-specific legacy reconnection belongs to P5; actual `RealMatch` countdown/running barriers belong to P12.
+- **Risks:** Treating any connection as implicit readiness silently authorizes degraded play; preserving implicit readiness after disconnect breaks the current-presence condition; a bypass discovered late must not restart the arrival clock.
+
+### P5: Make lifecycle invalidation and cancellation atomic (R1, R2, R6)
+- **Files:** [service/engine.py, service/state.py, tests/test_phase4.py, tests/test_journal.py]
+- **Description:** Limit this iteration to lifecycle identity and invalidation. Scope readiness operations and asynchronous result application to the originating lobby identity. Revoke live invitation/start authority on cancel, error, shutdown and rematch before delayed work can apply; initialize fresh flags/go/deadlines/causes for each new lobby. Retain game credentials on rematch while rotating phase-4 authority. Preserve degraded causes through the active match, then discard live coordination state on termination, recording secret-free invalidation evidence exactly once in the journal. Readiness/go, timeout/continuation and bypass/approval records belong to their transition owners P2, P3 and P4, respectively. P6 owns listener availability/shutdown; P7 owns launcher bytes/code rotation; P9 owns host preparation/dispatch reservations; P12 owns `RealMatch` transition barriers. These later checks must not be claimed as passing in P5.
+- **Dependencies:** [P4]
+- **Tests:** Coordinator portions of AC3/AC5: cancel after first readiness before delayed second application, then resume with no go or authorization; replay a previously admitted coordinator operation against a fresh lobby and assert no mutation. Cover cancel, error, shutdown and rematch with fresh state and retained rematch passwords/new authority. Move AC11's legacy reconnect-on-rematch case here: an observed connection using retained credentials is accepted, repeats explicit bypass approval, and cannot use the old lobby's phase-4 authority; P7/P8 add refreshed-byte/code and saved-file execution assertions. Add focused journal coverage for invalidation idempotence, secret exclusion and preserved historical evidence. Do not assert HTTP listener behavior, generated-file rotation, process dispatch or countdown/running integration before their owning steps.
+- **Risks:** Checking identity only at admission lets delayed work mutate a rematch; resetting fields individually can retain old implicit readiness or degraded causes; duplicate termination paths can double-record invalidation.
+
+### P6: Serve bounded invitation readiness and status routes (R2, R4, R6, R7)
+- **Files:** [service/share.py, service/engine.py, tests/test_share.py, tests/test_api_security.py]
+- **Description:** Extend `ShareServer`/`ShareHTTPServer` context and `_SideShare` forwarding with captured side/lobby authority. Implement the two start routes specified above with strict route, verb, content type, body shape and size checks; use constant-time token comparison and bounded total request reads, including slow bodies. Use `go_request_timeout_s` for readiness/status request bounds without changing unrelated UPnP limits. Preserve connection/per-peer caps, no-store, minimal errors, request-log suppression, redaction, safe shutdown and the download route. Audit `SHARE_PHASES`, `_change_state` and `_close_share` here: status/authorization stays available through partial arrival until both connect or termination, with fresh authorization suspended while timeout is latched. Revoke authority under the engine lock before listener teardown; close/join listener threads outside that lock. Route validation precedes mutations and engine application rechecks current authority. Do not proxy the protected local action API or return opposite-side credentials. Keep error/expired responses interpretable by the launcher without echoing submitted secrets. Add no network dependency. Run `tests/test_http_kit.py` unchanged to verify import boundaries.
+- **Dependencies:** [P5]
+- **Tests:** AC4–AC5 and AC10: loopback duplicate/concurrent POSTs and GETs; wrong token, side, lobby, method, malformed/oversized/slow body, non-lobby state, accepted-before-close request, and listener reuse on rematch. Delay one side's first go read until after the other side connects; it still obtains the same go. Verify cancellation/termination invalidation during an admitted request and bounded shutdown with no lock deadlock. Exercise both referee listeners. Preserve existing bounded-reader, per-peer flood, local Host/Origin and redaction assertions; check no-store on success and errors and independent UPnP timeout.
+- **Risks:** Reusing the GET-only handler's old method handling can accidentally reject valid POST or admit extra routes; resetting a socket timeout per byte permits slow clients to occupy every slot; side A must not resolve through the default B facade; closing under the engine lock can deadlock and closing on first arrival strands the delayed player.
+
+### P7: Bind generated files and codes to the current invitation (R2, R3)
+- **Files:** [service/guest_launcher.py, service/engine.py, tests/test_guest_launcher.py, tests/test_share.py, tests/test_secrets.py]
+- **Description:** Extend `build_launcher` with required validated invitation/wait context; migrate every caller in the inventory below. Embed side, lobby authority, readiness/status locations and all three configured durations as inert validated data in both direct and code-checked variants. Never embed a generation-time deadline. Build bytes once for the exact invitation and derive the optional code from those served bytes. Preserve JOIN marker validation, mod integrity/installation payload, deterministic ordering and secret-safe refusal messages. Update rematch invitation notes to require a fresh phase-4 file and optional code while explaining legacy-file reuse with retained credentials. Adapt `unique_generation` and other launcher wrappers rather than introducing permissive defaults that generate an ungated file.
+- **Dependencies:** [P6]
+- **Tests:** AC5–AC6: identical bytes at generation times 30 seconds apart for identical context in both modes; changed lobby/authority/config/mod changes the appropriate bytes and code; code equals the first 16 SHA-256 hex characters of the exact response body; every line is at most 8,000 bytes and total is below 262,144. Own the rematch byte/code test here: retained game credentials, fresh invitation authority, different served phase-4 bytes and derived code, and new-file/code guidance in the invitation note. Preserve hostile input, password, address/port, tampering and oversized-mod regressions. Replace the explicitly allowlisted old checked-script hash expectation with current byte-integrity coverage.
+- **Risks:** Hashing a reconstructed variant rather than the downloaded file defeats optional verification; formatting numeric values using machine locale breaks Windows scripts; optional or missing context must not generate a pre-phase-4 launch path.
+
+### P8: Execute the PowerShell readiness/wait gate in both modes (R3, R4, R7)
+- **Files:** [service/guest_launcher.py, tests/test_guest_launcher.py, tests/doubles/launcher_check.py, tests/test_phase4.py]
+- **Description:** Place readiness submission after successful local validation/preparation and before the game's `+connect` invocation. In checked mode verify the actual file before installation, readiness or launch. Poll current service status at `go_poll_s`, bound each HTTP operation by `go_request_timeout_s`, and print service-reported remaining seconds without computing an independent deadline. Accept launch only from a well-formed current-side/current-lobby authorized go response. A latched timeout exits without launch with host-contact/reopen guidance; invalidated phase-4 authority requests a new file and optional code. Connection refusal, malformed JSON/schema, wrong invitation and timeout errors give readable retry/reopen or host-contact instructions and never launch. Reopening the current file registers readiness idempotently and can obtain an already-issued go after continuation. Keep this identical in both verification modes. Extend the existing real PowerShell harness to use a loopback server and observable fake game executable, leaving the script's own waiting/validation code under test.
+- **Dependencies:** [P7]
+- **Tests:** AC7–AC8 and AC10: execute generated flow on Windows for both modes, pending then go with exactly one intended address/port/password launch, malformed or failed responses with zero launches, wrong optional code with zero installation/readiness/launch, local preparation failure leaving readiness false, wall-clock offsets ±300 seconds with displayed 90 then 89, timeout exit/reopen before continuation/reopen after continuation, and stale saved file on rematch refusing launch. Retain existing installation and hostile-input tests. Missing PowerShell locally is reported as unexecuted; mandatory Windows matrix coverage cannot be replaced by source-string assertions or a mocked wait function.
+- **Risks:** The direct variant is derived from the checked template, so code-removal logic can inadvertently strip the wait; subprocess tests escape Python socket monkeypatches unless their actual requests are confined to loopback; installation success is not permission to launch.
+
+### P9: Gate host readiness, local launch and referee actions (R1, R4, R6)
+- **Files:** [service/engine.py, service/api.py, tests/test_phase4.py, tests/test_platform_windows.py, tests/test_setup_flow.py, tests/test_api_security.py, tests/test_modes.py]
+- **Description:** Add protected local readiness and explicit continue actions to existing action dispatch. Host readiness checks local mod/client prerequisites first, then records A explicitly ready even with no connected guest. Use configured `go_poll_s` for any local start-status wait and `go_request_timeout_s` for any local readiness/status HTTP call, while direct engine operations need no artificial network call. After common go, reserve and dispatch one service-managed client launch using the existing launcher abstraction; repeated status, action, continuation and process exit must not start another launch for that go. Eliminate the old guest-presence gate and route `open_game` through this behavior in real and mock modes. Connect protected host actions to P4's existing mock coordinator/simulated launch path and migrate mock tests from direct coordinator preparation to the supported host action. Update `tests/test_modes.py` now: replace its real/mock guest-presence requirement, repeated-launch-after-exit assumption and exact action-set expectation with R1/R4's readiness/go and at-most-once semantics. Retain executable arguments, working folder, explicit preparation/launch errors, lock responsiveness, real-mode restrictions, idle behavior and secret-redaction coverage. Referee mode has no local readiness substitute or local client launch; A and B use their own invitation routes. Separate slow preparation/process observation from the final dispatch decision, rechecking stop flag, lobby identity, go validity and latch at the dispatch serialization point so cancellation cannot slip between authorization and launch. Report launch errors and recovery without exposing the password or clearing recorded readiness/go.
+- **Dependencies:** [P8]
+- **Tests:** Host/action portions of AC1–AC3, AC9–AC10 and AC14: host-first/guest-first, zero guests, duplicate action and polling, failed preparation, pending/latching states, continuation with zero duplicate launches, cancellation barriers during preparation and immediately before dispatch, protected action rejection for bad Host/Origin, referee with zero local launches, and existing Windows executable/argument/redaction behavior. Run `tests/test_modes.py` in this iteration, including full mock host/referee flows, concurrent actions, process-exit/no-second-launch behavior and preserved client failure/working-folder checks. Assert process existence cannot advance the coordinator's connection-dependent eligibility; actual `RealMatch` countdown barriers remain P12's tests.
+- **Risks:** Retaining the old `open_game` implementation creates a bypass; reserving once without handling failed preparation can mark an unprepared side ready; holding the engine lock through slow preparation makes cancellation and status unresponsive.
+
+### P10: Cut over the live engine/server hold protocol together (R5, R7)
+- **Files:** [service/engine.py, mods/duelcore/42.21/media/lua/server/DuelCore.lua, tests/test_match.py, tests/test_phase3_p9f21.py, tests/test_phase3_p9f26.py, tests/test_phase3_p9f22.py, tests/test_phase4.py]
+- **Description:** In one iteration stop the engine's live hold/release emissions, retries, acknowledgment/result waits and live hold-report handling when removing the server protocol. Remove release-specific probe/countdown vetoes, including `_unreleased_refusal` from `pump`, and open drift baselines at running rather than release. Preserve existing presence, contract/probe checks and disconnect/restart rebasing; P12 adds the final common-go/latch/presence checks and cancellation barriers. This coordinated cutover must not rely on the unverified mod-without-hold fallback or wait for P12 to stop sending removed commands. Delete Lua pre-match hold state, invulnerability/attack-suppression/invisibility setters, movement controls, health/needs/clock restoration, multiplier/simulation-step freeze, persisted hold recovery, hold wire dispatch, capability advertisement, reports and relay. Remove Lua helpers used only by those paths rather than renaming them. Retain normal telemetry/damage observation, mod contract, supported acknowledgments, announcements, `OnServerStarted` capabilities and `OnTickEvenPaused` communication. Replace contradictory Lua and live-engine assertions/sequence offsets in this same change with removal and positive communications regressions. Preserve shared harness imports until their remaining consumers migrate. Inactive engine definitions are removed in P12; keep the pure held-player formatter definitions and their shared `HOLD_CALLS` constant until P13 migrates the UI tests that still call them. Use a supported non-hold command in the sequence-isolation test. F1–F5 are addressed by deleting the ineffective protection, not granting cheats or adding a replacement shield; preserve F7's working empty-server startup.
+- **Dependencies:** [P9]
+- **Tests:** AC12–AC13: execute shipped Lua through the existing harness with zero ordinary ticks/players, observe startup caps and processing/acknowledgment of a supported command on paused ticks. Inspect executable Lua for zero hold setters/restore operations/handlers/capabilities/reports, and exercise a waiting player while observing zero protection/time-control calls. Run complete normal and host-approved degraded `RealMatch` flows against the no-hold mod/double now, with readiness/go prepared: zero hold/release commands or waits, supported probes acknowledged, countdown completes, and drift opens at running without release acknowledgments. Preserve telemetry, replay and command/announcement sequencing checks. Run unchanged replay/clock suites; do not defer failures caused by this cutover to P12.
+- **Risks:** Hold code shares tick and command plumbing with legitimate operations; deleting whole listeners can reintroduce the empty-server contract deadlock; source-name checks alone could accept renamed protection behavior; removing Lua ahead of its engine consumer strands the match in a release wait, so both must change together.
+
+### P11: Remove client locks and make waiting announcements truthful (R5, R6, R7)
+- **Files:** [mods/duelcore/42.21/media/lua/client/DuelHud.lua, service/announce.py, service/engine.py, tests/test_phase3_p9f26.py, tests/test_phase3_p9f22.py, tests/test_announce.py, tests/test_phase4.py]
+- **Description:** Delete the client hold channel, stale-lock timer, movement callbacks and release helpers while retaining HUD waiting/announcement behavior. Remove the held-side argument and frozen-message selection from `MatchAnnouncer.waiting`, migrating the engine and all listed test callers. Use truthful waiting/departure wording in both announcement languages, without promising that arrival alone satisfies all start prerequisites. `tests/test_announce.py::test_first_player_in_is_told_why_nothing_moves` currently asserts `waiting_frozen`; this additional observed R5/R6 contradiction must be replaced narrowly, preserving recipient filtering, repeat cadence, wording safety and the two-player silence guarantee. Preserve announcement tones, deduplication, lengths and locale robustness. This completes the client/announcement part of F6.
+- **Dependencies:** [P10]
+- **Tests:** AC12–AC14: old hold messages cannot install movement callbacks or alter players; HUD waiting and match announcements still render and preserve tone/sequence behavior. Execute announcement repeat/recipient checks with truthful copy. Test both locales and absence of affirmative freeze/protection claims in start-related messages.
+- **Risks:** Removing an entire server-command handler can break supported announcements sharing its channel; testing only the lobby leaves frozen claims audible in game.
+
+### P12: Enforce RealMatch start gates and remove inactive hold definitions (R1, R4, R5, R7)
+- **Files:** [service/engine.py, service/state.py, tests/test_match.py, tests/test_phase3_p9f21.py, tests/test_phase3_p9f26.py, tests/test_phase4.py]
+- **Description:** Apply the coordinator's current common-go/start-decision eligibility, timeout/bypass decisions and current two-player presence to `RealMatch` before countdown and again before running, together with existing contract/probe/rules checks. This is the owning integration step for AC3 and AC9; P2–P5 proved coordinator decisions only. Process pending telemetry/disconnects before the final countdown check; current `pump` checks countdown before `_poll_out`, which must not allow a queued disconnect to enter running. Recheck stop/lobby identity under the same lock as transition commitment. Delete remaining inactive hold/release constants, senders, retry/wait definitions, `_hold_commands_to`, `_hold_or_release`, `_take_hold_applied`, capability projection and state reporting after P10 stopped their live use and P11 removed the announcer's held-side argument. Keep the pure `held_player` definitions in engine/state, their shared `HOLD_CALLS` constant and required imports until their last UI/test callers migrate in P13; they must have no live hold-report callers. These formatting-only symbols are the explicit exception to this step's inactive-constant cleanup. Keep unrelated `_suspend_drift`, disconnect grace and server restart rebasing: source inspection confirms `_watch_beats` still calls `_suspend_drift`. Retain P10's running-initialized drift baseline, cancellation and existing absence/death/refusal behavior. Replace remaining intentionally contradictory engine-hold tests while retaining historical journal parsing and normal command/replay guarantees. Run `tests/test_replay.py` and `tests/test_clock.py` unchanged; their standalone evaluator/clock behavior needs verification, not speculative edits.
+- **Dependencies:** [P11]
+- **Tests:** RealMatch-level AC3, AC9 and AC12–AC13: zero/one connected, running-process-only and ready-but-disconnected cases; two late connections while timeout is latched; explicit continuation allowing countdown only with current presence and valid prerequisites; failing contract/probe checks; disconnect queued on the countdown boundary. Own AC3's barriers (b) after both observations before eligibility and (c) before countdown-to-running here; also run the readiness barrier (a) end to end. After cancellation resume delayed work and assert zero subsequent go decisions, new launches or running transitions. Recheck no hold/release emissions in complete normal and degraded matches, running drift baseline despite pre-running age skew, disconnect grace/reconnect/restart rebasing, command replay and existing announcements. Use supported probe/command assertions rather than dropping command-order tests.
+- **Risks:** Broad removal of drift helpers causes unrelated forfeits; countdown order can use stale presence; changing command sequence numbers must remain consistent with replay, not be papered over by weakened assertions.
+
+### P13: Render readiness decisions and migrate the held-player UI tests (R1, R2, R4, R5, R6)
+- **Files:** [ui/app.js, service/engine.py, service/state.py, tests/test_setup_flow.py, tests/test_phase3_p9f21.py, tests/test_phase3_p9f22.py, tests/test_phase4.py, tests/test_share.py]
+- **Description:** Replace `holdNotice`/`heldPlayersNotice` and presence-driven primary actions with the coherent start view. Host mode shows enabled `Ready`, then disabled `Waiting for opponent readiness`, then disabled `Starting the game` during the single launch. Offer cancel/continue separately for timeout and unapproved bypass, identify missing sides and persistent degraded causes, and display readiness, approved implicit readiness, presence, phase and service-reported remaining time, using the published `go_poll_s` for start-status polling rather than the existing fixed UI interval. Referee cards show remote readiness without a local-launch action. Include the exact warning: `Once a player connects, their world runs and can injure them before countdown.` Invitation/rematch rendering explains fresh phase-4 files/codes versus reusable legacy files. Render P4/P9's already working mock readiness/actions and simulated arrivals; do not defer mock engine behavior or `test_modes.py` migration to this step. Own the UI-specific P9F21 edits here: replace `notice_script`, the held-player renderer invocation and its Windows-locale wrapper with tests of the actual new waiting/start renderer, retaining user-content escaping and explicit UTF-8 decoding. Remove both final pure `held_player` definitions, their shared `HOLD_CALLS` constant and now-unused imports after those callers migrate. Narrowly update `tests/test_phase3_p9f22.py::test_lobby_says_when_announcements_only_reach_the_chat`, an additional non-allowlisted R5/R6 contradiction: its lobby wiring assertion embeds the removed `${holdNotice()}`. Assert `announceNotice` remains wired into the replacement lobby, preserving its chat/hud branches, escaped reasons, recipient behavior and Node locale checks without weakening them.
+- **Dependencies:** [P12]
+- **Tests:** AC1–AC2, AC5 and AC14: render unready, one-ready, go, partial arrival, timeout, bypass and continuation snapshots; assert exact labels, enablement, warning, rematch guidance and no protection claims. Exercise host/referee mock UI flows over P4/P9's coordinator, expired intervals, duplicate polls/actions and cancel without real process/network operations. Run the setup, modes, P9F21 and P9F22 modules together; no test may slice or call removed hold UI symbols. Preserve one-primary-action, escaped-user-content, announceNotice chat/hud branching and cp1252-host/UTF-8-output guarantees while replacing only the obsolete hold/presence wiring.
+- **Risks:** UI recomputation can drift from server decisions or treat connection as explicit readiness; mock shortcuts can conceal the real flow; repeated render/action handling must not dispatch duplicate launches.
+
+### P14: Finish shared match fixtures and audit retained coverage (R1, R2, R3, R5, R7)
+- **Files:** [tests/test_match.py, tests/test_servers.py, tests/test_integration_pz.py, tests/test_phase3_p9f31.py]
+- **Description:** Finish the remaining shared `MatchState` and match-start fixture preparation in the four listed files; caller migrations in the other suites belong to their earlier owning steps, not a broad rewrite here. Audit the completed caller inventory across all suites. Prefer fixture helpers that register readiness through real engine/share entry points and emit connection observations through `FakeMod`, rather than setting public snapshot flags. Integrate new start-view defaults and current invitation context in security, server, secret-refusal, build-identity and real-game fixtures. Map every spec test-allowlist entry to its replacement regression; retain unrelated assertions in mixed tests. The existing rematch test must retain unchanged game credentials and changed-token checks while expecting changed phase-4 bytes/code. Additional edits are limited to demonstrated R1–R6 contradictions or necessary fixture setup; no broad skips, relaxed bounds or mocks of the coordinator/launcher under test.
+- **Dependencies:** [P13]
+- **Tests:** Run the four listed modules plus the previously changed launcher/share/security/platform/announcement/setup regression modules together, including the opt-in collection/skip check for `test_integration_pz.py`. Verify replay, security, announcement sequence isolation, Windows secret handling, build identity, contract/probe refusal and wait-helper regressions retain equivalent coverage. Collect the suite to catch removed-helper imports before running tests.
+- **Risks:** Stale imports fail collection before any new tests run; replacing entire test modules loses unrelated protections; fixture-only changes must not silently turn contract/probe coverage into happy-path tests.
+
+### P15: Block accidental external networking in the default suite (R7)
+- **Files:** [tests/conftest.py, tests/test_phase4.py, tests/test_upnp.py, tests/test_share.py, tests/test_api_security.py, tests/test_guest_launcher.py]
+- **Description:** Add a default autouse network guard allowing numeric loopback IPv4/IPv6 and locally resolved localhost, while refusing non-loopback resolution, TCP connects/connect_ex, UDP sends/sendto/sendmsg where supported, and connected datagram sends before any external I/O. Cover common resolution APIs as well as HTTP's underlying sockets. Permit explicit `pz_integration` tests only when positively selected, retaining the existing collection skip contract; a negated marker expression must not disable the guard. Update existing UPnP/local-IP/readiness fixtures to use their dependency doubles or loopback services rather than live discovery, preserving discovery-failure and resource-cleanup assertions. Run `tests/test_preflight.py` unchanged under the guard to retain local bind/install/platform checks; no preflight test rewrite is planned. Python guards do not sandbox child processes: constrain executable launcher tests to loopback and their fake game/preparation environment, and audit spawned commands for network access. Never allow broad private-network or test-wide exemptions merely to make a test pass.
+- **Dependencies:** [P14]
+- **Tests:** AC16: deliberate non-loopback HTTP, DNS and UDP operations fail locally before a spy underlying I/O function is invoked; loopback HTTP/TCP/UDP and IPv6 where available work. Use an isolated nested pytest run proving a newly introduced external request fails by default and that ordinary marker selections do not opt into real-game access. Run readiness/timeout tests with loopback doubles and no game installed; retain explicit integration availability.
+- **Risks:** Guarding only `socket.connect` leaves DNS/datagrams open; hostname resolution itself may send traffic; subprocess PowerShell bypasses Python monkeypatches; an overly broad integration exemption defeats isolation for ordinary tests.
+
+### P16: Align bilingual documentation and archive the approved campaign (R8)
+- **Files:** [README.md, README.fr.md, docs/design/fr/02-archi-deux-serveurs.md, docs/design/en/02-two-server-architecture.md, docs/campaigns/phase4/spec.md, docs/campaigns/phase4/plan.md, docs/campaigns/phase4/real-duel.md]
+- **Description:** Document actual host/referee readiness, both launcher verification modes, common go, observed-connections countdown, 120-second readiness and arrival intervals, renewable arrival waits, late readiness with a latched timeout, cancel/continue and bypass approval. Explain timeout exit and reopening the same current-lobby file after continuation, network recovery, and fresh phase-4 file/code distribution on rematch versus retained-credential legacy reuse. State that the first connection makes its world run and injury before countdown remains possible. Archive the approved root spec and this implementation plan beside the existing brief/findings without rewriting accepted evidence. Create `real-duel.md` as an explicitly incomplete evidence record until P18 executes; an unexecuted procedure is never proof of AC18. Include R/AC references and slots for actual attempt evidence, not invented outcomes. No other design-document rewrite is required by this scope.
+- **Dependencies:** [P15]
+- **Tests:** AC17: compare both languages against implemented API/UI/launcher behavior and all specified recovery/rematch cases; confirm campaign files coexist with unchanged BRIEF/findings. Check exact spec identity and step ids in the archive. Search changed documentation for stale affirmative connected-player freeze/protection claims and verify all documented durations match runtime defaults.
+- **Risks:** Reusing an old rematch sentence silently reauthorizes stale phase-4 files in user instructions; documentation can overpromise simultaneous loads or injury prevention; prematurely marking the report passed fabricates evidence.
+
+### P17: Verify the complete default matrix and existing build checks (R7, R8)
+- **Files:** [docs/campaigns/phase4/real-duel.md, docs/campaigns/phase4/plan.md]
+- **Description:** Record actual validation results for the assembled branch. Run `python -m pytest -q` on Linux and Windows with Python 3.12, 3.13 and 3.14, retaining explicit real-game skips and required executable PowerShell coverage on Windows. Use the existing `.github/workflows/tests.yml` matrix and current Windows build/smoke path; inspect existing release checks without redesigning or publishing a release. Run stdlib-only, workflow, frozen/package and smoke regressions as already defined. Add no service dependencies. Record OS, interpreter, revision, command and outcome or CI evidence links. Environments/jobs not executed remain pending; one local interpreter cannot establish the six-combination acceptance criterion. Fix failures in their owning earlier step and rerun affected checks before the full gate.
+- **Dependencies:** [P16]
+- **Tests:** AC15–AC16: passing full defaults for all six combinations, stdlib-only, no external traffic, explicit integration opt-in and existing build/smoke/workflow protections. No reduced assertions, broadened test skips or generated success records. This step is a verification/evidence update, not a CI change.
+- **Risks:** Local green tests conceal Windows PowerShell/locale/process differences; skipped executable tests or unavailable matrix jobs cannot be counted as passed; release workflows must not be triggered as a substitute for reviewing their existing checks.
+
+### P18: Execute and record the bounded two-human verification duel (R8)
+- **Files:** [docs/campaigns/phase4/real-duel.md]
+- **Description:** Execute actual end-to-end play with two human players on the tested build. During a deliberate pre-go wait, observe zero players in both worlds and zero `+connect` invocations from either supported path. Record readiness A/B, common go, first connection A/B, countdown start, health/damage observations through countdown, completed-round result, connection skew and any degraded behavior. Identify build/commit, game version, match id and journal references for every attempt, including failures and injuries. Make at most three actual verification attempts and stop after the first completed round with zero pre-countdown injuries. Preserve the normal sandbox/balance and add no verification-only protection. If participants/runtime are unavailable, evidence is missing, or all three attempts fail, mark AC18 incomplete and stop for operator review before further attempts; do not substitute simulation, an unexecuted procedure or a fourth attempt. Retain unsuccessful evidence when a later attempt qualifies.
+- **Dependencies:** [P17]
+- **Tests:** AC18: actual two-player observations establish outside-world waiting and a qualifying injury-free completed round within the budget. Cross-check report timing against journal entries and health/damage telemetry or explicitly identified player observations; absence of a damage record alone without health observation is insufficient. Confirm no verification-only config/mod changes. Automated tests support the run but cannot satisfy this criterion.
+- **Risks:** Common go does not equal simultaneous connection; load skew can still cause injuries and exhaust all attempts. Missing real-run evidence is a completion blocker, not grounds to relax the criterion or continue indefinitely.
+
+### P19: Full-branch review and delivery gate (R1, R2, R3, R4, R5, R6, R7, R8)
+- **Files:** [docs/campaigns/phase4/plan.md, docs/campaigns/phase4/real-duel.md, service/engine.py, service/share.py, service/api.py, service/guest_launcher.py, service/state.py, service/rules.py, service/runtime.json, service/announce.py, ui/app.js, mods/duelcore/42.21/media/lua/server/DuelCore.lua, mods/duelcore/42.21/media/lua/client/DuelHud.lua, tests/test_phase4.py, tests/conftest.py]
+- **Description:** Before PR delivery, review the full branch diff from its implementation base to current HEAD, inspecting **all changed files together**, including every changed test/doc beyond the core paths listed here. Per-commit review misses cross-file bugs by construction: each commit may be correct in isolation while the combined launcher, listener, engine and UI disagree; component decomposition is not integration. Walk normal host/referee, timeout renewals, bypass approval, cancellation at all barriers, rematch/stale files, Lua removal, drift/replay, mock and recovery flows end to end. Re-enumerate callers against the final tree and verify no known consumer remains unmigrated. Check R/AC and F mappings, scope and all eleven fake-done shortcuts against concrete diff evidence. Resolve findings in their owning steps; rerun relevant tests and repeat the combined review after code changes. Update campaign plan/report with actual gate status. Delivery/completion requires both the six-environment checks and real evidence; an incomplete P18 remains explicitly blocked rather than a successful delivery claim.
+- **Dependencies:** [P18]
+- **Tests:** AC1–AC18: combined-branch traceability and evidence audit; verify zero new hold behavior, authorization on both supported paths, exact-once decisions/launches, credential isolation and consistent status/copy. Check the full default suite remains applicable to the final code revision; repeat it when gate fixes change code. Evidence-only edits do not justify unnecessary repeated test runs.
+- **Risks:** Reviewing only the last commit misses interactions; stale CI tied to earlier code cannot certify new fixes; treating an incomplete real duel as optional would violate R8 even with green automated tests.
+
+## Ordering rationale
+
+P1 establishes validated timing and public defaults, including exact API-shape tests. P2–P5 build and test coordinator decisions, failure branches and lifecycle fences; P4 also adapts mock observations immediately, and P5 owns rematch reset/legacy-reconnection checks. P6 owns listener security and lifetime, then P7 proves invitation-bound file/code rotation and P8 executes the guest wait gate. P9 connects local host/referee actions and migrates real/mock action tests in the same iteration. P10 stops the engine's live hold/release usage together with server Lua removal, preventing an acknowledgment mismatch; P11 removes client locks and frozen announcements. P12 removes inactive engine protocol definitions and integrates final go/latch/current-presence checks and RealMatch cancellation barriers. The held-player formatting helper stays until P13 replaces its last UI tests, removes it, and renders the already implemented mock flow. P14 audits fixtures and retained coverage rather than deferring known broken callers; P15 turns accidental external traffic into a deterministic test failure. P16 documents integrated behavior; P17 establishes platform evidence before P18 spends the bounded human verification attempts. P19 reviews the entire final branch and evidence before delivery. Every dependency is earlier and all steps can execute sequentially. Non-trivial steps require the caller inventory, risk review, targeted tests and final combined review; documentation/evidence-only portions do not require speculative architecture analysis.
+
+
+## Integration handoffs and per-step validation
+
+A step's tests exercise only behavior implemented by that step or its dependencies. Run the affected modules together before advancing; preserve passing unrelated assertions and migrate contradictory assertions with the production change that invalidates them. P14 audits this work rather than postponing known fixture failures. These boundaries apply to the complete sequential branch, not just newly added tests.
+
+| Owning step | Implement and verify here | Deferred integration and owner |
+|---|---|---|
+| P2–P4 | Coordinator readiness, eligibility, latches and bypass decisions; P3 injects presence directly, P4 feeds actual observations and adapts mock fixtures immediately. | RealMatch countdown/running exclusion and AC3 barriers (b)/(c): P12. |
+| P5 | Fresh lobby identity/state, retained credentials, legacy reconnect classified anew, stale coordinator operations rejected and invalidation journaled. | Loopback listener lifetime/teardown: P6; rematch bytes/code: P7; stale-file execution: P8; host dispatch reservations: P9. No HTTP fixture migration is assigned to P5. |
+| P4, P9 | P4 removes automatic mock host arrival and prepares coordinator readiness in affected tests; P9 moves those fixtures to protected host actions and changes real/mock `open_game` expectations together. | UI labels and rendering of the already working mock progression: P13. |
+| P10 | Engine emissions, acknowledgment waits and release-dependent drift opening stop in the same iteration as server Lua removal; complete-match regressions must pass here. | Inactive engine definitions: P12; pure formatter definitions/constants needed by surviving UI tests: P13. |
+| P12 | RealMatch checks go, pending decisions, current presence and prerequisites before countdown and running; execute AC3 connection/countdown cancellation barriers and AC9 arrival-latch integration. | UI renderer/caller migration: P13. |
+| P13 | Replace hold UI symbols and migrate P9F21 source slicing/renderer/locale callers plus P9F22 lobby wiring together; remove final formatter imports/definitions. | No known caller or failing announcement assertion may be deferred to P14. |
+
+## Requirement and acceptance traceability
+
+| Requirement | Acceptance criteria | Steps |
+|---|---|---|
+| R1 | AC1–AC3 | P2, P4, P5, P9, P12, P13, P14, P19 |
+| R2 | AC4–AC5 | P2, P5, P6, P7, P13, P14, P19 |
+| R3 | AC6–AC8 | P7, P8, P14, P19 |
+| R4 | AC9–AC11 | P1, P3, P4, P6, P8, P9, P13, P19 |
+| R5 | AC12–AC13 | P10, P11, P12, P14, P19 |
+| R6 | AC14 | P1–P6, P9, P11, P13, P19 |
+| R7 | AC15–AC16 | P1, P6, P8, P10–P12, P14, P15, P17, P19 |
+| R8 | AC17–AC18 | P16, P17, P18, P19 |
+
+## Findings disposition
+
+Current plan-review findings from `findings.json` (the finding ids P1–P7 are distinct from step ids):
+
+| Finding | Planned response | Steps |
+|---|---|---|
+| P1 | Own P9F21 renderer/locale migration and P9F22's additional non-allowlisted lobby-wiring adjustment in the step removing the UI symbols; retain announcement branching/escaping and defer the final formatting-helper removal until these callers migrate. | P13 |
+| P2 | Explicitly limit early eligibility tests to the coordinator; own host dispatch barriers in P9 and RealMatch go/latch/presence gating plus AC3 connection/countdown barriers in P12. | P2, P3, P4, P5, P9, P12 |
+| P3 | Move retained-credential legacy reconnect-on-rematch and stale-authority coordinator assertions after fresh-lobby reset; file/code rotation and executable stale-file checks follow their generators. | P5, P7, P8 |
+| P4 | Adapt mock observation/arrival flow and its tests when bypass detection lands; migrate real/mock `open_game` and exact action expectations when protected actions land. P13 only renders that working flow. | P1, P4, P9, P13 |
+| P5 | Stop engine hold/release emissions, waits and release-dependent drift opening in the same iteration as Lua protocol removal; later cleanup cannot leave an intermediate engine waiting for deleted acknowledgments. | P10, P12 |
+| P6 | Narrow P5 to identity/reset/invalidation; distribute transition records to their transition owners, listener lifetime to P6, generated-byte/code rotation to P7, launch reservations to P9 and RealMatch barriers to P12. | P2, P3, P4, P5, P6, P7, P9, P12 |
+| P7 | Justify each retained non-target edit below; remove speculative edits to HTTP boundary, replay, clock and preflight tests, running them unchanged instead. | P1, P4, P5, P6, P8, P9, P10, P11, P12, P15 |
+
+Accepted game evidence F1–F8 from `docs/campaigns/phase4/findings.json` remains addressed as follows:
+
+| Finding | Planned response | Steps |
+|---|---|---|
+| F1 | Remove ineffective in-world hold; gate both launches outside worlds and state remaining injury risk honestly. | P2, P8–P13, P16, P18 |
+| F2 | Remove capability-gated protection setters; do not reinterpret successful pcall as safety or grant capabilities. | P10, P19 |
+| F3 | Remove inert invisibility/attack suppression rather than relying on absent readers. | P10, P19 |
+| F4 | Remove invulnerability assumptions, including bite/drag-down claims; record actual health evidence and the post-connection risk. | P10, P13, P16, P18 |
+| F5 | Delete multiplier/simulation/clock freeze and restoration; retain only empty-world pause semantics. | P10, P12, P16 |
+| F6 | Remove referee hold/release orchestration and client channel; retain legitimate disconnect/restart drift suspension. | P11, P12, P19 |
+| F7 | Preserve PauseEmpty and startup/paused-tick publication with positive regressions. | P1, P10, P12 |
+| F8 | Extend the existing batch/PowerShell and share listener with stdlib-backed readiness/go and exact-file code verification. | P6, P7, P8, P17 |
+
+## Scope justification for additional files and assertions
+
+The spec target inventory does not authorize unrelated changes. The following retained additions have a specific requirement or fixture purpose; all unrelated assertions remain intact.
+
+| File or assertion | Owning step | Necessary reason and boundary |
+|---|---|---|
+| service/rules.py | P1 | R4 needs finite positive duration validation consistent with existing configuration validators, also applied to directly injected Engine runtime mappings; no evaluator behavior changes. |
+| tests/test_rules.py | P1 | Add focused tests for that R4 validator, preserving the existing rules-engine assertions. |
+| tests/test_journal.py | P5 | R2/R6 require exactly-once lifecycle invalidation evidence with no secrets and retained historical records; add only those journal cases. |
+| tests/doubles/launcher_check.py | P8 | R3/AC7 needs execution of generated PowerShell against loopback HTTP and an observable fake client; extend the existing harness without replacing the script under test. |
+| service/announce.py | P11 | R5/R6 remove the held-side/frozen-message API still invoked by `RealMatch.pump`; preserve cadence, recipients, tones and supported announcements. |
+| tests/test_announce.py | P11 | Its `waiting_frozen` expectation directly contradicts R5/R6; narrowly migrate wording/API coverage while retaining timing and recipient assertions. |
+| tests/test_modes.py | P1, P4, P9 | Exact state/action inventories, automatic mock arrival, presence-gated `open_game` and relaunch-after-exit assumptions contradict R1/R4/R6. Migrate them with their production changes; keep mode isolation, error handling, working directory, secrets and watchdog coverage. |
+| tests/test_upnp.py | P15 | R7/AC16's default network guard requires UPnP/local-address fixtures to use dependency doubles/loopback instead of external discovery; keep ownership, failure, cleanup and timeout bounds. |
+| tests/test_phase3_p9f22.py::test_lobby_says_when_announcements_only_reach_the_chat | P13 | This non-allowlisted assertion couples announcement rendering to removed `holdNotice`; change the lobby wiring assertion only, preserving actual chat/hud branches, escaping and locale coverage. |
+| tests/test_http_kit.py | P6, verification only | Keep unchanged and run its import-boundary checks; adding routes does not establish a need to edit it. |
+| tests/test_replay.py, tests/test_clock.py | P10/P12, verification only | Keep unchanged and run them for R5/R7 replay/clock preservation; concrete match-start and drift regressions belong in `tests/test_match.py`/`tests/test_phase4.py`. |
+| tests/test_preflight.py | P15, verification only | Keep unchanged and run its bind/install/platform regressions under the guard; local socket binds alone do not justify new fixture edits. |
+
+
+## Caller enumeration and migration contract
+
+The following inventory was checked against the current repository using repository-wide `rg` and Python AST enumeration of direct calls to `build_launcher`, `ShareServer`, `ShareHTTPServer`, `MatchState`, `held_player`, plus the known `waiting` method receivers. Entries group repeated calls within the same named function; each listed function is a caller, even outside the eventual implementation diff. Defaults added to `MatchState` are compatible, but its consumers still need behavior verification. `launcher_code`, `Engine.action`, `Engine.snapshot` and launcher download entry points retain their signatures. New readiness/continuation operations have no existing callers; their planned consumers are identified in the second table. Re-run the searches in P19 to include any newly introduced callers.
+
+| File | Function/Method | Migration Note |
+|---|---|---|
+| service/engine.py | `RealMatch.pump` → `MatchAnnouncer.waiting` | P11: remove held-side parameter and frozen selection, preserving announcement timing, recipients and tones. |
+| service/engine.py | `Engine.__init__`, `Engine._begin` → `MatchState` | P1/P14: keep defaulted construction compatible; verify initial start state and existing metadata. |
+| service/engine.py | `Engine._open_share` → `ShareServer` | P6: bind side/current-lobby authority, including fixtures; preserve bounded listener options. |
+| service/engine.py | `Engine._side_invite` → `build_launcher` | P7/P8: pass required current invitation and duration context; preserve validation and exact-file hashing. Test wrappers migrate in P7. |
+| service/engine.py | `RealMatch._take_hold_applied` → `held_player` | P10 stops live report routing; P12 deletes the inactive method; retain both pure formatter definitions and their shared constant for UI tests until P13 removes their final callers. |
+| service/share.py | `ShareServer.__init__` → `ShareHTTPServer` | P6: forward captured readiness/status context with existing bounded-server parameters. |
+| tests/test_announce.py | `test_first_player_in_is_told_why_nothing_moves`, `test_waiting_does_not_claim_a_freeze_the_game_refused` → `MatchAnnouncer.waiting` | P11: remove held-side parameter and frozen selection, preserving announcement timing, recipients and tones. |
+| tests/test_api_security.py | `share` → `ShareServer` | P6: bind side/current-lobby authority, including fixtures; preserve bounded listener options. |
+| tests/test_guest_launcher.py | `direct`, `launcher`, `test_a_long_file_is_cut_under_the_line_limit`, `test_code_is_stable_over_two_generations_and_follows_each_input`, `test_generated_passwords_are_never_refused`, `test_generation_ignores_where_the_mod_lies`, `test_hostile_password_is_refused_without_being_cited`, `test_invalid_port_is_refused`, `test_mod_without_files_is_refused`, `test_oversized_mod_is_refused`, `test_p9f18_default_launcher_asks_nothing_and_ends_on_the_launch`, `test_p9f18_join_line_carries_its_three_values_in_both_modes`, `test_password_too_long_for_a_line_is_refused`, `test_payload_carries_any_relative_name`, `test_script_text_is_the_same_for_every_duel`, `test_two_generations_are_identical`, `test_unusable_addresses`, `test_usable_addresses`, `test_whitelist_admits_its_whole_alphabet`, `test_whitelist_refuses_the_rest`, `test_windows_admitted_password_arrives_unchanged`, `test_windows_hostile_password_leaves_no_file`, `test_windows_two_generations_are_identical` → `build_launcher` | P7/P8: pass required current invitation and duration context; preserve validation and exact-file hashing. Test wrappers migrate in P7. |
+| tests/test_integration_pz.py | `real_match` → `MatchState` | P1/P14: keep defaulted construction compatible; verify initial start state and existing metadata. |
+| tests/test_match.py | `test_event_without_a_fact_keeps_its_three_keys`, `test_host_password_is_public_in_the_lobby_only` → `MatchState` | P1/P14: keep defaulted construction compatible; verify initial start state and existing metadata. |
+| tests/test_phase3_p9f21.py | `test_held_player_sentence_gives_the_count_and_the_first_missing_call`, `test_lobby_shows_the_sentence_of_each_held_player` → `held_player` | P13 owns pure-helper/UI test migration and final import removal alongside the renderer replacement; earlier steps retain the pure formatter. |
+| tests/test_phase3_p9f22.py | `test_each_announcement_carries_its_nature` → `MatchAnnouncer.waiting` | P11: remove held-side parameter and frozen selection, preserving announcement timing, recipients and tones. |
+| tests/test_phase3_p9f26.py | `test_lobby_sentence_says_the_measured_move_only_when_it_is_not_zero`, `test_the_hold_call_list_is_defined_once_and_the_lobby_sentence_agrees` → `held_player` | P12 migrates obsolete engine-report/constant assertions and removes these imports; the formatter remains only for the P9F21 UI migration in P13. |
+| tests/test_phase3_p9f31.py | `test_state_carries_the_build_of_the_binary` → `MatchState` | P1/P14: keep defaulted construction compatible; verify initial start state and existing metadata. |
+| tests/test_secrets.py | `test_launcher_refusal_never_cites_the_value` → `build_launcher` | P7/P8: pass required current invitation and duration context; preserve validation and exact-file hashing. Test wrappers migrate in P7. |
+| tests/test_servers.py | `Harness.__init__` → `MatchState` | P1/P14: keep defaulted construction compatible; verify initial start state and existing metadata. |
+| tests/test_share.py | `peer_share`, `stub_share`, `test_a1_peer_budget_is_bounded_by_the_listener`, `test_binding_asks_no_name_resolution`, `test_close_right_after_opening_does_not_hang` → `ShareServer` | P6: bind side/current-lobby authority, including fixtures; preserve bounded listener options. |
+| tests/test_share.py | `test_shown_code_comes_from_the_very_bytes_served.unique_generation` → `build_launcher` | P7/P8: pass required current invitation and duration context; preserve validation and exact-file hashing. Test wrappers migrate in P7. |
+
+
+Other existing behavioral consumers, protocol dispatch and new-operation callers:
+
+| File | Function/Method | Migration Note |
+|---|---|---|
+| service/api.py | `Handler._post_action` | P9: retain Host/Origin checks and response shape; dispatch host readiness/continue through the engine, including gated `open_game` compatibility. |
+| service/api.py | `Handler.do_GET`, `Handler._get_launcher` | P6/P7/P9: retain protected state and launcher downloads, with expanded start view and current side-specific bytes. |
+| service/engine.py | `_SideShare.guest_launcher`, `Engine.guest_launcher`, `Engine.side_launcher` | P5–P7: preserve side isolation/download entry points and current-lobby checks; extend the facade with captured-authority operations, never a generic action proxy. |
+| service/share.py | `ShareHandler.do_GET`, added `do_POST`/start route handling | P6: status/readiness invoke side-bound coordinator operations; download remains served through the facade. |
+| service/engine.py | `Engine._open_lobby`, `_open_invite`, `_open_share`, `_change_state`, `_close_share`, `_finish_match`, `_fail`, `_cancel_state`, `_stop_service`, `_begin` | P2 sets playable-lobby timing; P5 owns identity/invalidation/reset; P6 owns listener lifetime and unlocked teardown. |
+| service/engine.py | `Engine.action`, `_open_game`, `_open_game_real` | P9: explicit readiness/continue and one go-authorized host dispatch; slow preparation cannot write readiness after invalidation. |
+| service/engine.py | `RealMatch.pump`, `_advance`, `_take_event`, `_enter_countdown`, `_enter_running` | P4 feeds observed presence; P10 cuts live hold/release dependencies; P12 integrates final go/latch/current-presence gates and cancellation after pending telemetry. |
+| service/engine.py | `RealMatch._watch_beats`, `_suspend_drift`, `_drift_open`, restart/rebase paths | P10 moves release-dependent baseline opening to running; P12 preserves it and tests disconnect/restart callers while removing inactive protocol definitions. |
+| service/engine.py | `Engine._phase_lobby`, `_phase_running`, `action` mock `simulate_join` branch | P4 removes automatic early host connection and separates simulated readiness/authorization/arrival; P9 wires protected host readiness/continue and gated `open_game`; P13 only renders those actions. |
+| service/guest_launcher.py | embedded PowerShell in `POWERSHELL` and derived `POWERSHELL_DIRECT`; batch/code-check entry paths | P7/P8: both variants submit readiness and poll status with the embedded context before `+connect`; optional code refusal remains before side effects. |
+| ui/app.js | `poll`, `primaryAction`, action click handler | P13: consume coherent start state, configured poll timing, protected host readiness and separate continuation/cancel actions. |
+| ui/app.js | `inviteCard`, `refereeCard`, `renderLive`, `holdNotice`, `heldPlayersNotice` | P13: replace obsolete hold/presence assumptions; show both readiness states, decisions and rematch renewal guidance. |
+| mods/duelcore/42.21/media/lua/server/DuelCore.lua | command dispatch, hold state/report/relay, capability publication, tick/startup callbacks | P10: remove live hold operations; preserve all supported wire commands and paused-server startup communications. |
+| mods/duelcore/42.21/media/lua/client/DuelHud.lua | server-command handler and hold player-update callback | P11: remove hold processing and callbacks without removing supported announcement dispatch. |
+| tests/test_phase3_p9f21.py | `notice_script`, `test_lobby_shows_the_sentence_of_each_held_player`, `test_p9f23_held_players_notice_survives_a_windows_locale` → held-player UI source/rendering | P13 replaces source slicing, renderer invocation and locale wrapper together; preserve escaping and explicit UTF-8 decoding, and do not retain an indirect call to a removed test. |
+| tests/test_phase3_p9f22.py | `test_lobby_says_when_announcements_only_reach_the_chat` → `holdNotice`/`announceNotice` lobby wiring | P13 removes only the obsolete hold adjacency from the assertion; retain supported announcement rendering, branches and escaped reasons. |
+| tests/test_modes.py | `test_api_backward_compatible` | P1 extends exact state keys; P9 extends the action inventory while retaining old actions, protected response behavior and mode checks. |
+| tests/test_modes.py | `test_mock_never_claims_real`, `test_a_stop_engaged_in_the_mock_lobby_never_opens_a_duel` | P4 prepares mock readiness/go before normal simulated arrivals and retains stop-barrier and no-real-I/O checks; P9 uses supported host actions. |
+| tests/test_modes.py | `test_open_game_needs_a_prepared_duel`, `test_open_game_is_direct_and_leaves_steam_mode`, `test_open_game_runs_the_client_in_the_detected_game_folder`, `test_open_game_without_the_client_fails_explicitly`, `test_open_game_reports_a_refused_launch`, `test_open_game_keeps_the_engine_free_while_launching`, `test_open_game_is_refused_outside_the_lobby`, `test_open_game_waits_for_the_guest`, `test_open_game_waits_for_the_guest_in_mock_too`, `test_open_game_is_refused_outside_the_lobby_in_mock_too`, `test_second_open_game_is_refused_while_the_first_is_starting`, `test_open_game_waits_for_the_client_to_exit_before_relaunching`, `test_failed_open_game_leaves_the_next_attempt_free` | P9 migrates readiness/go fixture preparation and conflicting presence/relaunch expectations with real/mock `open_game`; preserve working folder, arguments, preparation/dispatch failures, concurrency and recovery guarantees within at-most-once go dispatch. |
+| tests/test_match.py | `HoldDuel` helpers and allowlisted hold/release command assertions | P10/P12: replace hold-specific harness use with readiness/go/presence preparation; retain real command ordering, refusal and replay checks. |
+| tests/doubles/fake_mod.py | `FakeMod.join`, `leave`, `beat`, `caps` | Existing signature stays unchanged; P4/P12/P14 callers emit actual observations rather than mutating snapshots. No production hold implementation belongs in this double. |
+| tests/doubles/launcher_check.py | `run_embedded_check` and added executable-flow harness | P8: execute real generated code with loopback status and observable fake client dependencies; do not mock the script's waiting logic. |
+
+External/manual game clients, previously distributed legacy launchers, saved phase-4 files, browser clients and dynamic aliases outside the statically enumerated calls cannot be exhaustively discovered. They are explicitly unknown consumers, not assumed absent. P4 detects behavior through observed connection/readiness/authorization facts rather than claiming reliable launcher-version detection. P5/P7/P8 handle stale authority and rematch renewal; P9 keeps existing `open_game` callers gated. Local API behavior changes are intentional and documented. No external caller is permitted to invoke host continuation through invitation routes.
+
+## Completion checks
+
+- Every step P1–P19 has concrete files, description, earlier-only dependencies, tests and risks, with requirement ids in its heading.
+- Existing file paths were checked against the repository; the new paths are the spec-required `tests/test_phase4.py`, archived `docs/campaigns/phase4/plan.md` and evidence report `docs/campaigns/phase4/real-duel.md`.
+- R1–R8, AC1–AC18, current review findings P1–P7 and archived evidence F1–F8 map to implementation or evidence steps; `findings-input` is true.
+- API/protocol consumers are enumerated above, including unchanged constructors, tests and unknown external consumers.
+- P19 is a full-branch gate before delivery. P17 and P18 record execution evidence, never inferred success. Missing required platform or real-duel evidence leaves feature completion incomplete.
+
