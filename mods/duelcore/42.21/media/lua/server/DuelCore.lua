@@ -879,428 +879,6 @@ handlers.supply_drop = function(cmd, player)
     return { status = "applied" }
 end
 
--- Tenue d'avant-match (P9F10, complétée en P9F11) ---------------------------------------
---
--- Tant que l'adversaire manque, le monde est forcé en pause : `hold_time` capte l'heure du
--- jour, la réapplique à chaque passe (`holdTick`), et fige les joueurs présents ou à venir.
--- `release_time` rend la main. Ce sont des commandes de monde : elles ne visent aucun joueur
--- et passent sans `refusalReason`. Tout appel au jeu est sous `pcall` : une fonction absente
--- rend `refused`, `no_hold_api`, avec le nom de l'appel (`call`), et le match continue sans
--- verrou, annoncé par le service.
---
--- Il n'existe aucune pause générale d'un serveur où quelqu'un joue : `GameTime.isGamePaused`
--- n'est vrai que serveur vide et `PauseEmpty` (bytecode). La tenue se construit donc avec des
--- leviers, tous exigés :
---   * le pas de temps (`GameTime:setMultiplier`, levier de `setTimeSpeedMultiplier`), lu par
---     zombies, besoins et horloge à chaque passe : posé à `HOLD_MULTIPLIER`, rendu au relâchement.
---     Pas zéro : `getInvMultiplier` divise par lui ;
---   * l'heure du jour, réappliquée à chaque passe ;
---   * le joueur : invulnérable (`setInvulnerable`, P9F11 : aucun coup ne lui ôte de vie), hors
---     d'atteinte des zombies (`setZombiesDontAttack`), caché (`setInvisible`, P9F12 : un
---     personnage invisible n'est ni vu ni entendu, `addWorldSoundUnlessInvisible` ne fait plus
---     de bruit de monde), puis figé (`setIgnoreMovement`, P9F26). Protégé d'abord, caché ensuite, figé
---     en dernier ; au relâchement, l'ordre inverse : visible, mobile, puis vulnérable. Si la
---     mobilité ne revient pas, la protection reste. Jamais un joueur figé et exposé.
---     P9F21 : chaque joueur en ligne reçoit la séquence à chaque passe, sans reposer ce qui
---     l'est déjà, et le mod rapporte une fois par joueur ce qu'il a posé (`hold_applied`).
---     P9F26 : figer, c'est `setIgnoreMovement`. L'ancien levier, posé en P9F11, n'avait aucun
---     lecteur dans le déplacement (seules la caméra et les véhicules lisaient son champ) : le
---     joueur semblait figé tant qu'il ne touchait à rien. `IsoPlayer.updateInternal2` rend la
---     main dès `getIgnoreMovement()`, sans lire une seule entrée ; ce getter relit l'état, que
---     le mod repose s'il est perdu. Le déplacement d'un joueur se calcule sur son propre
---     client : le mod lui dit donc aussi qu'il est tenu (`hold`, canal de P9F22), et
---     `DuelHud.lua` y pose le même verrou. Enfin la position d'entrée en tenue est retenue, et
---     la distance parcourue depuis rapportée (`moved_tiles`) : le verrou se mesure.
--- Best-effort en plus : ses besoins (faim, soif, fatigue, endurance) sont reposés à chaque
--- passe à leur valeur d'entrée en tenue (`Stats:set` : `CharacterStat` peut manquer à Lua).
-local function holdRefused(call)
-    return { status = "refused", reason = "no_hold_api", call = call }
-end
--- P9F26 : message `hold` du canal client de P9F22, redit au joueur tenu toutes les cinq
--- secondes ; et le quart de case au-delà duquel un déplacement se rapporte de nouveau.
--- Une seule table : le fichier approche la limite de 200 locales d'un bloc.
-local HOLD_WATCH = { channel = "duelcore", message = "hold", tell_ms = 5000, leak_tiles = 0.25 }
--- Pas de temps du monde sous tenue : dix mille fois plus lent, trois minutes y durent 18 ms.
-local HOLD_MULTIPLIER = 0.0001
--- Pas d'avant la tenue, rendu au relâchement ; nil hors tenue.
-local heldMultiplier = nil
--- Vrai dès que la tenue a réellement posé `HOLD_MULTIPLIER` : seul ce cas exige de rendre le
--- pas. Un `setMultiplier` absent ne change rien, et ne doit pas bloquer le relâchement.
-local multiplierChanged = false
--- Heure du jour figée, nil hors tenue.
-local heldTime = nil
--- `seq` de la dernière `hold_time` appliquée : un échec ultérieur s'y rapporte, une fois.
-local heldSeq = nil
--- Par joueur tenu (nom) : le joueur, ce que la tenue lui a posé, sa protection d'avant, et
--- ses besoins captés à l'entrée. Une entrée ne part qu'une fois le joueur entièrement rendu.
-local heldPlayers = {}
-local FROZEN_STATS = { "HUNGER", "THIRST", "FATIGUE", "ENDURANCE" }
--- Déclarée ici, définie avec les commandes : un échec différé de la tenue s'y annonce.
-local emitResult
-
-local function playerKey(player)
-    local ok, name = pcall(function() return player:getUsername() end)
-    if ok and name ~= nil then return tostring(name) end
-    return tostring(player)
-end
-
-local function captureStats(player)
-    local stats = {}
-    pcall(function()
-        local holder = player:getStats()
-        for _, name in ipairs(FROZEN_STATS) do
-            local stat = CharacterStat[name]
-            stats[#stats + 1] = { stat = stat, value = holder:get(stat) }
-        end
-    end)
-    return stats
-end
-
-local function restoreStats(player, stats)
-    pcall(function()
-        local holder = player:getStats()
-        for _, entry in ipairs(stats) do holder:set(entry.stat, entry.value) end
-    end)
-end
-
--- Les appels du jeu, chacun nommé : son absence s'annonce sous ce nom. Écrits en `:` explicite,
--- comme partout dans le mod, plutôt que par indexation dynamique de l'objet Java.
-local PLAYER_SETTERS = {
-    setInvulnerable = function(player, value) player:setInvulnerable(value) end,
-    setZombiesDontAttack = function(player, value) player:setZombiesDontAttack(value) end,
-    setInvisible = function(player, value) player:setInvisible(value) end,
-    setIgnoreMovement = function(player, value) player:setIgnoreMovement(value) end,
-}
-local PLAYER_GETTERS = {
-    isInvulnerable = function(player) return player:isInvulnerable() end,
-    isZombiesDontAttack = function(player) return player:isZombiesDontAttack() end,
-    isInvisible = function(player) return player:isInvisible() end,
-    getIgnoreMovement = function(player) return player:getIgnoreMovement() end,
-}
-
-local function readFlag(player, getter)
-    local ok, value = pcall(PLAYER_GETTERS[getter], player)
-    return ok and value == true
-end
-
-local function callPlayer(player, setter, value)
-    return pcall(PLAYER_SETTERS[setter], player, value)
-end
-
--- Les quatre appels de la tenue, dans l'ordre où ils sont posés (P9F21) : protégé, hors
--- d'atteinte, caché, puis figé. C'est aussi l'ordre de la liste `calls` de `hold_applied`.
-local HOLD_CALLS = { "setInvulnerable", "setZombiesDontAttack", "setInvisible", "setIgnoreMovement" }
--- Ce que le jeu sait relire : un état qu'il dit perdu est reposé, les autres ne le sont pas.
-local HOLD_GETTERS = {
-    setInvulnerable = "isInvulnerable",
-    setZombiesDontAttack = "isZombiesDontAttack",
-    setInvisible = "isInvisible",
-    setIgnoreMovement = "getIgnoreMovement",
-}
--- P9F26 : les appels relus aussitôt posés. Le verrou de déplacement n'est compté que si le jeu
--- dit l'avoir pris : un getter absent ou qui le dément rend `no_hold_api` en le nommant, et
--- l'appel est défait sur-le-champ. C'est ce qui manquait à l'ancien levier, sans lecteur.
-local HOLD_VERIFIED = { setIgnoreMovement = "getIgnoreMovement" }
--- Joueurs (nom) dont la tenue en cours a déjà été rapportée, avec la distance rapportée : un
--- `hold_applied` par joueur et par tenue, plus un par quart de case de fuite (P9F26). Vidé
--- quand la tenue tombe (`dropHold`).
-local heldReported = {}
-
--- Vrai si l'appel est déjà posé sur ce joueur et que le jeu ne dit pas le contraire : il n'est
--- alors pas reposé. Sans lecture possible (getter absent), la note fait foi.
-local function stillSet(player, entry, call)
-    if not entry.set[call] then return false end
-    local getter = HOLD_GETTERS[call]
-    if getter == nil then return true end
-    local ok, value = pcall(PLAYER_GETTERS[getter], player)
-    return not (ok and value == false)
-end
-
--- Au centième de case : assez pour juger le quart de case, sans bruit de virgule flottante.
-local function hundredths(value)
-    return math.floor(value * 100 + 0.5) / 100
-end
-
--- Rapporte, une fois par joueur et par tenue, les appels réellement posés, dans l'ordre : le
--- journal dit ainsi si `setInvisible` a été posé pour ce joueur, et quand. Après un échec, la
--- liste s'arrête à l'appel manquant, que `no_hold_api` nomme.
--- P9F26 : le rapport porte aussi la distance parcourue depuis l'entrée en tenue
--- (`moved_tiles`, en cases) et ce point d'entrée (`anchor`). Il repart, pour le même joueur,
--- chaque fois que cette distance dépasse d'un quart de case (`HOLD_WATCH.leak_tiles`) celle
--- déjà rapportée : un verrou qui fuit se lit dans le journal, un joueur qui tient fait une ligne.
-local function reportHold(key, entry)
-    local reported = heldReported[key]
-    local moved = entry.moved
-    if reported then
-        if moved == nil or moved <= reported.moved + HOLD_WATCH.leak_tiles then return end
-    end
-    heldReported[key] = { moved = moved or 0 }
-    local calls = {}
-    for _, call in ipairs(HOLD_CALLS) do
-        if entry.set[call] then calls[#calls + 1] = call end
-    end
-    local anchor = nil
-    if entry.anchor then
-        anchor = { x = hundredths(entry.anchor.x), y = hundredths(entry.anchor.y) }
-    end
-    emit("hold_applied", {
-        player = key, calls = { [ARRAY] = calls }, moved_tiles = moved, anchor = anchor,
-    }, side)
-end
-
--- Position au sol du joueur ; nil si le jeu ne sait pas la dire (rien n'est alors mesuré).
-local function readPosition(player)
-    local ok, x, y = pcall(function() return player:getX(), player:getY() end)
-    if ok and type(x) == "number" and type(y) == "number" then return { x = x, y = y } end
-    return nil
-end
-
--- Distance en cases entre le point d'entrée en tenue et la position du moment.
-local function measureMoved(player, entry)
-    if not entry.anchor then return nil end
-    local here = readPosition(player)
-    if not here then return entry.moved end
-    local dx, dy = here.x - entry.anchor.x, here.y - entry.anchor.y
-    return hundredths(math.sqrt(dx * dx + dy * dy))
-end
-
--- Dit au client du joueur s'il est tenu, par le canal des annonces (P9F22). Best-effort : sans
--- `sendServerCommand`, le verrou du serveur reste seul, et la mesure dit s'il suffit. Le client
--- se relâche de lui-même après `30 s` sans nouvelle : tenu, il est redit toutes les
--- `HOLD_WATCH.tell_ms`. Rend faux si l'envoi a échoué : sans `sendServerCommand`, le client n'a
--- jamais été dit tenu, il n'y a rien à lui faire relâcher.
-local function tellHold(player, held)
-    if sendServerCommand == nil then return true end
-    return (pcall(sendServerCommand, player, HOLD_WATCH.channel, HOLD_WATCH.message, { held = held }))
-end
-
--- Protège, cache puis fige un joueur, à chaque passe : un joueur arrivé après la commande reçoit
--- la séquence entière à sa première passe, et ce qui est déjà posé n'est pas reposé. Rend faux
--- et le nom de l'appel manquant ; ce qui a été posé est noté dans l'entrée, pour être rendu tel
--- quel. Protégé d'abord : un joueur n'est jamais figé sans être hors d'atteinte.
-local function freezePlayer(player)
-    local key = playerKey(player)
-    local entry = heldPlayers[key]
-    if not entry then
-        entry = {
-            player = player,
-            invulnerable = readFlag(player, "isInvulnerable"),
-            shielded = readFlag(player, "isZombiesDontAttack"),
-            invisible = readFlag(player, "isInvisible"),
-            stats = captureStats(player),
-            set = {},
-            -- Position exacte : la distance se mesure depuis elle ; seul le rapport l'arrondit.
-            anchor = readPosition(player),
-        }
-        heldPlayers[key] = entry
-    elseif entry.player ~= player then
-        -- Revenu sous un nouvel objet : rien n'y est encore posé, la séquence repart entière.
-        entry.player = player
-        entry.set = {}
-        entry.toldAt = nil
-    end
-    entry.moved = measureMoved(player, entry)
-    local missing = nil
-    for _, call in ipairs(HOLD_CALLS) do
-        if not stillSet(player, entry, call) then
-            if not callPlayer(player, call, true) then
-                missing = call
-                break
-            end
-            local getter = HOLD_VERIFIED[call]
-            if getter ~= nil and not readFlag(player, getter) then
-                callPlayer(player, call, false)
-                missing = getter
-                break
-            end
-            entry.set[call] = true
-        end
-    end
-    reportHold(key, entry)
-    if missing ~= nil then return false, missing end
-    -- Le client n'est dit tenu qu'une fois le joueur protégé : jamais figé et exposé.
-    local now = getTimestampMs()
-    if entry.toldAt == nil or now - entry.toldAt >= HOLD_WATCH.tell_ms then
-        entry.toldAt = now
-        tellHold(player, true)
-    end
-    restoreStats(player, entry.stats)
-    return true
-end
-
--- Défait un appel posé. Pour un joueur parti (`gone`), l'échec ne retient rien : son objet
--- n'est plus celui de personne, et il n'y a plus de joueur figé à protéger.
-local function undo(entry, call, value, gone)
-    if not entry.set[call] then return true end
-    if not callPlayer(entry.player, call, value) and not gone then return false end
-    entry.set[call] = nil
-    return true
-end
-
--- Rend un joueur dans l'ordre inverse : visible, mobile, puis vulnérable. Si la mobilité ne
--- revient pas, la protection reste et l'entrée aussi : un prochain `release_time` réessaie.
--- De même si le client n'a pu être dit libre : il se croirait encore tenu jusqu'à son délai de
--- 30 s, immobile ; il reste donc protégé, et le relâchement rend `refused` nommant
--- `sendServerCommand` jusqu'à ce que l'envoi passe.
--- Un joueur parti entre-temps est rendu au mieux et n'empêche jamais le relâchement (P9F21).
-local function thawPlayer(key, entry, gone)
-    if not undo(entry, "setInvisible", entry.invisible, gone) then return false, "setInvisible" end
-    if not undo(entry, "setIgnoreMovement", false, gone) then return false, "setIgnoreMovement" end
-    if not gone and not tellHold(entry.player, false) then return false, "sendServerCommand" end
-    if not undo(entry, "setZombiesDontAttack", entry.shielded, gone) then
-        return false, "setZombiesDontAttack"
-    end
-    if not undo(entry, "setInvulnerable", entry.invulnerable, gone) then
-        return false, "setInvulnerable"
-    end
-    heldPlayers[key] = nil
-    return true
-end
-
--- Noms des joueurs en ligne ; nil si le jeu ne sait pas le dire : personne n'est alors tenu
--- pour parti.
-local function onlineKeys()
-    local ok, keys = pcall(function()
-        local found = {}
-        local players = onlinePlayers()
-        for i = 1, #players do found[playerKey(players[i])] = true end
-        return found
-    end)
-    if ok then return keys end
-    return nil
-end
-
--- Tient les joueurs en ligne, ou rend tous ceux que la tenue a touchés, en ligne ou non. Rend
--- faux et le premier appel manquant si un seul joueur n'a pu être tenu ou rendu. Une passe de
--- tenue s'arrête au premier joueur qu'elle ne peut tenir : la tenue tombe de toute façon.
-local function blockPlayers(blocked)
-    local missing = nil
-    if blocked then
-        local players = onlinePlayers()
-        for i = 1, #players do
-            local ok, call = freezePlayer(players[i])
-            if not ok then
-                missing = call
-                break
-            end
-        end
-    else
-        local online = onlineKeys()
-        local keys = {}
-        for key in pairs(heldPlayers) do keys[#keys + 1] = key end
-        for _, key in ipairs(keys) do
-            local gone = online ~= nil and not online[key]
-            local ok, call = thawPlayer(key, heldPlayers[key], gone)
-            if not ok and missing == nil then missing = call end
-        end
-    end
-    return missing == nil, missing
-end
-
--- Best-effort : l'écran de pause dit au joueur qu'on l'attend ; son échec ne lève pas le gel.
-local function showPaused(shown)
-    pcall(function() setShowPausedMessage(shown) end)
-end
-
-local function readTimeOfDay()
-    local ok, time = pcall(function() return getGameTime():getTimeOfDay() end)
-    if ok and type(time) == "number" then return time end
-    return nil
-end
-
-local function writeTimeOfDay(time)
-    return pcall(function() getGameTime():setTimeOfDay(time) end)
-end
-
--- Pas d'avant la tenue. Un pas déjà au ralenti (tenue sauvée par un serveur tombé) n'est pas
--- une valeur d'avant : on rend alors le pas normal, 1.
-local function readMultiplier()
-    local ok, value = pcall(function() return getGameTime():getTrueMultiplier() end)
-    if ok and type(value) == "number" and value > HOLD_MULTIPLIER then return value end
-    return 1
-end
-
-local function writeMultiplier(value)
-    return pcall(function() getGameTime():setMultiplier(value) end)
-end
-
--- Lève toute la tenue : plus d'heure réappliquée, pas de temps rendu, joueurs rendus, écran
--- de pause retiré. Rend faux et l'appel manquant si le pas ou un joueur n'a pu être rendu.
-local function dropHold()
-    heldTime = nil
-    local missing = nil
-    if heldMultiplier ~= nil then
-        if not multiplierChanged then
-            heldMultiplier = nil
-        elseif writeMultiplier(heldMultiplier) then
-            heldMultiplier = nil
-            multiplierChanged = false
-        else
-            missing = "setMultiplier"
-        end
-    end
-    showPaused(false)
-    heldReported = {}
-    local thawed, call = blockPlayers(false)
-    if not thawed and missing == nil then missing = call end
-    return missing == nil, missing
-end
-
--- Tous les leviers de la passe ; rend faux et le premier appel manquant.
-local function applyHold(time)
-    if not writeTimeOfDay(time) then return false, "setTimeOfDay" end
-    if not writeMultiplier(HOLD_MULTIPLIER) then return false, "setMultiplier" end
-    multiplierChanged = true
-    return blockPlayers(true)
-end
-
--- Réappliquée à chaque passe, même monde en pause : un joueur arrivé pendant la tenue est
--- protégé et figé dès sa première passe, et l'heure ne garde jamais plus d'une passe d'avance.
--- Un joueur qu'on ne peut tenir (API absente à son arrivée) fait tomber la tenue entière,
--- rendue une seule fois `refused`, `no_hold_api` et l'appel, sous le `seq` de `hold_time` :
--- le service annonce un départ non figé.
-local function holdTick()
-    if heldTime == nil then return end
-    local ok, call = applyHold(heldTime)
-    if ok then return end
-    local seq = heldSeq
-    heldSeq = nil
-    dropHold()
-    if seq ~= nil then
-        emitResult(seq, holdRefused(call))
-        flushOut()
-    end
-end
-
--- Idempotente : renvoyée sur une tenue déjà active, elle garde l'heure captée la première fois.
-handlers.hold_time = function(cmd)
-    local time = heldTime or readTimeOfDay()
-    if time == nil then return holdRefused("getTimeOfDay") end
-    if heldMultiplier == nil then heldMultiplier = readMultiplier() end
-    local ok, call = applyHold(time)
-    if not ok then
-        heldSeq = nil
-        dropHold()
-        return holdRefused(call)
-    end
-    heldTime = time
-    heldSeq = cmd.seq
-    showPaused(true)
-    return { status = "applied" }
-end
-
--- Rien de tenu : `applied`. Un joueur qu'on ne peut rendre mobile garde sa protection, et le
--- relâchement rend `refused` : le service le relance, et ne lance pas le duel sans lui.
-handlers.release_time = function()
-    heldSeq = nil
-    local ok, call = dropHold()
-    if not ok then return holdRefused(call) end
-    return { status = "applied" }
-end
-
--- Commandes qui visent le monde, pas un joueur : elles s'appliquent serveur vide.
-local WORLD_COMMANDS = { hold_time = true, release_time = true }
-
 -- Annonces (P9F22) ---------------------------------------------------------------------
 --
 -- Le service décide de chaque annonce et l'écrit dans `in` sous le `kind` `announce`, avec son
@@ -1412,9 +990,6 @@ local function emitCaps()
         build = getCore():getGameAndBuildVersion(),
         mod = MOD_VERSION,
         protocol = PROTOCOL,
-        -- Le mod comprend `hold_time` et `release_time` (P9F10) ; le jeu, lui, peut encore les
-        -- refuser par `no_hold_api`.
-        hold = true,
         hooks = hooks,
         functions = functions,
         atoms = jsonArray(atoms),
@@ -1488,7 +1063,7 @@ local function applyCommand(cmd)
         return { status = "failed", reason = "unknown_kind" }
     end
     -- Une annonce se dit au joueur endormi ou au volant comme aux autres.
-    if WORLD_COMMANDS[cmd.kind] or cmd.kind == ANNOUNCE_KIND then return handler(cmd) end
+    if cmd.kind == ANNOUNCE_KIND then return handler(cmd) end
     local player = onlinePlayers()[1]
     local reason = refusalReason(player, cmd)
     if reason then
@@ -1497,7 +1072,7 @@ local function applyCommand(cmd)
     return handler(cmd, player)
 end
 
-emitResult = function(seq, result)
+local function emitResult(seq, result)
     emit("cmd_result", {
         seq = seq,
         status = result.status,
@@ -1506,8 +1081,6 @@ emitResult = function(seq, result)
         spread = result.spread,
         targeted = result.targeted,
         sex = result.sex,
-        -- P9F11 : l'appel du jeu qui manque, pour `no_hold_api`.
-        call = result.call,
         -- P9F22 : vrai pour une annonce, dont le `seq` n'est pas celui d'une commande.
         announce = result.announce,
     }, side)
@@ -1533,9 +1106,8 @@ local function applyDueCommands(now)
                 end
                 emitResult(entry.cmd.seq, result)
             end
-            -- Le service attend ce résultat au lobby pour annoncer un départ non figé ; et un
-            -- refus d'annonce (`no_hud_api`) pour repasser à `servermsg` sans tarder.
-            if WORLD_COMMANDS[entry.cmd.kind] or (announced and result) then flushOut() end
+            -- Un refus d'annonce (`no_hud_api`) permet le repli rapide sur `servermsg`.
+            if announced and result then flushOut() end
         else
             index = index + 1
         end
@@ -1663,8 +1235,6 @@ end
 local function runStep()
     local ok, err = pcall(step)
     if not ok then logError(err) end
-    ok, err = pcall(holdTick)
-    if not ok then logError(err) end
 end
 
 -- Point d'entrée hors tick (P9F10) : avec `PauseEmpty=true`, un serveur vide ne tique pas,
@@ -1696,8 +1266,7 @@ end
 -- Tiqueur. `OnTickEvenPaused` tire en tête de `IngameState.updateInternal`, avant que le
 -- serveur ne teste `PauseEmpty` : il passe donc monde en pause, et la boucle lit `in`,
 -- acquitte et bat même serveur vide. `OnTick`, sauté en pause, n'en est que le secours : dès
--- qu'`OnTickEvenPaused` a tiré une fois, il ne fait plus que réappliquer la tenue, après la
--- mise à jour de l'heure de la passe.
+-- qu'`OnTickEvenPaused` a tiré une fois, une seule passe de communication suffit.
 local evenPaused = false
 if Events.OnTickEvenPaused and Events.OnTickEvenPaused.Add then
     pcall(Events.OnTickEvenPaused.Add, function()
@@ -1708,10 +1277,6 @@ end
 
 hooks.OnTick = Events.OnTick ~= nil
 Events.OnTick.Add(function()
-    if evenPaused then
-        local ok, err = pcall(holdTick)
-        if not ok then logError(err) end
-        return
-    end
+    if evenPaused then return end
     runStep()
 end)

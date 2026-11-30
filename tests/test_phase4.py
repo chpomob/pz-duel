@@ -20,6 +20,162 @@ from test_rules import GO_DEFAULTS, GO_OVERRIDES, INVALID_GO_DURATIONS
 from test_guest_launcher import observable_binary  # noqa: F401
 
 
+@pytest.mark.parametrize("action", ["ready", "open_game", "simulate_join"])
+def test_mock_ready_leaves_locks_available_to_continuation(runtime, monkeypatch, action):
+    """A concurrent continuation must finish before the action takes _ready_lock."""
+    from threading import Thread
+    from doubles.waiting import WAIT_S
+
+    engine = Engine("mock", runtime=runtime)
+    engine._change_state(lambda current: setattr(current, "config", {"mode": "host"}))
+    lobby = open_coordinator(engine)
+    submit = engine.submit_ready
+    workers, completed = [], []
+
+    def continue_and_read():
+        try:
+            engine.continue_start(lobby)
+        except ActionRefused:
+            pass  # No decision is pending, but the operation still takes both locks.
+        completed.append(engine.snapshot()["phase"])
+
+    def concurrent_submit(side, identity, **kwargs):
+        worker = Thread(target=continue_and_read, daemon=True)
+        workers.append(worker)
+        worker.start()
+        worker.join(WAIT_S)
+        assert not worker.is_alive()
+        return submit(side, identity, **kwargs)
+
+    monkeypatch.setattr(engine, "submit_ready", concurrent_submit)
+    try:
+        ok, message = engine.action(action)
+        assert ok, message
+        assert completed == ["lobby"]
+        assert engine._mock_start_actions == {}
+    finally:
+        for worker in workers:
+            worker.join(WAIT_S)
+
+
+@pytest.mark.parametrize("action, method", [
+    ("ready", "_open_game"), ("simulate_join", "_simulate_join"),
+    ("continue_start", "_continue_start_action"),
+])
+def test_mock_action_does_not_cross_lobbies_during_admission(runtime, monkeypatch, action, method):
+    engine = Engine("mock", runtime=runtime)
+    engine._change_state(lambda current: setattr(current, "config", {"mode": "host"}))
+    old_lobby = open_coordinator(engine)
+    perform = getattr(engine, method)
+
+    def replace_before_admission(admitted_lobby):
+        with engine.lock:
+            engine._open_start()
+        return perform(admitted_lobby)
+
+    monkeypatch.setattr(engine, method, replace_before_admission)
+    assert engine.action(action) == (False, "lobby de démarrage indisponible")
+    public = engine.snapshot()["start"]
+    assert public["lobby_id"] != old_lobby
+    assert public["explicit_ready"] == {"A": False, "B": False}
+    assert engine._mock_participants == set()
+    assert engine._mock_start_actions == {}
+
+
+@pytest.mark.parametrize("coordinator", [("mock", "host")], indirect=True)
+@pytest.mark.parametrize("action", ["ready", "open_game", "simulate_join", "continue_start"])
+@pytest.mark.parametrize("writer_in_flight", [False, True])
+def test_mock_admission_survives_pump_and_journal_wait(
+    coordinator, monkeypatch, action, writer_in_flight,
+):
+    """The real mock pump keeps the lobby open even while Condition.wait releases its lock."""
+    from queue import Queue
+    from doubles.waiting import WAIT_S
+
+    engine, wall, mono, path = coordinator
+    engine._change_state(lambda current: current.config.update(duration_s=60))
+    ticks, waits = Queue(), Queue()
+    paused, resume, writing = Event(), Event(), Event()
+    monkeypatch.setattr(engine, "_open_invite", lambda _: None)
+
+    def sleep(seconds):
+        waits.put(seconds)
+        return ticks.get(timeout=WAIT_S)
+
+    monkeypatch.setattr(engine, "_sleep", sleep)
+    with ThreadPoolExecutor(3) as pool:
+        pump = pool.submit(engine._phase_lobby)
+        writer = None
+        try:
+            assert waits.get(timeout=WAIT_S) == engine.go_timing["go_poll_s"]
+            if action == "continue_start":
+                mono.now += engine.go_timing["go_timeout_s"]
+                assert engine.snapshot()["start"]["timeout_latched"]
+                assert engine.action("ready")[0]
+                assert engine.action("simulate_join")[0]
+            else:
+                first = "ready" if action == "simulate_join" else "simulate_join"
+                assert engine.action(first)[0]
+
+            if writer_in_flight:
+                record = engine._match._record_state
+
+                def blocked_record(*args):
+                    writing.set()
+                    assert resume.wait(WAIT_S)
+                    return record(*args)
+
+                monkeypatch.setattr(engine._match, "_record_state", blocked_record)
+                with engine.lock:
+                    engine._queue_start_record("test_writer")
+                writer = pool.submit(engine._flush_start_records)
+                assert writing.wait(WAIT_S)
+                wait = engine._start_written.wait
+
+                def journal_wait(*args, **kwargs):
+                    paused.set()
+                    return wait(*args, **kwargs)
+
+                monkeypatch.setattr(engine._start_written, "wait", journal_wait)
+            else:
+                method = "continue_start" if action == "continue_start" else "submit_ready"
+                submit = getattr(engine, method)
+
+                def pause_after_submit(*args, **kwargs):
+                    result = submit(*args, **kwargs)
+                    paused.set()
+                    assert resume.wait(WAIT_S)
+                    return result
+
+                monkeypatch.setattr(engine, method, pause_after_submit)
+
+            pending = pool.submit(engine.action, action)
+            assert paused.wait(WAIT_S)
+            # A complete pump pass may admit both arrivals, but must await the action
+            # before entering countdown. Snapshot remains available during the fsync.
+            ticks.put(True)
+            assert waits.get(timeout=WAIT_S) == engine.go_timing["go_poll_s"]
+            public = engine.snapshot()
+            assert public["phase"] == "lobby"
+            assert public["start"]["start_eligible"]
+            assert public["start"]["connected"] == {"A": True, "B": True}
+            assert not pending.done()
+            resume.set()
+            ok, message = pending.result(timeout=WAIT_S)
+            assert ok, message
+            assert engine._mock_start_actions == {}
+            assert engine._mock_launched == {"A", "B"}
+            ticks.put(True)
+            assert waits.get(timeout=WAIT_S) == 1.0  # First countdown tick.
+            assert engine.snapshot()["phase"] == "countdown"
+        finally:
+            resume.set()
+            ticks.put(False)
+            pump.result(timeout=WAIT_S)
+            if writer is not None:
+                writer.result(timeout=WAIT_S)
+
+
 def initial_start() -> dict:
     return {
         "phase": "idle",
@@ -1033,6 +1189,7 @@ def test_p4_refused_simulated_join_releases_its_slot(coordinator, monkeypatch):
     with monkeypatch.context() as patch:
         patch.setattr(engine, "submit_ready", cancelled_ready)
         assert engine.action("simulate_join") == (False, "lobby de démarrage indisponible")
+    assert engine._mock_start_actions == {}
     assert engine._mock_participants == set()
     assert engine.snapshot()["start"]["explicit_ready"] == {"A": False, "B": False}
     engine._stop.clear()
@@ -1057,6 +1214,7 @@ def test_p4_refused_old_simulated_join_preserves_new_lobby_slot(coordinator, mon
 
     monkeypatch.setattr(engine, "submit_ready", replaced_lobby_ready)
     assert engine.action("simulate_join") == (False, "lobby de démarrage indisponible")
+    assert engine._mock_start_actions == {}
     assert engine.snapshot()["start"]["lobby_id"] != old_lobby
     side = "A" if engine._referee() else "B"
     assert engine._mock_participants == {side}

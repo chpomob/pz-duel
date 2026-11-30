@@ -25,6 +25,7 @@ import threading
 import time
 import uuid
 from collections import deque
+from contextlib import contextmanager
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import asdict
 from functools import partial
@@ -798,6 +799,7 @@ class RealMatch:
         # Camps sans joueur ou muets : leur monde est figé (`PauseEmpty=true`), dérive suspendue.
         self._paused: set[str] = set()
         self._drift_s: float | None = None
+        # P10 : état historique inactif, retiré avec ses méthodes en P12.
         # Tenue (P9F10). `_hold_opened` : la première passe du lobby a décidé. `_held_sides` :
         # camps qui ont reçu `hold_time`. `_world_seqs` : `(camp, seq)` → `kind`, pour lire
         # leurs `cmd_result`.
@@ -853,7 +855,7 @@ class RealMatch:
             side: CommandChannel(side, lua_dir, clock=monotonic, policy=runtime) for side in SIDES
         }
         self._readers = {
-            side: OutReader(channel.out_path, side, _reader_catalog(effects))
+            side: OutReader(channel.out_path, side, effects)
             for side, channel in self._channels.items()
         }
         self._journal: Journal | None = None
@@ -1008,9 +1010,6 @@ class RealMatch:
         if exited and self._core is None:
             return self.lost_server()
         if self._countdown_over(now_ms):
-            if (held := self._unreleased_refusal()) is not None:
-                self._on_state(lambda state: state.set_step(held.step, STATUS_ERROR, held.message))
-                return held.message
             self._enter_running(now_ms)
         for side in exited:
             self._readers[side].aim_at_end()
@@ -1023,8 +1022,7 @@ class RealMatch:
         self._poll_acks()
         refusal = None if self._reading_behind() else self._advance(now_ms)
         self._publish(now_ms)
-        held = [side for side in SIDES if self._hold_view[side]["status"] == HOLD_HELD]
-        self._announce(lambda announcer: announcer.waiting(now_ms, dict(self.players), held))
+        self._announce(lambda announcer: announcer.waiting(now_ms, dict(self.players), []))
         if refusal is None:
             return None
         self._on_state(lambda state: state.set_step(refusal.step, STATUS_ERROR, refusal.message))
@@ -1453,11 +1451,8 @@ class RealMatch:
         self._last_age.pop(side, None)
 
     def _drift_open(self) -> bool:
-        """La dérive se mesure dès le relâchement (P9F10) : l'attente du lobby n'en est pas.
-
-        Sans tenue, faute de relâchement, elle part de `running`, comme avant.
-        """
-        return self._released_ms is not None or self._core is not None
+        """Ouvre le repère à running ; l’attente et le décompte ne sont pas du match."""
+        return self._core is not None
 
     def _track_age(self, side: str, age: float) -> None:
         """Suit l'âge du monde d'un camp, et repose le repère au retour d'une relance.
@@ -1647,9 +1642,6 @@ class RealMatch:
     def _take_event(self, side: str, event: Mapping[str, Any], now_ms: int) -> None:
         """Avant le match, l'événement se journalise ici ; ensuite, le cœur l'écrit à son tick."""
         kind, data = event["kind"], event["data"]
-        if kind == HOLD_APPLIED:
-            self._take_hold_applied(side, data)
-            return
         if kind == CMD_RESULT and data.get(ANNOUNCE_KIND) is True:
             # P9F22 : le résultat d'une annonce a son propre compteur de `seq`. Il ne va ni au
             # journal, ni au cœur, ni aux commandes en attente : une annonce n'est pas du match.
@@ -1688,7 +1680,6 @@ class RealMatch:
         elif kind == CMD_RESULT:
             self._unresolved[side].discard(data["seq"])
             self._take_probe_result(side, data, now_ms)
-            self._take_hold_result(side, data, now_ms)
 
     def _take_early_death(self, event: Mapping[str, Any], now_ms: int) -> None:
         """Retient une mort d'avant `running` : l'`event` s'écrira au tick qui la juge.
@@ -1816,8 +1807,6 @@ class RealMatch:
         if self._countdown_end_ms is not None:
             self._tick_countdown(self._countdown_end_ms - now_ms)
             return None
-        if refusal := self._hold_or_release(now_ms):
-            return refusal
         self._send_probes(now_ms)
         if refusal := self._failed_probes(now_ms):
             return refusal
@@ -1834,12 +1823,8 @@ class RealMatch:
         """Une sonde par camp à sa première connexion, hors du cœur : `mt` nul, `seq` réservé.
 
         Un essai suivant garde l'échéance du premier : `probe_timeout_s` borne toute la sonde.
-        Sous tenue, les sondes attendent le relâchement : un zombie ne naît pas près d'un joueur
-        figé, et `hold_time` comme `release_time` prennent leur `seq` avant toute sonde. Le
-        dernier `seq` d'avant `running` reste donc celui d'une sonde, seul que le rejeu réserve.
+        Le dernier `seq` d’avant `running` reste celui d’une sonde, que le rejeu réserve.
         """
-        if self._held_sides and self._released_ms is None:
-            return
         for side, player in self.players.items():
             probe = self._probes.get(side)
             if player is None or not (probe is None or self._retry_due(probe, now_ms)):
@@ -2263,10 +2248,6 @@ class RealMatch:
             "table": self._announced_table(),
             "attribution": self._attribution,
             "spawn": spawn,
-            "hold": {
-                side: {**view, "players": copy.deepcopy(self._hold_players[side])}
-                for side, view in self._hold_view.items()
-            },
             # P9F22 : `hud`, texte flottant ; `chat`, `servermsg` seul, que le lobby signale.
             "announce": self._announce_channels(),
             # L'attribution ne se mesure qu'en fin de match : rien à en conclure avant.
@@ -2465,6 +2446,9 @@ class Engine:
         self._go_delivered: set[str] = set()
         self._mock_participants: set[str] = set()
         self._mock_launched: set[str] = set()
+        # Actions mock en cours, par lobby : le pump garde le lobby ouvert pendant
+        # leurs écritures de journal, sans retenir `self.lock` ni `_ready_lock`.
+        self._mock_start_actions: dict[str, int] = {}
         self._start_wall_origin = 0.0
         self._start_mono_origin = 0.0
         self.state.reset_steps()
@@ -3079,16 +3063,38 @@ class Engine:
         return self._presets[0]
 
     # -- actions ---------------------------------------------------------
+    @contextmanager
+    def _mock_start_action(self) -> Iterator[str | None]:
+        """Diffère le décompte jusqu'à la fin des actions du lobby simulé."""
+        if self.real:
+            yield None
+            return
+        with self.lock:
+            lobby = self.state.start.lobby_id
+            if lobby is not None:
+                self._mock_start_actions[lobby] = self._mock_start_actions.get(lobby, 0) + 1
+        try:
+            yield lobby
+        finally:
+            with self.lock:
+                if lobby is not None:
+                    remaining = self._mock_start_actions[lobby] - 1
+                    if remaining:
+                        self._mock_start_actions[lobby] = remaining
+                    else:
+                        del self._mock_start_actions[lobby]
+
     def action(self, name: str, payload: dict | None = None) -> tuple[bool, str]:
         payload = payload or {}
         if not isinstance(name, str) or name not in ACTIONS:
             return False, f"action inconnue: {name}"
-        if name in ("ready", "open_game"):
-            return self._open_game()
-        if name == "continue_start":
-            return self._continue_start_action()
-        if name == "simulate_join":
-            return self._simulate_join()
+        if name in ("ready", "open_game", "continue_start", "simulate_join"):
+            with self._mock_start_action() as lobby:
+                if name in ("ready", "open_game"):
+                    return self._open_game(lobby)
+                if name == "continue_start":
+                    return self._continue_start_action(lobby)
+                return self._simulate_join(lobby)
         with self.lock:
             phase = self.state.phase
             if self._closing and name in ("start", "rematch"):
@@ -3130,12 +3136,14 @@ class Engine:
         self._flush_start_records()
         return result
 
-    def _simulate_join(self) -> tuple[bool, str]:
+    def _simulate_join(self, admitted_lobby: str | None) -> tuple[bool, str]:
         with self.lock:
             if self.real:
                 return False, "action indisponible avec de vrais serveurs"
             if self.state.phase != "lobby":
                 return False, "personne à faire entrer (phase %s)" % self.state.phase
+            if self.state.start.lobby_id != admitted_lobby:
+                return False, "lobby de démarrage indisponible"
             side = "A" if self._referee() and "A" not in self._mock_participants else "B"
             if side in self._mock_participants:
                 return False, "l'adversaire est déjà là"
@@ -3273,7 +3281,7 @@ class Engine:
             self.state.log(message, "warn")
             return False, message
 
-    def _open_game(self) -> tuple[bool, str]:
+    def _open_game(self, admitted_lobby: str | None) -> tuple[bool, str]:
         """Compatibilité : Ready prépare A, puis attend le go commun avant tout client."""
         with self.lock:
             if self._referee():
@@ -3281,6 +3289,8 @@ class Engine:
             phase = self.state.phase
             if phase != "lobby":
                 return False, f"impossible d'ouvrir le jeu en phase {phase} : il s'ouvre au lobby"
+            if not self.real and self.state.start.lobby_id != admitted_lobby:
+                return False, "lobby de démarrage indisponible"
             lobby = self.state.start.lobby_id
             if self._local_launch_go is not None or self._local_dispatching is not None:
                 return self._already_launched()
@@ -3293,8 +3303,10 @@ class Engine:
         except (ClientLaunchError, OSError) as exc:
             return self._local_client_error(exc, lobby)
 
-    def _continue_start_action(self) -> tuple[bool, str]:
+    def _continue_start_action(self, admitted_lobby: str | None) -> tuple[bool, str]:
         with self.lock:
+            if not self.real and self.state.start.lobby_id != admitted_lobby:
+                return False, "lobby de démarrage indisponible"
             lobby = self.state.start.lobby_id
         try:
             self.continue_start(lobby)
@@ -4592,17 +4604,18 @@ class Engine:
                 return self._cancel_state()
             with self.lock:
                 self._reconcile_start()
-                if self.state.start.start_eligible():
-                    break
-        with self.lock:
-            # Même règle que `RealMatch._enter_countdown` : vu sous `self.lock`, un arrêt
-            # engagé (`claim_idle_stop`, `shutdown`) n'ouvre pas de duel.
-            stopping = self._stop.is_set() or not self.state.start.start_eligible()
-            if not stopping:
-                self.state.set_step("lobby", "ok", "les deux joueurs sont connectés")
-                self.state.phase = "countdown"
-                self.state.clock = {"remaining_s": self.state.config["duration_s"], "drift_s": 0}
-                self.state.log("décompte")
+                # Admission d'action et entrée en décompte partagent cette section.
+                # Une attente de journal peut libérer le verrou sans lever cette barrière.
+                stopping = self._stop.is_set()
+                if not stopping:
+                    if (self._mock_start_actions.get(lobby, 0)
+                            or not self.state.start.start_eligible()):
+                        continue
+                    self.state.set_step("lobby", "ok", "les deux joueurs sont connectés")
+                    self.state.phase = "countdown"
+                    self.state.clock = {"remaining_s": self.state.config["duration_s"], "drift_s": 0}
+                    self.state.log("décompte")
+                break
         if stopping:
             return self._cancel_state()
         for n in (3, 2, 1):

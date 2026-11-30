@@ -517,6 +517,10 @@ class HudServer(PausedServer):
             "getFileReader": self._reader,
             "getFileWriter": self._writer,
             "getGameTime": lambda: self.time,
+            "getClimateManager": lambda: lua_mod.Stub(
+                transmitServerStartRain=lambda intensity: None,
+                transmitServerStopRain=lambda: None,
+            ),
             "getOnlinePlayers": lambda: lua_mod.Online(self.online),
             "getServerName": lambda: "duelA",
             "getTimestampMs": lambda: self.now,
@@ -657,22 +661,40 @@ def test_announcement_seq_is_apart_from_the_command_seq():
     commandes qui suivent. Mutation : faire avancer `lastCmdSeq` par l'annonce écarte sans un
     mot la commande du match de même `seq` ou de `seq` moindre."""
     server = HudServer()
-    server.online.append(FreezablePlayer("durand"))
+    player = FreezablePlayer("durand")
+    player.isAsleep = lambda: False
+    player.getVehicle = lambda: None
+    server.online.append(player)
     server.announce(50)
     server.paused_pass()
     assert len(server.relayed) == 1
     assert json.loads(server.acks[-1])["seq"] == 0
 
-    server.send(1, "hold_time")
+    server.commands += dump_line({
+        "v": 1, "seq": 1, "kind": "weather_rain", "duration_s": 10,
+    })
     server.announce(51, "second", "wave")
+    server.paused_pass()
+
     server.paused_pass()
 
     assert server.result(1)["status"] == "applied"
     assert "announce" not in server.result(1)
-    # P9F26 : la tenue passe aussi par ce canal (`hold`) ; seules les annonces comptent ici.
     announced = [args for _, _, command, args in server.relayed if command == "announce"]
     assert [args["seq"] for args in announced] == [50, 51]
     assert json.loads(server.acks[-1])["seq"] == 1
+
+    # Une commande peut aussi reprendre exactement le seq d'une annonce déjà relayée.
+    server.commands += dump_line({
+        "v": 1, "seq": 51, "kind": "weather_rain", "duration_s": 10,
+    })
+    server.paused_pass()
+    server.paused_pass()
+    assert [r["data"] for r in server.lines("cmd_result") if not r["data"].get("announce")] == [
+        {"seq": 1, "status": "applied"}, {"seq": 51, "status": "applied"},
+    ]
+    assert json.loads(server.acks[-1])["seq"] == 51
+    assert [args["seq"] for _, _, _, args in server.relayed] == [50, 51]
 
 
 # -- mod, côté client : l'affichage, et rien d'autre ------------------------------------------

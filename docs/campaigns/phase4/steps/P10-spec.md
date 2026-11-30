@@ -53,6 +53,21 @@ touché.
 
 Hold code shares tick and command plumbing with legitimate operations; deleting whole listeners can reintroduce the empty-server contract deadlock; source-name checks alone could accept renamed protection behavior; removing Lua ahead of its engine consumer strands the match in a release wait, so both must change together.
 
+## Suivi de revue distinct : coordination des actions mock
+
+Les constats A1–A3 de `../loop-out/P10/phase4/02_review_1.json` concernent une
+correction de concurrence des actions P9, distincte de la suppression hold/release.
+Son périmètre, ses tests et ses risques sont décrits dans l'entrée « P10 review
+follow-up: Coordinate mock actions with countdown » du plan.
+
+Supprimer les verrous moteur externes autour de `submit_ready` : l'ordre reste
+`_ready_lock` puis `self.lock`, et les écritures de journal restent hors du verrou
+moteur. Enregistrer les actions mock en cours par lobby, avec retrait en `finally`;
+le pump observe ces enregistrements et ouvre le décompte dans une même section
+critique. Un `Condition.wait` libère entièrement le RLock, sans supprimer cet
+enregistrement. Couvrir un écrivain déjà actif, les lectures et continuations
+concurrentes, les refus et le remplacement du lobby.
+
 ## Vérification
 
 - Gate de l'étape : `/home/chpo/pz-duel/.venv/bin/python -m pytest -q -p no:cacheprovider`

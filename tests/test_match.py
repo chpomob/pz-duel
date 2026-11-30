@@ -16,7 +16,6 @@ import pytest
 
 import test_lua_attribution as lua_mod
 from doubles.fake_mod import EMPTY_AGE_PER_BEAT, EmptyServer, FakeMod
-from doubles.mini_lua import LuaError
 from test_contract import (
     L_S,
     MS,
@@ -2809,12 +2808,12 @@ def test_rematch(engine_rig, presets):
     assert duel.replays()
 
 
-# P9F10 : pause forcée tant qu'un joueur manque, relâchée quand les deux sont là ----------
+# Helpers partagés des commandes et doubles Lua ------------------------------------
 
 
 @pytest.fixture
 def hold_caps(monkeypatch):
-    """Les `caps` des camps donnés disent `hold`, comme le vrai mod : le service peut les tenir."""
+    """Anciennes capacités : le moteur doit ignorer leur annonce de tenue."""
 
     def announce(sides: tuple[str, ...] = SIDES) -> None:
         line = FakeMod.line
@@ -2842,311 +2841,6 @@ def wait_command(rig, mod: FakeMod, kind: str) -> dict:
 
 def kinds(mod: FakeMod) -> list[str]:
     return [command["kind"] for command in in_commands(mod)]
-
-
-def world_result(mod: FakeMod, seq: int, status: str, **extra: str) -> bytes:
-    """`cmd_result` d'une commande de monde, `call` compris (P9F11), comme l'écrit le mod."""
-    return mod.emit("cmd_result", {"seq": seq, "status": status, **extra})
-
-
-class HoldDuel(Duel):
-    """`Duel` dont les deux mods savent tenir : la sonde ne part qu'au relâchement."""
-
-    def wait_holds(self) -> dict[str, dict]:
-        return {side: wait_command(self.rig, self.mods[side], "hold_time") for side in SIDES}
-
-    def arrive(self, side: str, age: float = 0.0) -> None:
-        self.mods[side].beat(age=age, players=(PLAYERS[side],))
-        self.rig.until(lambda s: s["players"][side] == PLAYERS[side])
-
-    def confirm_release(self, side: str, status: str = "applied", **extra: str) -> dict:
-        """Attend le dernier `release_time` du camp et y répond comme le mod."""
-        self.rig.until(lambda _: "release_time" in kinds(self.mods[side]), expected="release_time")
-        release = [c for c in in_commands(self.mods[side]) if c["kind"] == "release_time"][-1]
-        world_result(self.mods[side], release["seq"], status, **extra)
-        return release
-
-    def join_and_resolve(self) -> None:
-        self.wait_holds()
-        for side in SIDES:
-            self.arrive(side)
-        for side in SIDES:
-            self.confirm_release(side)
-        for side in SIDES:
-            probe = wait_command(self.rig, self.mods[side], "probe_spawn")
-            self.mods[side].cmd_result(probe["seq"], "applied", spawned=1)
-
-
-def test_hold_is_sent_to_both_sides_while_a_player_is_missing(engine_rig, hold_caps):
-    """Lobby ouvert, personne : `hold_time` part aux deux camps, et rien d'autre.
-
-    Mutation : retirer l'envoi de `hold_time` dans `_hold_or_release` laisse `in` vide.
-    """
-    hold_caps()
-    duel = HoldDuel(engine_rig)
-    holds = duel.wait_holds()
-
-    assert [holds[side]["seq"] for side in SIDES] == [1, 2]
-    assert holds["A"]["origin"] == {"rule": "hold_time"}
-    duel.arrive("A")
-    duel.sync_pump()
-    # Le joueur seul reste tenu : ni relâchement, ni sonde qui ferait naître un zombie près de lui.
-    assert kinds(duel.mods["A"]) == kinds(duel.mods["B"]) == ["hold_time"]
-    duel.mods["A"].cmd_result(holds["A"]["seq"], "applied")
-    state = engine_rig.until(lambda s: s["capabilities"]["hold"]["A"]["status"] == "held")
-    assert state["phase"] == "lobby"
-    assert any("tenu en pause" in log["msg"] for log in state["logs"])
-    [record] = [r for r in duel.records("hold_command") if r["side"] == "A"]
-    assert record["mt"] is None
-    assert record["data"]["command"] == holds["A"]
-
-
-def test_release_goes_once_to_both_sides_before_the_probes(engine_rig, hold_caps):
-    """Les deux joueurs identifiés : `release_time` aux deux camps, une fois, puis les sondes.
-
-    Un départ au lobby puis un retour ne re-tiennent ni ne relâchent une seconde fois.
-    Mutation : relâcher à chaque passe où les deux sont là (sans le garde de `_released_ms`)
-    multiplie `release_time`.
-    """
-    hold_caps()
-    duel = HoldDuel(engine_rig)
-    duel.wait_holds()
-    duel.arrive("A")
-    duel.arrive("B")
-    for side in SIDES:
-        wait_command(engine_rig, duel.mods[side], "release_time")
-    duel.sync_pump()
-    # Écrit n'est pas relâché : sans `applied` des deux mods, aucune sonde ne part.
-    for side in SIDES:
-        assert kinds(duel.mods[side]) == ["hold_time", "release_time"]
-    duel.confirm_release("A")
-    duel.sync_pump()
-    assert "probe_spawn" not in kinds(duel.mods["B"])
-    duel.confirm_release("B")
-    probes = {side: wait_command(engine_rig, duel.mods[side], "probe_spawn") for side in SIDES}
-
-    for side in SIDES:
-        assert kinds(duel.mods[side]) == ["hold_time", "release_time", "probe_spawn"]
-    releases = [in_commands(duel.mods[side])[1]["seq"] for side in SIDES]
-    assert releases == [3, 4]
-    assert [probes[side]["seq"] for side in SIDES] == [5, 6]
-    assert any("repartent" in log["msg"] for log in duel.state()["logs"])
-
-    duel.mods["A"].beat(players=())
-    engine_rig.until(lambda s: s["players"]["A"] is None)
-    duel.arrive("A")
-    duel.sync_pump()
-    for side in SIDES:
-        assert kinds(duel.mods[side]) == ["hold_time", "release_time", "probe_spawn"]
-    assert len(duel.records("hold_command")) == 4
-
-
-def test_held_match_replays_with_commands_after_the_probes(engine_rig, hold_caps):
-    """Le dernier `seq` d'avant `running` est une sonde : le rejeu réserve ce que le cœur a réservé.
-
-    Mutation : sondes envoyées dès l'arrivée et relâchement après elles (`_send_probes` sans
-    attente, puis `_hold_or_release`) : le cœur réserve un `release_time`, le rejeu la seule
-    sonde, et `replays` échoue sur le `seq` de la première commande.
-    """
-    hold_caps()
-    duel = HoldDuel(engine_rig)
-    duel.start_match()
-    duel.at_match(1)
-    duel.kills("A", 1)
-    [command] = [c for c in in_commands(duel.mods["B"]) if c["kind"] == "spawn_pop"]
-    assert command["seq"] == 7
-    duel.at_match(duel.state()["config"]["duration_s"])
-    state = duel.finish()
-
-    assert state["result"]["winner"] == "A"
-    assert duel.replays()
-
-
-def test_refused_hold_is_announced_and_never_blocks(engine_rig, hold_caps):
-    """`no_hold_api` sur A : le lobby l'écrit, et le duel part quand même.
-
-    Mutations : ne pas annoncer le refus (`_take_hold_result` muet) ; faire attendre le décompte
-    sur une tenue confirmée (`held` ou `released`) bloque ce match au lobby.
-    """
-    hold_caps()
-    duel = HoldDuel(engine_rig)
-    holds = duel.wait_holds()
-    duel.mods["A"].cmd_result(holds["A"]["seq"], "refused", reason="no_hold_api")
-    state = engine_rig.until(lambda s: s["capabilities"]["hold"]["A"]["status"] == "refused")
-
-    assert state["capabilities"]["hold"]["A"]["reason"] == "refused no_hold_api"
-    assert state["capabilities"]["hold"]["B"]["status"] == "sent"
-    warning = next(log for log in state["logs"] if "départ non figé" in log["msg"])
-    assert warning["level"] == "warn"
-    assert "no_hold_api" in warning["msg"]
-
-    duel.start_match()
-    state = duel.state()
-    assert state["phase"] == "running"
-    assert state["capabilities"]["hold"]["A"]["status"] == "refused"
-    assert state["capabilities"]["hold"]["B"]["status"] == "released"
-
-
-def test_late_hold_refusal_is_announced(engine_rig, hold_caps):
-    """Tenue appliquée, puis rendue `refused` par le mod (joueur arrivé non figeable) : annoncé.
-
-    Mutation : oublier le `seq` de la tenue dès son `applied` ignore le refus différé.
-    """
-    hold_caps()
-    duel = HoldDuel(engine_rig)
-    holds = duel.wait_holds()
-    duel.mods["A"].cmd_result(holds["A"]["seq"], "applied")
-    engine_rig.until(lambda s: s["capabilities"]["hold"]["A"]["status"] == "held")
-
-    duel.mods["A"].cmd_result(holds["A"]["seq"], "refused", reason="no_hold_api")
-    state = engine_rig.until(lambda s: s["capabilities"]["hold"]["A"]["status"] == "refused")
-
-    assert state["capabilities"]["hold"]["A"]["reason"] == "refused no_hold_api"
-    assert any("camp A : départ non figé" in log["msg"] for log in state["logs"])
-
-
-def fail_release_writes(duel: Duel, side: str, times: int | None) -> None:
-    """`in` du camp refuse `release_time` `times` fois (toujours si `None`), le reste passe."""
-    channel = duel.engine._match._channels[side]
-    write = channel.write
-    left = [times]
-
-    def failing(command):
-        if command["kind"] == "release_time" and (left[0] is None or left[0] > 0):
-            if left[0] is not None:
-                left[0] -= 1
-            raise TRANSPORT_FAILURE
-        return write(command)
-
-    channel.write = failing
-
-
-def test_unwritten_release_is_retried_before_the_probes(engine_rig, hold_caps):
-    """`release_time` vers A non écrit : A reste tenu, aucune sonde ne part, puis il est relancé.
-
-    Mutation : oublier le camp en échec (sans `_pending_release`) laisse A figé et lance les
-    sondes, donc le match, avec un joueur qui ne peut pas bouger.
-    """
-    hold_caps()
-    duel = HoldDuel(engine_rig)
-    duel.wait_holds()
-    fail_release_writes(duel, "A", 1)
-    duel.arrive("A")
-    duel.arrive("B")
-    wait_command(engine_rig, duel.mods["B"], "release_time")
-    state = engine_rig.until(
-        lambda s: s["capabilities"]["hold"]["A"]["status"] == "release_refused"
-    )
-    duel.sync_pump()
-    assert kinds(duel.mods["A"]) == ["hold_time"]
-    assert kinds(duel.mods["B"]) == ["hold_time", "release_time"]
-    assert any("relâchement refusé" in log["msg"] for log in state["logs"])
-
-    duel.at(engine_rig.runtime["probe_retry_s"])
-    for side in SIDES:
-        duel.confirm_release(side)
-    for side in SIDES:
-        wait_command(engine_rig, duel.mods[side], "probe_spawn")
-        assert kinds(duel.mods[side]) == ["hold_time", "release_time", "probe_spawn"]
-    # La sonde part en cours de passe : l'état n'est publié qu'à la fin de celle-ci.
-    duel.sync_pump()
-    assert duel.state()["capabilities"]["hold"]["A"]["status"] == "released"
-
-
-def test_release_never_written_refuses_the_lobby(engine_rig, hold_caps):
-    """`release_time` vers A jamais écrit : passé `probe_timeout_s`, le lobby refuse le match.
-
-    Mutation : relancer sans borne laisse le lobby attendre pour toujours.
-    """
-    hold_caps()
-    duel = HoldDuel(engine_rig)
-    duel.wait_holds()
-    fail_release_writes(duel, "A", None)
-    duel.arrive("A")
-    duel.arrive("B")
-    duel.confirm_release("B")
-    duel.at(engine_rig.runtime["probe_retry_s"])
-    assert duel.state()["phase"] == "lobby"
-
-    duel.at(PROBE_TIMEOUT_S)
-    state = engine_rig.wait("error")
-
-    assert "relâchement impossible du camp A après 30 s" in state["error"]
-    assert kinds(duel.mods["A"]) == ["hold_time"]
-    assert "probe_spawn" not in kinds(duel.mods["B"])
-
-
-def test_mod_without_hold_is_announced_and_keeps_the_early_probe(engine_rig, hold_caps):
-    """B ne sait pas tenir : annoncé, jamais bloqué ; A seul reçoit `hold_time`.
-
-    Mutation : envoyer `hold_time` sans regarder `caps` écrit une commande que B ne connaît pas.
-    """
-    hold_caps(("A",))
-    duel = HoldDuel(engine_rig)
-    wait_command(engine_rig, duel.mods["A"], "hold_time")
-    state = engine_rig.until(lambda s: s["capabilities"]["hold"]["B"]["status"] == "unsupported")
-
-    assert any("camp B : départ non figé" in log["msg"] for log in state["logs"])
-    duel.sync_pump()
-    assert kinds(duel.mods["B"]) == []
-
-
-def test_without_any_hold_the_probe_leaves_at_first_sight(engine_rig):
-    """Aucun mod ne sait tenir : comportement d'avant P9F10, la sonde part à l'arrivée du joueur."""
-    lobby = Lobby(engine_rig, PRESET)
-    seq = lobby.join("A")
-
-    assert kinds(lobby.mods["A"]) == ["probe_spawn"]
-    assert seq == 1
-    # La sonde est écrite en cours de passe, l'état publié à sa fin : on attend la publication.
-    state = lobby.wait_for(
-        lambda s: s["capabilities"]["hold"]["A"]["status"] != "off",
-        expected="tenue publiée après la première passe du lobby",
-    )
-    assert {side: state["capabilities"]["hold"][side]["status"] for side in SIDES} == {
-        "A": "unsupported",
-        "B": "unsupported",
-    }
-
-
-def test_drift_starts_at_the_release(engine_rig, presets, hold_caps):
-    """La dérive part du premier `beat` d'après le relâchement, pas du lobby ni de `t0`.
-
-    A, tenu sans succès, vieillit au lobby (1,0 → 3,0) : ce n'est pas une dérive. Après le
-    relâchement, A avance de 0,01 h de plus que B avant `t0` : c'en est une, de 0,375 s à
-    `day_length` 1. Mutations : mesurer depuis le lobby invalide le match ; mesurer depuis
-    `running` rend 0.
-    """
-    edit_preset(presets, day_length=1)
-    hold_caps()
-    duel = HoldDuel(engine_rig)
-    duel.wait_holds()
-    duel.arrive("A", age=1.0)
-    duel.beat("A", age=3.0)
-    duel.arrive("B", age=5.0)
-    for side in SIDES:
-        duel.confirm_release(side)
-    engine_rig.until(lambda s: any("relâchement confirmé" in log["msg"] for log in s["logs"]))
-    duel.beat("A", age=3.0)
-    duel.beat("B", age=5.0)
-    for side in SIDES:
-        probe = wait_command(engine_rig, duel.mods[side], "probe_spawn")
-        duel.mods[side].cmd_result(probe["seq"], "applied", spawned=1)
-    duel.t0_s = duel.rig.runtime["countdown_s"]
-    state = engine_rig.wait("countdown", "error")
-    assert state["phase"] == "countdown", state["error"]
-    duel.beat("A", age=3.01)
-    duel.beat("B", age=5.0)
-    duel.at_match(0)
-    engine_rig.wait("running")
-
-    duel.at_match(1)
-    duel.beat("A", age=3.02)
-    duel.beat("B", age=5.01)
-    state = duel.reach(2)
-
-    assert state["phase"] == "running"
-    assert state["clock"]["drift_s"] == 0.375
 
 
 # Le vrai `DuelCore.lua`, monde en pause : rien ne tire `OnTick` -----------------------
@@ -3303,8 +2997,7 @@ class PausedServer:
         self.fire("OnTickEvenPaused")
 
     def lines(self, kind: str) -> list[dict]:
-        # Le catalogue des lecteurs du moteur : `hold_applied` (P9F21) y est admis, comme en vrai.
-        catalog = engine_module._reader_catalog(load_effects())
+        catalog = load_effects()
         events = [parse_event(line, catalog) for line in "".join(self.out).splitlines()]
         return [event for event in events if event["kind"] == kind]
 
@@ -3326,7 +3019,7 @@ def test_caps_leave_at_server_start_with_pause_empty(runtime):
 
     [caps] = server.lines("caps")
     assert caps["src"] == "A"
-    assert caps["data"]["hold"] is True
+    assert "hold" not in caps["data"]
     assert caps["data"]["hooks"]["OnTick"] is True
     # Un second démarrage ne réémet rien : la session est ouverte une fois.
     server.fire("OnServerStarted")
@@ -3334,690 +3027,25 @@ def test_caps_leave_at_server_start_with_pause_empty(runtime):
 
 
 def test_paused_ticker_reads_applies_and_acks(runtime):
-    """Monde en pause : `OnTickEvenPaused` lit `in`, tient le monde et acquitte, sans `OnTick`.
+    """Monde vide en pause : une sonde est traitée et acquittée sans `OnTick`.
 
     Mutation : retirer l'enregistrement sur `OnTickEvenPaused` : ni `ack` ni `cmd_result`.
     """
     server = PausedServer()
-    server.paused_pass()
+    server.fire("OnServerStarted")
     assert len(server.lines("caps")) == 1
 
-    server.send(1, "hold_time")
+    server.send(1, "probe_spawn")
     server.paused_pass()
+    server.paused_pass()  # vidage du résultat, au rythme normal de FLUSH_MS
 
     assert json.loads(server.acks[-1])["seq"] == 1
-    assert server.result(1)["status"] == "applied"
-
-
-def test_hold_freezes_players_and_time_until_release():
-    """`hold_time` fige le joueur présent, puis celui qui arrive, et l'heure ; `release_time` rend.
-
-    Mutation : ne plus réappliquer l'heure dans `holdTick` laisse l'heure filer à 9,5.
-    """
-    server = PausedServer()
-    host = FreezablePlayer("hote")
-    server.online.append(host)
-    server.fire("OnServerStarted")
-    server.send(1, "hold_time")
-    server.paused_pass()
-
-    assert server.result(1)["status"] == "applied"
-    assert host.blocked
-    assert server.paused_message == [True]
-    server.time.time = 9.5
-    server.fire("OnTick")
-    assert server.time.time == 9.0
-    late = FreezablePlayer("retard")
-    server.online.append(late)
-    server.paused_pass()
-    assert late.blocked
-    assert server.time.time == 9.0
-
-    # Renvoyée, la tenue garde l'heure captée la première fois.
-    server.time.time = 9.25
-    server.send(2, "hold_time")
-    server.paused_pass()
-    assert server.result(2)["status"] == "applied"
-    assert server.time.time == 9.0
-
-    server.send(3, "release_time")
-    server.paused_pass()
-    assert server.result(3)["status"] == "applied"
-    assert not host.blocked and not late.blocked
-    assert server.paused_message[-1] is False
-    server.time.time = 9.75
-    server.fire("OnTick")
-    server.paused_pass()
-    assert server.time.time == 9.75
-
-
-def test_missing_freeze_api_refuses_the_hold():
-    """Sans `setIgnoreMovement`, `hold_time` rend `refused`, `no_hold_api`, et ne tient rien.
-
-    Mutation : ignorer l'échec de `blockPlayers` rend `applied` et fige l'heure quand même.
-    """
-
-
-    class StiffPlayer(FreezablePlayer):
-        setIgnoreMovement = None
-
-    server = PausedServer()
-    server.online.append(StiffPlayer("ancien"))
-    server.fire("OnServerStarted")
-    server.send(1, "hold_time")
-    server.paused_pass()
-
-    assert server.result(1) == {
-        "seq": 1,
-        "status": "refused",
-        "reason": "no_hold_api",
-        "call": "setIgnoreMovement",
-    }
-    server.time.time = 9.5
-    server.paused_pass()
-    assert server.time.time == 9.5
-
-
-def test_hold_shields_players_and_freezes_their_needs():
-    """Le monde tourne encore sous le joueur figé : zombies sans prise sur lui, besoins figés.
-
-    Mutations : retirer `setZombiesDontAttack(true)` de `freezePlayer` laisse le joueur
-    attaquable ; retirer `restoreStats` laisse la faim filer ; ne pas rendre la protection
-    d'avant la tenue laisse un joueur invulnérable pendant le duel.
-    """
-    server = PausedServer()
-    host = FreezablePlayer("hote")
-    admin = FreezablePlayer("admin")
-    admin.shielded = True
-    server.online.extend([host, admin])
-    server.fire("OnServerStarted")
-    server.send(1, "hold_time")
-    server.paused_pass()
-
-    assert server.result(1)["status"] == "applied"
-    assert host.shielded and admin.shielded
-    host.needs.values["HUNGER"] = 0.6
-    host.needs.values["THIRST"] = 0.7
-    server.fire("OnTick")
-    assert host.needs.values["HUNGER"] == 0.25
-    assert host.needs.values["THIRST"] == 0.25
-
-    server.send(2, "release_time")
-    server.paused_pass()
-    assert server.result(2)["status"] == "applied"
-    assert not host.shielded
-    assert admin.shielded
-    host.needs.values["HUNGER"] = 0.6
-    server.fire("OnTick")
-    assert host.needs.values["HUNGER"] == 0.6
-
-
-def test_missing_shield_api_refuses_the_hold():
-    """Sans `setZombiesDontAttack`, un joueur figé serait une proie : `no_hold_api`.
-
-    Mutation : sortir `setZombiesDontAttack` du `pcall` exigé de `freezePlayer` rend `applied`.
-    """
-
-    class Exposed(FreezablePlayer):
-        setZombiesDontAttack = None
-
-    server = PausedServer()
-    player = Exposed("nu")
-    server.online.append(player)
-    server.fire("OnServerStarted")
-    server.send(1, "hold_time")
-    server.paused_pass()
-
-    assert server.result(1) == {
-        "seq": 1,
-        "status": "refused",
-        "reason": "no_hold_api",
-        "call": "setZombiesDontAttack",
-    }
-    assert not player.blocked
-
-
-def test_late_player_that_cannot_be_frozen_drops_the_hold():
-    """Tenue posée serveur vide ; le joueur arrivé ensuite ne peut être figé : refus différé.
-
-    Le mod rend `refused`, `no_hold_api` sous le `seq` de `hold_time`, lâche l'heure et rend
-    les joueurs déjà figés. Mutation : ignorer le retour de `blockPlayers` dans `holdTick`
-    ne produit qu'un seul résultat, `applied`, et garde l'heure figée.
-    """
-
-    class StiffPlayer(FreezablePlayer):
-        setIgnoreMovement = None
-
-    server = PausedServer()
-    server.fire("OnServerStarted")
-    server.send(1, "hold_time")
-    server.paused_pass()
-    assert server.result(1)["status"] == "applied"
-
-    server.online.append(StiffPlayer("tard"))
-    server.paused_pass()
-
-    results = [r["data"] for r in server.lines("cmd_result") if r["data"]["seq"] == 1]
-    assert results == [
-        {"seq": 1, "status": "applied"},
-        {"seq": 1, "status": "refused", "reason": "no_hold_api", "call": "setIgnoreMovement"},
-    ]
-    assert server.paused_message[-1] is False
-    server.time.time = 9.5
-    server.paused_pass()
-    assert server.time.time == 9.5
-    # Une seule annonce : la tenue tombée ne se réannonce pas.
-    assert len([r for r in server.lines("cmd_result") if r["data"]["seq"] == 1]) == 2
-
-
-def test_hold_stops_the_simulation_step_and_release_restores_it():
-    """La simulation elle-même s'arrête : le pas de temps du monde tombe, puis revient.
-
-    Mutations : retirer `writeMultiplier(HOLD_MULTIPLIER)` de `hold_time` laisse le pas à 1,5 ;
-    ne pas le réappliquer dans `holdTick` le laisse à la valeur remise par le jeu ; ne pas rendre
-    `heldMultiplier` dans `dropHold` laisse le duel au ralenti.
-    """
-    server = PausedServer(time=WorldTime(multiplier=1.5))
-    host = FreezablePlayer("hote")
-    server.online.append(host)
-    server.fire("OnServerStarted")
-    server.send(1, "hold_time")
-    server.paused_pass()
-
-    assert server.result(1)["status"] == "applied"
-    assert 0 < server.time.multiplier <= 0.0001
-    server.time.multiplier = 1.0
-    server.fire("OnTick")
-    assert 0 < server.time.multiplier <= 0.0001
-
-    # Renvoyée, la tenue garde le pas d'avant capté la première fois.
-    server.send(2, "hold_time")
-    server.paused_pass()
-    assert server.result(2)["status"] == "applied"
-
-    server.send(3, "release_time")
-    server.paused_pass()
-    assert server.result(3)["status"] == "applied"
-    assert server.time.multiplier == 1.5
-
-
-def test_hold_saved_by_a_crashed_server_resumes_at_normal_speed():
-    """Un pas resté au ralenti (serveur tombé sous tenue) n'est pas rendu tel quel : 1."""
-    server = PausedServer(time=WorldTime(multiplier=0.0001))
-    server.fire("OnServerStarted")
-    server.send(1, "hold_time")
-    server.paused_pass()
-    server.send(2, "release_time")
-    server.paused_pass()
-
-    assert server.result(2)["status"] == "applied"
-    assert server.time.multiplier == 1
-
-
-def test_missing_step_api_refuses_the_hold():
-    """Sans `setMultiplier`, la simulation tournerait : `no_hold_api`, rien n'est tenu.
-
-    Le relâchement qui suit n'a aucun pas à rendre : `applied`, sinon le service, qui attend
-    sa confirmation, annulerait le duel. Mutations : sortir `writeMultiplier` du test de
-    `hold_time` rend `applied` ; exiger de rendre le pas sans qu'il ait été posé rend
-    `release_time` `refused`.
-    """
-
-    class Unstoppable(WorldTime):
-        setMultiplier = None
-
-    server = PausedServer(time=Unstoppable())
-    host = FreezablePlayer("hote")
-    server.online.append(host)
-    server.fire("OnServerStarted")
-    server.send(1, "hold_time")
-    server.paused_pass()
-
-    assert server.result(1) == {
-        "seq": 1,
-        "status": "refused",
-        "reason": "no_hold_api",
-        "call": "setMultiplier",
-    }
-    assert not host.blocked
-    server.time.time = 9.5
-    server.paused_pass()
-    assert server.time.time == 9.5
-
-    server.send(2, "release_time")
-    server.paused_pass()
-    assert server.result(2) == {"seq": 2, "status": "applied"}
-
-
-def test_missing_clock_api_refuses_the_hold():
-    """Sans `setTimeOfDay`, même refus : le duel part sans verrou, et le service l'annonce."""
-
-    class FixedTime:
-        def getTimeOfDay(self) -> float:
-            return 9.0
-
-        def getWorldAgeHours(self) -> float:
-            return 9.0
-
-    server = PausedServer(time=FixedTime())
-    host = FreezablePlayer("hote")
-    server.online.append(host)
-    server.fire("OnServerStarted")
-    server.send(1, "hold_time")
-    server.paused_pass()
-
-    assert server.result(1)["reason"] == "no_hold_api"
-    assert not host.blocked
-
-
-# P9F11 : la tenue est complète, et le relâchement confirmé ---------------------------
-
-
-def test_held_player_loses_no_health_and_released_player_does():
-    """A1. Tenu : invulnérable, aucun coup ne lui ôte de vie ; relâché : les coups portent.
-
-    Protégé avant d'être figé, rendu mobile avant d'être rendu vulnérable. Mutations : retirer
-    `setInvulnerable(true)` de `freezePlayer` fait perdre de la vie au joueur tenu ; inverser
-    l'ordre de `thawPlayer` (vulnérable d'abord) échoue sur l'ordre des appels.
-    """
-    server = PausedServer()
-    host = FreezablePlayer("hote")
-    server.online.append(host)
-    server.fire("OnServerStarted")
-    server.send(1, "hold_time")
-    server.paused_pass()
-
-    assert server.result(1)["status"] == "applied"
-    assert host.invulnerable and host.blocked
-    # Posés une fois (P9F21), toujours dans cet ordre : protégé, caché (P9F12), puis figé.
-    assert host.calls[:3] == [
-        ("setInvulnerable", True),
-        ("setInvisible", True),
-        ("setIgnoreMovement", True),
-    ]
-    assert set(host.calls) == {
-        ("setInvulnerable", True),
-        ("setInvisible", True),
-        ("setIgnoreMovement", True),
-    }
-    for _ in range(20):
-        host.bitten()
-        server.fire("OnTick")
-    assert host.health == 100.0
-
-    host.calls.clear()
-    server.send(2, "release_time")
-    server.paused_pass()
-    assert server.result(2)["status"] == "applied"
-    assert host.calls == [
-        ("setInvisible", False),
-        ("setIgnoreMovement", False),
-        ("setInvulnerable", False),
-    ]
-    assert not host.invulnerable and not host.blocked
-    host.bitten()
-    assert host.health == 90.0
-
-
-def test_godmode_admin_stays_invulnerable_after_the_release():
-    """La tenue rend l'invulnérabilité d'avant elle : un admin invulnérable le reste."""
-    server = PausedServer()
-    admin = FreezablePlayer("admin")
-    admin.invulnerable = True
-    server.online.append(admin)
-    server.fire("OnServerStarted")
-    server.send(1, "hold_time")
-    server.paused_pass()
-    server.send(2, "release_time")
-    server.paused_pass()
-
-    assert server.result(2)["status"] == "applied"
-    assert admin.invulnerable and not admin.blocked
-
-
-def test_missing_invulnerable_api_refuses_the_hold():
-    """A1. Sans `setInvulnerable`, on ne prétend pas tenir un joueur qu'on ne protège pas.
-
-    Le joueur n'est pas figé : un joueur immobile et exposé est pire qu'un départ non figé.
-    Mutation : sortir `setInvulnerable` des appels exigés de `freezePlayer` rend `applied`.
-    """
-
-    class Mortal(FreezablePlayer):
-        setInvulnerable = None
-
-    server = PausedServer()
-    player = Mortal("mortel")
-    server.online.append(player)
-    server.fire("OnServerStarted")
-    server.send(1, "hold_time")
-    server.paused_pass()
-
-    assert server.result(1) == {
-        "seq": 1,
-        "status": "refused",
-        "reason": "no_hold_api",
-        "call": "setInvulnerable",
-    }
-    assert not player.blocked
-
-
-def test_player_that_cannot_move_again_keeps_its_protection():
-    """Relâchement partiel : la mobilité ne revient pas, l'invulnérabilité reste, `refused`.
-
-    Un second `release_time` (relance du service) finit le travail. Mutation : rendre la
-    vulnérabilité avant la mobilité laisse un joueur figé et exposé.
-    """
-    server = PausedServer()
-    host = FreezablePlayer("hote")
-    server.online.append(host)
-    server.fire("OnServerStarted")
-    server.send(1, "hold_time")
-    server.paused_pass()
-
-    def stuck(blocked: bool) -> None:
-        # Une exception Java du jeu, que `pcall` attrape comme une erreur Lua.
-        if not blocked:
-            raise LuaError("bloqué")
-        host.blocked = blocked
-
-    host.setIgnoreMovement = stuck
-    server.send(2, "release_time")
-    server.paused_pass()
-    assert server.result(2) == {
-        "seq": 2,
-        "status": "refused",
-        "reason": "no_hold_api",
-        "call": "setIgnoreMovement",
-    }
-    assert host.blocked and host.invulnerable
-
-    del host.setIgnoreMovement
-    server.send(3, "release_time")
-    server.paused_pass()
-    assert server.result(3)["status"] == "applied"
-    assert not host.blocked and not host.invulnerable
-
-
-def test_release_with_nothing_held_is_applied():
-    """Tenue refusée plus tôt (API absente) : le relâchement n'a rien à rendre, `applied`.
-
-    Sans cela, un camp sans `setIgnoreMovement` bloquerait le duel au lobby pour toujours.
-    """
-
-    class StiffPlayer(FreezablePlayer):
-        setIgnoreMovement = None
-
-    server = PausedServer()
-    player = StiffPlayer("raide")
-    server.online.append(player)
-    server.fire("OnServerStarted")
-    server.send(1, "hold_time")
-    server.paused_pass()
-    assert server.result(1)["status"] == "refused"
-    assert not player.invulnerable
-
-    server.send(2, "release_time")
-    server.paused_pass()
-    assert server.result(2)["status"] == "applied"
-
-
-def test_player_joining_after_the_hold_is_held_at_the_next_tick():
-    """A3. Tenue posée serveur vide ; le joueur qui arrive est figé et protégé au tick suivant.
-
-    Aucune commande ne le vise : seule la réapplication à chaque passe (`holdTick`) le tient.
-    Mutation : ne figer qu'à la réception de `hold_time` laisse le retardataire libre.
-    """
-    server = PausedServer()
-    server.fire("OnServerStarted")
-    server.send(1, "hold_time")
-    server.paused_pass()
-    assert server.result(1)["status"] == "applied"
-
-    late = FreezablePlayer("retard")
-    server.online.append(late)
-    server.fire("OnTick")
-
-    assert late.blocked and late.invulnerable and late.shielded
-    late.bitten()
-    assert late.health == 100.0
-    assert [r["data"]["status"] for r in server.lines("cmd_result")] == ["applied"]
-
-
-def test_late_player_missing_api_is_announced_once_with_its_call():
-    """A3. API absente à l'arrivée du joueur : un seul `cmd_result`, qui nomme l'appel.
-
-    Mutation : réannoncer à chaque passe (sans remettre `heldSeq` à nil) multiplie les refus.
-    """
-
-    class Mortal(FreezablePlayer):
-        setInvulnerable = None
-
-    server = PausedServer()
-    server.fire("OnServerStarted")
-    server.send(1, "hold_time")
-    server.paused_pass()
-    server.online.append(Mortal("mortel"))
-    for _ in range(5):
+    assert server.result(1) == {"seq": 1, "status": "refused", "reason": "no_player"}
+    assert server.online == []
+    for _ in range(10):
         server.paused_pass()
-        server.fire("OnTick")
-
-    refusals = [r["data"] for r in server.lines("cmd_result") if r["data"]["status"] != "applied"]
-    assert refusals == [
-        {"seq": 1, "status": "refused", "reason": "no_hold_api", "call": "setInvulnerable"}
-    ]
-
-
-def test_late_refusal_names_the_call_and_the_lobby_stops_claiming_a_hold(engine_rig, hold_caps):
-    """A3, côté service : `held` seulement sur `applied`, et un refus tardif l'efface.
-
-    `sent` ne vaut pas `held` : l'UI n'écrit « Start frozen » que pour `held`. Mutations :
-    poser `held` à l'écriture de `hold_time` ; garder `held` après le refus tardif.
-    """
-    hold_caps()
-    duel = HoldDuel(engine_rig)
-    holds = duel.wait_holds()
-    duel.sync_pump()
-    assert duel.state()["capabilities"]["hold"]["A"]["status"] == "sent"
-
-    duel.mods["A"].cmd_result(holds["A"]["seq"], "applied")
-    engine_rig.until(lambda s: s["capabilities"]["hold"]["A"]["status"] == "held")
-    world_result(
-        duel.mods["A"], holds["A"]["seq"], "refused", reason="no_hold_api", call="setInvulnerable"
-    )
-    state = engine_rig.until(lambda s: s["capabilities"]["hold"]["A"]["status"] == "refused")
-
-    assert state["capabilities"]["hold"]["A"]["reason"] == "refused no_hold_api (setInvulnerable)"
-    assert any("setInvulnerable" in log["msg"] for log in state["logs"])
-    script = (Path(engine_module.__file__).parent.parent / "ui" / "app.js").read_text("utf-8")
-    assert "status(side) === 'held'" in script
-    assert "status !== 'off'" not in script
-
-
-def test_refused_release_is_retried_then_the_match_starts(engine_rig, hold_caps):
-    """A2. Le mod refuse le relâchement de A une fois : A reste en attente, relancé, puis confirmé.
-
-    Ni sonde ni décompte tant que A n'a pas rendu `applied`. Mutations : poser `_released_ms`
-    à l'écriture (avant la confirmation) lance les sondes vers un A encore figé ; avaler le
-    refus (le compter comme confirmé) ne relance jamais `release_time`.
-    """
-    hold_caps()
-    duel = HoldDuel(engine_rig)
-    duel.wait_holds()
-    duel.arrive("A")
-    duel.arrive("B")
-    duel.confirm_release("B")
-    first = duel.confirm_release("A", "refused", reason="no_hold_api", call="setIgnoreMovement")
-    state = engine_rig.until(
-        lambda s: s["capabilities"]["hold"]["A"]["status"] == "release_refused"
-    )
-    assert "setIgnoreMovement" in state["capabilities"]["hold"]["A"]["reason"]
-    duel.sync_pump()
-    assert kinds(duel.mods["A"]) == ["hold_time", "release_time"]
-    assert "probe_spawn" not in kinds(duel.mods["B"])
-
-    duel.at(engine_rig.runtime["probe_retry_s"])
-    engine_rig.until(lambda _: kinds(duel.mods["A"]).count("release_time") == 2)
-    second = duel.confirm_release("A")
-    assert second["seq"] > first["seq"]
-    for side in SIDES:
-        probe = wait_command(engine_rig, duel.mods[side], "probe_spawn")
-        duel.mods[side].cmd_result(probe["seq"], "applied", spawned=1)
-    duel.t0_s = engine_rig.runtime["probe_retry_s"] + engine_rig.runtime["countdown_s"]
-    state = engine_rig.wait("countdown", "error")
-    assert state["phase"] == "countdown", state["error"]
-    duel.at_match(0)
-    state = engine_rig.wait("running", "error")
-    assert state["phase"] == "running", state["error"]
-    assert state["capabilities"]["hold"]["A"]["status"] == "released"
-
-
-def test_release_never_confirmed_refuses_the_match_and_names_the_side(engine_rig, hold_caps):
-    """A2. A refuse toujours son relâchement : relancé, jamais confirmé, le match ne démarre pas.
-
-    Mutation : relancer sans borne laisse le lobby attendre ; avaler le refus lance le duel.
-    """
-    hold_caps()
-    duel = HoldDuel(engine_rig)
-    duel.wait_holds()
-    duel.arrive("A")
-    duel.arrive("B")
-    duel.confirm_release("B")
-    duel.confirm_release("A", "refused", reason="no_hold_api", call="setIgnoreMovement")
-    retry_s = engine_rig.runtime["probe_retry_s"]
-    for count in (2, 3):
-        duel.at(retry_s * (count - 1))
-        engine_rig.until(lambda _, n=count: kinds(duel.mods["A"]).count("release_time") == n)
-        duel.confirm_release("A", "refused", reason="no_hold_api", call="setIgnoreMovement")
-    assert duel.state()["phase"] == "lobby"
-
-    duel.at(PROBE_TIMEOUT_S)
-    state = engine_rig.wait("error", "running")
-
-    assert state["phase"] == "error"
-    assert "relâchement impossible du camp A après 30 s" in state["error"]
-    assert "probe_spawn" not in kinds(duel.mods["A"]) + kinds(duel.mods["B"])
-
-
-def test_countdown_never_ends_in_running_with_a_side_still_held(engine_rig, hold_caps):
-    """A2, dernier verrou : à la fin du décompte, un camp tenu non relâché annule le duel.
-
-    Le chemin normal n'y mène pas (sondes et décompte attendent la confirmation) : l'état est
-    forcé ici pour éprouver le garde de `_countdown_over`. Mutation : retirer
-    `_unreleased_refusal` du passage en `running` lance le duel avec A figé.
-    """
-    hold_caps()
-    duel = HoldDuel(engine_rig)
-    duel.join_and_resolve()
-    state = engine_rig.wait("countdown", "error")
-    assert state["phase"] == "countdown", state["error"]
-    match = duel.engine._match
-    match._awaiting_release.add("A")
-    match._released_ms = None
-
-    duel.t0_s = engine_rig.runtime["countdown_s"]
-    duel.at_match(0)
-    state = engine_rig.wait("error", "running")
-
-    assert state["phase"] == "error"
-    assert "camp A encore tenu à la fin du décompte" in state["error"]
-    assert "running" not in duel.phases()
-
-
-# P9F12 : le joueur tenu est invisible et muet -----------------------------------------
-
-
-def test_held_player_is_invisible_before_frozen_and_visible_after_release():
-    """Tenu : invisible, posé après la protection et avant le gel ; relâché : visible d'abord.
-
-    Mutations : retirer `setInvisible(true)` de `freezePlayer` laisse le joueur attirer les
-    zombies ; le poser après `setIgnoreMovement` échoue sur l'ordre ; ne pas le défaire dans
-    `thawPlayer` laisse un joueur invisible pendant le duel.
-    """
-    server = PausedServer()
-    host = FreezablePlayer("hote")
-    server.online.append(host)
-    server.fire("OnServerStarted")
-    server.send(1, "hold_time")
-    server.paused_pass()
-
-    assert server.result(1)["status"] == "applied"
-    assert host.invisible and not host.attracts_zombies()
-    order = [call for call, value in host.calls if value]
-    assert order[:3] == ["setInvulnerable", "setInvisible", "setIgnoreMovement"]
-
-    host.calls.clear()
-    server.send(2, "release_time")
-    server.paused_pass()
-    assert server.result(2)["status"] == "applied"
-    assert host.calls[0] == ("setInvisible", False)
-    assert not host.invisible and host.attracts_zombies()
-
-
-def test_player_joining_during_the_hold_is_invisible_at_the_next_tick():
-    """Un joueur qui arrive pendant la tenue est caché au tick suivant, sans commande.
-
-    Mutation : retirer `setInvisible(true)` de `freezePlayer` le laisse visible.
-    """
-    server = PausedServer()
-    server.fire("OnServerStarted")
-    server.send(1, "hold_time")
-    server.paused_pass()
-
-    late = FreezablePlayer("retard")
-    server.online.append(late)
-    server.fire("OnTick")
-
-    assert late.invisible and late.blocked
-    assert [r["data"]["status"] for r in server.lines("cmd_result")] == ["applied"]
-
-
-def test_missing_invisible_api_refuses_the_hold():
-    """Sans `setInvisible`, on ne prétend pas cacher le joueur : `no_hold_api` nommant l'appel.
-
-    Le joueur n'est pas figé, et l'heure n'est pas tenue. Mutation : sortir `setInvisible` des
-    appels exigés de `freezePlayer` (ignorer l'échec du `pcall`) rend `applied`.
-    """
-
-    class Seen(FreezablePlayer):
-        setInvisible = None
-
-    server = PausedServer()
-    player = Seen("vu")
-    server.online.append(player)
-    server.fire("OnServerStarted")
-    server.send(1, "hold_time")
-    server.paused_pass()
-
-    assert server.result(1) == {
-        "seq": 1,
-        "status": "refused",
-        "reason": "no_hold_api",
-        "call": "setInvisible",
-    }
-    assert not player.blocked
-    server.time.time = 9.5
-    server.paused_pass()
-    assert server.time.time == 9.5
-
-
-def test_already_invisible_admin_stays_invisible_after_the_release():
-    """La tenue rend l'invisibilité d'avant elle : un admin déjà invisible le reste.
-
-    Mutation : rendre `setInvisible(false)` en dur dans `thawPlayer` démasque l'admin.
-    """
-    server = PausedServer()
-    admin = FreezablePlayer("admin")
-    admin.invisible = True
-    server.online.append(admin)
-    server.fire("OnServerStarted")
-    server.send(1, "hold_time")
-    server.paused_pass()
-    server.send(2, "release_time")
-    server.paused_pass()
-
-    assert server.result(2)["status"] == "applied"
-    assert admin.invisible and not admin.blocked
-
+    assert server.lines("beat")[-1]["data"]["players"] == []
+    assert len(server.lines("cmd_result")) == 1  # les relectures ne rejouent pas la sonde
 
 
 # -- P9F14 : mode arbitre — deux invités, aucun joueur sur la machine qui héberge ----------------
@@ -4204,3 +3232,213 @@ def test_event_without_a_fact_keeps_its_three_keys():
 
     assert set(state.events[0]) == {"t", "side", "text"}
     assert state.events[1]["what"] == {"event": "zombie_kill", "by": "A"}
+
+
+# P10: the no-hold server protocol and its live consumer cut over together.
+
+
+def authorize_no_hold_start(duel, degraded=False):
+    """Prepare actual coordinator authority; arrivals still come from mod telemetry."""
+    engine = duel.engine
+    lobby = duel.state()["start"]["lobby_id"]
+    if degraded:
+        seq = duel.join("A")
+        duel.rig.until(lambda s: s["start"]["pending_decision"] is not None)
+        engine.submit_ready("B", lobby)
+        approved = engine.continue_start(lobby)
+        assert approved["degraded"] and approved["implicit_ready"]["A"]
+        duel.mods["A"].cmd_result(seq, "applied", spawned=1)
+    else:
+        for side in SIDES:
+            engine.submit_ready(side, lobby)
+    statuses = [engine.start_status(side, lobby) for side in SIDES]
+    assert all(status["launch_authorized"] for status in statuses)
+    assert statuses[0]["go"] == statuses[1]["go"]
+    return statuses[0]["go"]
+
+
+@pytest.mark.parametrize("degraded", [False, True], ids=["normal", "approved-bypass"])
+@pytest.mark.parametrize("legacy_caps", [False, True], ids=["no-hold-mod", "stale-capability"])
+def test_p10_complete_match_without_hold_commands_or_results(
+    engine_rig, hold_caps, degraded, legacy_caps,
+):
+    """Probes, countdown, telemetry, command sequencing and replay require no release.
+
+    Even a stale capability claim cannot switch the engine back onto the removed wire.
+    """
+    if legacy_caps:
+        hold_caps()
+    duel = Duel(engine_rig)
+    duel.sync_pump()
+    assert all(in_commands(mod) == [] for mod in duel.mods.values())
+    assert "hold" not in duel.state()["capabilities"]
+    authorize_no_hold_start(duel, degraded)
+    for side in (("B",) if degraded else SIDES):
+        seq = duel.join(side)
+        duel.mods[side].cmd_result(seq, "applied", spawned=1)
+    state = engine_rig.wait("countdown", "error")
+    assert state["phase"] == "countdown", state["error"]
+    assert state["start"]["degraded"] is degraded
+    assert state["capabilities"]["spawn"] == {"A": "ok", "B": "ok"}
+    probes = [wait_command(engine_rig, duel.mods[side], "probe_spawn") for side in SIDES]
+    assert [probe["seq"] for probe in probes] == [1, 2]
+    for side, probe in zip(SIDES, probes):
+        assert kinds(duel.mods[side]) == ["probe_spawn"]
+        duel.mods[side].ack(probe["seq"])
+    engine_rig.until(lambda _: all(not in_commands(mod) for mod in duel.mods.values()))
+    duel.t0_s = engine_rig.runtime["countdown_s"]
+    duel.at_match(0)
+    state = engine_rig.wait("running", "error")
+    assert state["phase"] == "running", state["error"]
+    assert duel.engine._match._drift_open()
+    duel.at_match(1)
+    duel.beat("A", age=10)
+    duel.beat("B", age=30)
+    duel.kills("A", 1)
+    engine_rig.until(lambda _: bool(in_commands(duel.mods["B"])))
+    [command] = in_commands(duel.mods["B"])
+    assert (command["seq"], command["kind"]) == (3, "spawn_pop")
+    duel.mods["B"].ack(3)
+    duel.played(duel.mods["B"].cmd_result(3, "applied", spawned=2))
+    duel.at_match(duel.state()["config"]["duration_s"])
+    state = duel.finish()
+    assert state["result"]["winner"] == "A"
+    assert state["score"]["A"] == 1
+    assert duel.replays()
+    commands = [r["data"]["command"] for r in duel.records("command")]
+    assert [(c["seq"], c["kind"]) for c in commands] == [
+        (1, "probe_spawn"), (2, "probe_spawn"), (3, "spawn_pop"),
+    ]
+    for kind in ("hold_command", "hold_applied", "hold_leaked"):
+        assert duel.records(kind) == []
+    assert "hold" not in state["capabilities"]
+
+
+def test_p10_drift_baseline_opens_at_running(engine_rig, presets):
+    edit_preset(presets, day_length=1)
+    duel = Duel(engine_rig)
+    authorize_no_hold_start(duel)
+    first = duel.join("A")
+    duel.beat("A", age=3)
+    second = duel.join("B")
+    duel.beat("B", age=5)
+    for side, seq in zip(SIDES, (first, second)):
+        duel.mods[side].cmd_result(seq, "applied", spawned=1)
+    assert engine_rig.wait("countdown", "error")["phase"] == "countdown"
+    # Different ageing before running must never contaminate the new drift baseline.
+    duel.beat("A", age=100)
+    duel.beat("B", age=5)
+    match = duel.engine._match
+    assert not match._drift_open()
+    assert match._first_age == match._last_age == {}
+    duel.t0_s = engine_rig.runtime["countdown_s"]
+    duel.at_match(0)
+    assert engine_rig.wait("running", "error")["phase"] == "running"
+    duel.beat("A", age=100)
+    duel.beat("B", age=5)
+    assert duel.reach(1)["clock"]["drift_s"] == 0
+    duel.beat("A", age=100.02)
+    duel.beat("B", age=5.01)
+    assert duel.reach(2)["clock"]["drift_s"] == 0.375
+
+
+def test_p10_live_reader_rejects_obsolete_hold_reports(engine_rig):
+    duel = Duel(engine_rig)
+    # Removed messages are neither live UI facts nor dedicated journal reports.
+    for kind in ("hold_applied", "hold_leaked"):
+        duel.mods["A"].emit(kind, {"player": PLAYERS["A"], "calls": [], "moved_tiles": 2})
+    duel.read("A")
+    duel.sync_pump()
+    assert "hold" not in duel.state()["capabilities"]
+    assert duel.records("hold_applied") == duel.records("hold_leaked") == []
+    assert len(duel.records("bad_line")) == 2
+
+
+def test_p10_server_executable_source_has_no_hold_operations():
+    import re
+    import test_lua_attribution as lua_mod
+
+    executable = re.sub(r"--[^\n]*", "", lua_mod.MOD.read_text(encoding="utf-8"))
+    forbidden = (
+        "hold_time", "release_time", "hold_applied", "hold_leaked", "holdTick",
+        "setInvulnerable", "setGodMod", "setZombiesDontAttack", "setInvisible",
+        "setIgnoreMovement", "setBlockMovement", "stopMoving", "OnPlayerUpdate",
+        "setTimeOfDay", "setMultiplier", "setTimeSpeedMultiplier", "setShowPausedMessage",
+        "setHealth", "setOverallBodyHealth", "RestoreToFullHealth", "getStats",
+        "getTimeOfDay", "getTrueMultiplier", "CharacterStat", "HOLD_", "heldTime", "heldPlayers", "WORLD_COMMANDS",
+    )
+    for token in forbidden:
+        assert token not in executable, token
+    assert not re.search(r'\bhold\s*=|["\']hold["\']', executable)
+
+
+@pytest.mark.parametrize("ordinary_ticks", [False, True])
+def test_p10_waiting_player_has_no_protection_or_time_controls(ordinary_ticks):
+    """Instrument the game APIs as well as inspecting source; renaming helpers cannot pass."""
+    calls = []
+
+    def touched(name):
+        def record(*args):
+            calls.append((name, args))
+        return record
+
+    player = FreezablePlayer("waiting")
+    for name in ("setInvulnerable", "setZombiesDontAttack", "setInvisible",
+                 "setIgnoreMovement", "setBlockMovement", "stopMoving", "setGodMod"):
+        setattr(player, name, touched(name))
+    player.needs.set = touched("needs.set")
+    player.getBodyDamage().setOverallBodyHealth = touched("health.set")
+    time = WorldTime(multiplier=1.5)
+    time.setMultiplier = touched("setMultiplier")
+    time.setTimeOfDay = touched("setTimeOfDay")
+    server = PausedServer(time=time)
+    server.online.append(player)
+    server.fire("OnServerStarted")
+    for _ in range(12):
+        time.time += 0.1
+        if ordinary_ticks:
+            server.now += 1000
+            server.fire("OnTick")
+        else:
+            server.paused_pass()
+    assert calls == []
+    assert server.paused_message == []
+    assert time.multiplier == 1.5
+    assert time.time > 10
+    assert server.lines("hold_applied") == server.lines("hold_leaked") == []
+    [caps] = server.lines("caps")
+    assert "hold" not in caps["data"]
+    assert server.lines("beat")[-1]["data"]["players"] == ["waiting"]
+    # Damage remains observed, rather than healed or suppressed while waiting.
+    player.bitten()
+    for _ in range(2):
+        server.paused_pass()
+    assert player.health == 90
+    assert server.lines("damage_taken")[-1]["data"]["player"] == "waiting"
+    assert calls == []
+
+
+def test_p10_inactive_release_state_cannot_veto_probes_countdown_or_drift(engine_rig):
+    """The old live vetoes must disappear together, even with leftover internal state."""
+    duel = Duel(engine_rig)
+    authorize_no_hold_start(duel)
+    match = duel.engine._match
+    match._held_sides = list(SIDES)
+    match._pending_release = ["A"]
+    match._awaiting_release = {"B"}
+    match._released_ms = None
+    duel.join_and_resolve()
+    assert engine_rig.wait("countdown", "error")["phase"] == "countdown"
+    # A historical release timestamp must not open drift during the countdown either.
+    match._released_ms = 1
+    duel.beat("A", age=100)
+    duel.beat("B", age=5)
+    assert not match._drift_open()
+    assert match._first_age == match._last_age == {}
+    match._released_ms = None
+    duel.t0_s = engine_rig.runtime["countdown_s"]
+    duel.at_match(0)
+    state = engine_rig.wait("running", "error")
+    assert state["phase"] == "running", state["error"]
+    assert match._drift_open()
+    assert all(kinds(mod) == ["probe_spawn"] for mod in duel.mods.values())
