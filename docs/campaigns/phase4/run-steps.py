@@ -45,6 +45,41 @@ def quota_reset_seconds(text):
     return max(60, int((target - now).total_seconds()) + 300)
 
 
+def codex_ready(max_cycles=6):
+    """Sonde Codex avant une étape ; si le quota est épuisé, attend le reset annoncé."""
+    probe = "codex exec --skip-git-repo-check 'Reply with exactly: CODEX_OK'"
+    for cycle in range(1, max_cycles + 1):
+        r = run(probe, timeout=180)
+        out = (r.stdout or "") + (r.stderr or "")
+        if r.returncode == 0 and "usage limit" not in out.lower():
+            return True
+        wait = quota_reset_seconds(out)
+        if wait is None:
+            log(f"sonde Codex : échec inattendu, on tente quand même ({out.strip()[-160:]})")
+            return True
+        log(f"quota Codex épuisé — attente {wait // 60} min (cycle {cycle}/{max_cycles})")
+        time.sleep(wait)
+    return False
+
+
+def evidence(out_dir, logfile):
+    """Texte où chercher la signature de quota : le log de la boucle ET ses artefacts JSON."""
+    parts = []
+    try:
+        parts.append(open(logfile, errors="replace").read()[-6000:])
+    except OSError:
+        pass
+    for root, _dirs, files in os.walk(out_dir):
+        for name in sorted(files):
+            if name.endswith(".json") or name.endswith(".md"):
+                try:
+                    with open(os.path.join(root, name), errors="replace") as fh:
+                        parts.append(fh.read()[-8000:])
+                except OSError:
+                    pass
+    return "\n".join(parts)
+
+
 def log(msg):
     line = f"[{datetime.datetime.now().strftime('%m-%d %H:%M:%S')}] {msg}"
     print(line, flush=True)
@@ -89,16 +124,15 @@ def step(step_id, title):
            f'--test-cmd "{PY} -m pytest -q -p no:cacheprovider" '
            f"--timeout 5400 --max-loops 3 --no-arbiter --out {out} "
            f"> {logfile} 2>&1")
+    if not codex_ready():
+        log(f"{step_id} — abandon : quota Codex toujours épuisé après attentes")
+        return False
     log(f"{step_id} — démarrage ({title})")
     for attempt in range(1, 4):
         r = run(cmd)
         if r.returncode == 0:
             break
-        try:
-            tail = open(logfile).read()[-4000:]
-        except OSError:
-            tail = ""
-        wait = quota_reset_seconds(tail)
+        wait = quota_reset_seconds(evidence(out, logfile))
         if wait is None or attempt == 3:
             log(f"{step_id} — ÉCHEC de la boucle (exit {r.returncode}), voir {logfile}")
             return False
