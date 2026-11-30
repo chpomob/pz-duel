@@ -54,6 +54,14 @@ réponse « ready » sans borne). Donc :
 - la suite complète doit passer en moins de 20 minutes ; si un test pend, c'est un défaut de l'étape ;
 - ne touche aucun fichier hors de la liste de périmètre ci-dessous.
 
+## Constats de la revue précédente, à traiter dans cette étape
+
+La deuxième tentative a été corrigée en revue mais le FIX n'a jamais tourné (quota). Les quatre
+constats sont listés dans `docs/campaigns/phase4/steps/P8-review-attempt2.md` : secondes fractionnaires
+affichées au lieu de « 90 puis 89 », vérification de numéro copiée à tort dans `Get-Libraries`, test
+±300 s vide (il ne remplace qu'une horloge jamais lue), et `go_poll_s`/`go_request_timeout_s` publiés
+mais jamais utilisés. Le diff de cette tentative reste lisible dans `P8-attempt2.patch`.
+
 ## Risques identifiés
 
 The direct variant is derived from the checked template, so code-removal logic can inadvertently strip the wait; subprocess tests escape Python socket monkeypatches unless their actual requests are confined to loopback; installation success is not permission to launch.
