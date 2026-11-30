@@ -147,9 +147,15 @@ class CoordinatorMatch(RealMatch):
         self._publish(0)
 
 
+@pytest.fixture
+def start_timing(request):
+    return getattr(request, "param", {})
+
+
 @pytest.fixture(params=[("real", "host"), ("real", "referee"),
                         ("mock", "host"), ("mock", "referee")])
-def coordinator(request, runtime, tmp_path):
+def coordinator(request, runtime, tmp_path, start_timing):
+    runtime.update(start_timing)
     backend, play_mode = request.param
     wall = SimpleNamespace(now=1_000.0)
     mono = SimpleNamespace(now=10.0)
@@ -493,3 +499,414 @@ def test_p2_completed_arrival_does_not_reauthorize_after_disconnect(coordinator)
             assert status["phase"] == "complete"
             assert status["go"] is None and status["launch_authorized"] is False
     assert path.read_bytes() == before
+
+
+# P3: all timing comes from the injected service monotonic clock, without sleeps.
+@pytest.mark.parametrize("wall_offset", [-300, 300])
+def test_p3_service_remaining_time_and_readiness_boundary(coordinator, wall_offset):
+    engine, wall, mono, path = coordinator
+    lobby = open_coordinator(engine)
+    engine.submit_ready("A", lobby)
+    opened = mono.now
+    deadline = engine.snapshot()["start"]["deadline"]
+    wall.now += wall_offset
+    for elapsed, remaining in ((30, 90), (31, 89), (119, 1), (120, 0)):
+        mono.now = opened + elapsed
+        guest = engine.start_status("B", lobby)
+        public = engine.snapshot()["start"]
+        for key in ("phase", "remaining_s", "deadline", "timeout_latched",
+                    "timeout_missing", "pending_decision"):
+            assert guest[key] == public[key]
+        assert guest["remaining_s"] == remaining
+        assert guest["deadline"] == deadline
+        assert guest["timeout_latched"] is (elapsed == 120)
+        assert guest["launch_authorized"] is False and guest["go"] is None
+    assert public["timeout_missing"] == ["B"]
+    assert public["pending_decision"] == {
+        "cause": "timeout", "phase": "readiness", "missing": ["B"]
+    }
+    assert engine._client is None and engine._thread is None
+    assert [r["data"]["start"] for r in start_records(path)] == ["ready", "timeout"]
+
+
+@pytest.mark.parametrize("start_timing", [{}, GO_OVERRIDES], indirect=True)
+@pytest.mark.parametrize("late_readiness", [False, True])
+def test_p3_late_readiness_latches_before_mutation_and_continues_once(
+        coordinator, start_timing, late_readiness):
+    engine, wall, mono, path = coordinator
+    lobby = open_coordinator(engine)
+    budget = engine.go_timing["go_timeout_s"]
+    engine.submit_ready("A", lobby)
+    mono.now += budget
+    # The readiness operation itself must reconcile expiry, without a preceding poll.
+    status = (engine.submit_ready("B", lobby) if late_readiness
+              else engine.start_status("B", lobby))
+    assert status["timeout_latched"] is True
+    assert status["timeout_missing"] == ["B"]
+    assert status["explicit_ready"] is late_readiness
+    assert status["go"] is None and status["launch_authorized"] is False
+    before = path.read_bytes()
+    for _ in range(5):
+        if late_readiness:
+            assert engine.submit_ready("B", lobby)["timeout_latched"] is True
+        assert engine.snapshot()["start"]["timeout_latched"] is True
+        assert engine.start_status("A", lobby)["launch_authorized"] is False
+    assert path.read_bytes() == before
+    records = start_records(path)
+    assert [r["data"]["start"] for r in records] == (
+        ["ready", "timeout", "ready"] if late_readiness else ["ready", "timeout"]
+    )
+    assert records[1]["data"]["phase"] == "readiness"
+    assert records[1]["data"]["missing"] == ["B"]
+    mono.now += 7
+    continued = engine.continue_start(lobby)
+    cause = {"cause": "timeout_continuation", "phase": "readiness", "missing": ["B"]}
+    assert continued["timeout_latched"] is False
+    assert continued["timeout_missing"] == [] and continued["pending_decision"] is None
+    assert continued["phase"] == "arrival" and continued["remaining_s"] == budget
+    assert continued["go"] and continued["degraded"] is True
+    assert cause in continued["degraded_causes"]
+    assert continued["explicit_ready"] == {"A": True, "B": late_readiness}
+    assert continued["start_eligible"] is False
+    assert engine.start_status("B", lobby)["go"] == continued["go"]
+    assert engine.start_status("B", lobby)["launch_authorized"] is True
+    records = start_records(path)
+    assert [r["data"]["start"] for r in records][-2:] == ["continue", "go"]
+    assert records[-2]["data"]["cause"] == "timeout_continuation"
+    assert records[-2]["data"]["phase"] == "readiness"
+    assert records[-2]["data"]["missing"] == ["B"]
+    assert sum(r["data"]["start"] == "go" for r in records) == 1
+    # Approval of a readiness timeout also permits arrival without invented readiness.
+    engine._match.observe(A="arrived-A", B="arrived-B")
+    public = engine.snapshot()["start"]
+    assert public["start_eligible"] is True
+    assert public["explicit_ready"] == continued["explicit_ready"]
+    assert public["degraded_causes"] == continued["degraded_causes"]
+    assert engine._client is None and engine._thread is None
+
+
+@pytest.mark.parametrize("start_timing", [{}, GO_OVERRIDES], indirect=True)
+def test_p3_arrival_continuations_renew_from_decision_and_keep_go(coordinator, start_timing):
+    engine, wall, mono, path = coordinator
+    lobby = open_coordinator(engine)
+    budget = engine.go_timing["go_timeout_s"]
+    engine.submit_ready("A", lobby)
+    go = engine.submit_ready("B", lobby)["go"]
+    readiness_deadline = engine._readiness_deadline
+    engine._match.observe(A="arrived-A")
+    for renewal in range(2):
+        mono.now += budget - 1
+        assert engine.start_status("B", lobby)["remaining_s"] == 1
+        assert engine.start_status("B", lobby)["go"] == go
+        mono.now += 1
+        status = engine.start_status("B", lobby)
+        public = engine.snapshot()["start"]
+        assert status["phase"] == "arrival"
+        assert status["timeout_latched"] is True and status["remaining_s"] == 0
+        assert status["timeout_missing"] == ["B"]
+        assert status["pending_decision"] == {
+            "cause": "timeout", "phase": "arrival", "missing": ["B"]
+        }
+        assert status["go"] is None and status["launch_authorized"] is False
+        # The issued go remains historical fact, even while fresh delivery is suspended.
+        assert public["go"] == go and public["start_eligible"] is False
+        before = path.read_bytes()
+        for _ in range(5):
+            assert engine.snapshot()["start"]["timeout_latched"] is True
+            assert engine.start_status("A", lobby)["launch_authorized"] is False
+            assert engine.submit_ready("B", lobby)["launch_authorized"] is False
+        assert path.read_bytes() == before
+        mono.now += 17  # continuing from the original go would already be overdue
+        decision = mono.now
+        continued = engine.continue_start(lobby)
+        assert continued["go"] == go and continued["remaining_s"] == budget
+        assert continued["timeout_latched"] is False
+        assert continued["timeout_missing"] == [] and continued["pending_decision"] is None
+        assert continued["explicit_ready"] == {"A": True, "B": True}
+        assert continued["connected"] == {"A": True, "B": False}
+        assert continued["start_eligible"] is False
+        assert continued["degraded"] is True
+        assert engine._arrival_deadline == decision + budget
+        assert engine._readiness_deadline == readiness_deadline
+        assert engine.start_status("B", lobby)["go"] == go
+        assert engine.start_status("B", lobby)["launch_authorized"] is True
+        before = path.read_bytes()
+        with pytest.raises(ActionRefused):
+            engine.continue_start(lobby)
+        assert path.read_bytes() == before
+    records = start_records(path)
+    assert [r["data"]["start"] for r in records] == [
+        "ready", "ready", "go", "timeout", "continue", "timeout", "continue"
+    ]
+    assert all(r["data"]["phase"] == "arrival" for r in records[3:])
+    assert all(r["data"]["missing"] == ["B"] for r in records[3:])
+    assert all(secret not in path.read_text() for secret in (
+        "secret-A", "secret-B", "secret-token-A", "secret-token-B"
+    ))
+    if start_timing:
+        assert engine.start_status("B", lobby)["go_poll_s"] == 0.25
+        assert engine.start_status("B", lobby)["go_request_timeout_s"] == 2
+        assert engine.runtime["upnp"]["request_timeout_s"] == 3
+    assert engine._client is None and engine._thread is None
+
+
+@pytest.mark.parametrize("start_timing", [{}, GO_OVERRIDES], indirect=True)
+@pytest.mark.parametrize("both_ready", [False, True])
+def test_p3_readiness_continuation_renews_while_another_decision_blocks_go(
+        coordinator, start_timing, both_ready):
+    engine, wall, mono, path = coordinator
+    lobby = open_coordinator(engine)
+    pending = {"cause": "legacy_bypass", "side": "A"}
+    engine._change_state(lambda current: setattr(current.start, "pending_decision", pending))
+    if both_ready:
+        engine.submit_ready("A", lobby)
+        engine.submit_ready("B", lobby)
+    budget = engine.go_timing["go_timeout_s"]
+    mono.now += budget
+    assert engine.snapshot()["start"]["timeout_latched"] is True
+    mono.now += 7
+    decision = mono.now
+    continued = engine.continue_start(lobby)
+    assert continued["phase"] == "readiness" and continued["go"] is None
+    assert continued["timeout_latched"] is False
+    assert continued["timeout_missing"] == []
+    assert continued["pending_decision"] == pending
+    assert continued["remaining_s"] == budget and continued["degraded"] is True
+    assert engine._readiness_deadline == decision + budget
+    before = path.read_bytes()
+    for elapsed in (0, budget - 1):
+        mono.now = decision + elapsed
+        engine._match.observe()
+        assert engine.snapshot()["start"]["timeout_latched"] is False
+        status = engine.start_status("B", lobby)
+        assert status["remaining_s"] == budget - elapsed
+        assert status["launch_authorized"] is False
+        assert status["pending_decision"] == pending
+    assert path.read_bytes() == before
+    mono.now = decision + budget
+    assert engine.start_status("B", lobby)["timeout_latched"] is True
+    assert [r["data"]["start"] for r in start_records(path)] == (
+        (["ready", "ready"] if both_ready else []) + ["timeout", "continue", "timeout"]
+    )
+
+
+@pytest.mark.parametrize("operation", ["ready", "continue", "status"])
+def test_p3_callers_wait_for_their_records_when_snapshot_is_writing(
+        coordinator, monkeypatch, operation):
+    engine, wall, mono, path = coordinator
+    lobby = open_coordinator(engine)
+    if operation == "status":
+        # A readiness producer can be preempted between enqueueing and flushing;
+        # snapshot then takes over its ready record before status discovers expiry.
+        engine._change_state(lambda current: setattr(
+            current.start, "explicit_ready", {"A": True, "B": False}
+        ))
+        with engine.lock:
+            engine._queue_start_record("ready", "A")
+    else:
+        mono.now += engine.go_timing["go_timeout_s"]
+    syncing, release, waiting = Event(), Event(), Event()
+    fsync = journal.os.fsync
+    condition_wait = engine._start_written.wait
+
+    def blocked_fsync(descriptor):
+        syncing.set()
+        assert release.wait(timeout=5)
+        fsync(descriptor)
+
+    def observed_wait(timeout=None):
+        waiting.set()
+        return condition_wait(timeout)
+
+    monkeypatch.setattr(journal.os, "fsync", blocked_fsync)
+    monkeypatch.setattr(engine._start_written, "wait", observed_wait)
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        writer = pool.submit(engine.snapshot)
+        try:
+            assert syncing.wait(timeout=5)
+            if operation == "status":
+                mono.now += engine.go_timing["go_timeout_s"]
+            if operation == "ready":
+                reply = pool.submit(engine.submit_ready, "B", lobby)
+            elif operation == "continue":
+                reply = pool.submit(engine.continue_start, lobby)
+            else:
+                reply = pool.submit(engine.start_status, "B", lobby)
+            assert waiting.wait(timeout=1)
+            assert not reply.done()
+            # Waiting for the writer releases the engine lock; state remains readable.
+            pool.submit(engine.snapshot).result(timeout=1)
+            pool.submit(engine.start_status, "A", lobby).result(timeout=1)
+        finally:
+            release.set()
+        writer.result(timeout=5)
+        result = reply.result(timeout=5)
+    expected = {
+        "ready": ["timeout", "ready"],
+        "continue": ["timeout", "continue", "go"],
+        "status": ["ready", "timeout"],
+    }
+    assert [r["data"]["start"] for r in start_records(path)] == expected[operation]
+    assert result["timeout_latched"] is (operation != "continue")
+
+
+@pytest.mark.parametrize("expired_phase", ["readiness", "arrival"])
+def test_p3_two_late_presence_facts_do_not_clear_timeout(coordinator, expired_phase):
+    engine, wall, mono, path = coordinator
+    lobby = open_coordinator(engine)
+    if expired_phase == "arrival":
+        engine.submit_ready("A", lobby)
+        engine.submit_ready("B", lobby)
+    mono.now += engine.go_timing["go_timeout_s"]
+    # Observe both facts before the first snapshot/status read at expiration.
+    engine._match.observe(A="late-A", B="late-B")
+    public = engine.snapshot()["start"]
+    assert public["connected"] == {"A": True, "B": True}
+    assert public["phase"] == expired_phase
+    assert public["timeout_latched"] is True and public["timeout_missing"] == ["A", "B"]
+    assert public["remaining_s"] == 0 and public["start_eligible"] is False
+    assert engine.start_status("B", lobby)["launch_authorized"] is False
+    assert sum(r["data"]["start"] == "timeout" for r in start_records(path)) == 1
+    assert engine.continue_start(lobby)["start_eligible"] is True
+
+
+@pytest.mark.parametrize("first_read", ["snapshot", "status", "ready", "continue"])
+def test_p3_each_entry_reconciles_expiration(coordinator, first_read):
+    engine, wall, mono, path = coordinator
+    lobby = open_coordinator(engine)
+    mono.now += engine.go_timing["go_timeout_s"]
+    if first_read == "snapshot":
+        engine.snapshot()
+    elif first_read == "status":
+        engine.start_status("A", lobby)
+    elif first_read == "ready":
+        engine.submit_ready("A", lobby)
+    else:
+        engine.continue_start(lobby)
+    timeouts = [r for r in start_records(path) if r["data"]["start"] == "timeout"]
+    assert len(timeouts) == 1 and timeouts[0]["data"]["missing"] == ["A", "B"]
+
+
+def test_p3_concurrent_expiration_reads_and_continuations_are_idempotent(coordinator):
+    engine, wall, mono, path = coordinator
+    lobby = open_coordinator(engine)
+    mono.now += engine.go_timing["go_timeout_s"]
+    count = 12
+    barrier = Barrier(count)
+
+    def read(index):
+        barrier.wait(timeout=5)
+        return engine.snapshot()["start"] if index % 2 else engine.start_status("A", lobby)
+
+    with ThreadPoolExecutor(max_workers=count) as pool:
+        statuses = list(pool.map(read, range(count)))
+    assert all(s["timeout_latched"] for s in statuses)
+    assert len(start_records(path)) == 1
+    barrier = Barrier(count)
+
+    def proceed(_):
+        barrier.wait(timeout=5)
+        try:
+            return engine.continue_start(lobby)
+        except ActionRefused:
+            return None
+
+    with ThreadPoolExecutor(max_workers=count) as pool:
+        results = list(pool.map(proceed, range(count)))
+    assert sum(s is not None for s in results) == 1
+    assert [r["data"]["start"] for r in start_records(path)] == ["timeout", "continue", "go"]
+
+
+@pytest.mark.parametrize("state", ["idle", "pending", "wrong_lobby", "after_go", "cancelled"])
+def test_p3_continuation_refused_without_applicable_current_decision(coordinator, state):
+    engine, wall, mono, path = coordinator
+    lobby = open_coordinator(engine) if state != "idle" else "no-lobby"
+    if state == "after_go":
+        engine.submit_ready("A", lobby)
+        engine.submit_ready("B", lobby)
+    if state in ("wrong_lobby", "cancelled"):
+        mono.now += engine.go_timing["go_timeout_s"]
+        engine.snapshot()
+    if state == "cancelled":
+        # Same cancellation authority checked by all coordinator operations.
+        engine._stop.set()
+        for operation in (engine.submit_ready, engine.start_status):
+            with pytest.raises(ActionRefused):
+                operation("A", lobby)
+    before = path.read_bytes()
+    public = engine.snapshot()["start"]
+    with pytest.raises(ActionRefused):
+        engine.continue_start("wrong" if state == "wrong_lobby" else lobby)
+    assert engine.snapshot()["start"] == public
+    assert path.read_bytes() == before
+
+
+def test_p3_expiration_during_go_journal_write_suspends_returned_authorization(
+        coordinator, monkeypatch):
+    engine, wall, mono, path = coordinator
+    lobby = open_coordinator(engine)
+    engine.submit_ready("A", lobby)
+    syncing, release = Event(), Event()
+    fsync = journal.os.fsync
+
+    def blocked_fsync(descriptor):
+        syncing.set()
+        assert release.wait(timeout=5)
+        fsync(descriptor)
+
+    monkeypatch.setattr(journal.os, "fsync", blocked_fsync)
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        submitted = pool.submit(engine.submit_ready, "B", lobby)
+        try:
+            assert syncing.wait(timeout=5)
+            mono.now += engine.go_timing["go_timeout_s"]
+            public = pool.submit(engine.snapshot).result(timeout=1)["start"]
+            status = pool.submit(engine.start_status, "A", lobby).result(timeout=1)
+            assert public["timeout_latched"] is status["timeout_latched"] is True
+            assert public["go"] and status["go"] is None
+            assert status["launch_authorized"] is False
+        finally:
+            release.set()
+        result = submitted.result(timeout=5)
+    assert result["timeout_latched"] is True
+    assert result["launch_authorized"] is False and result["go"] is None
+    assert [r["data"]["start"] for r in start_records(path)] == [
+        "ready", "ready", "go", "timeout"
+    ]
+
+
+def test_p3_arrivals_before_deadline_complete_without_timeout(coordinator):
+    engine, wall, mono, path = coordinator
+    lobby = open_coordinator(engine)
+    engine.submit_ready("A", lobby)
+    delivered = engine.submit_ready("B", lobby)
+    go = delivered["go"]
+    mono.now += engine.go_timing["go_timeout_s"] - 1
+    engine._match.observe(A="on-time-A", B="on-time-B")
+    mono.now += 1000
+    public = engine.snapshot()["start"]
+    assert public["phase"] == "complete" and public["start_eligible"] is True
+    assert public["timeout_latched"] is False and public["pending_decision"] is None
+    assert public["deadline"] is None and public["remaining_s"] is None
+    assert public["go"] == go
+    assert [r["data"]["start"] for r in start_records(path)] == ["ready", "ready", "go"]
+
+
+def test_p3_timeout_cancellation_stays_available(coordinator, monkeypatch):
+    engine, wall, mono, path = coordinator
+    lobby = open_coordinator(engine)
+    engine.submit_ready("A", lobby)
+    delivered = engine.submit_ready("B", lobby)
+    mono.now += engine.go_timing["go_timeout_s"]
+    assert engine.snapshot()["start"]["timeout_latched"] is True
+    # No servers exist in this fixture; cancellation still uses the actual local action.
+    monkeypatch.setattr(engine._match, "shutdown", lambda: True)
+    assert engine.action("cancel")[0] is True
+    for operation in (engine.submit_ready, engine.start_status):
+        with pytest.raises(ActionRefused):
+            operation("A", lobby)
+    with pytest.raises(ActionRefused):
+        engine.continue_start(lobby)
+    # A previously returned go is a fact already delivered, never a mutable revocation.
+    assert delivered["launch_authorized"] is True and delivered["go"]
+    assert engine._client is None and engine._thread is None

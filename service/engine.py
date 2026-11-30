@@ -2427,9 +2427,12 @@ class Engine:
             else server_factory
         )
         self.lock = threading.RLock()
-        # Sérialise les soumissions et leurs lignes sans bloquer les lectures d'état
+        # Sérialise les soumissions et décisions sans bloquer les lectures
         # pendant le fsync ; toujours pris avant `self.lock`.
         self._ready_lock = threading.Lock()
+        self._pending_start_records: deque = deque()
+        self._start_writing = False
+        self._start_written = threading.Condition(self.lock)
         # Tenu par toute mesure et toute écriture du premier lancement, sans `self.lock` : deux
         # préflights simultanés se verraient l'un l'autre comme un port occupé, et celui d'un
         # `start` attend ici qu'une installation ait fini, comme `shutdown`.
@@ -2526,7 +2529,7 @@ class Engine:
     # -- lecture ---------------------------------------------------------
     def snapshot(self) -> dict:
         with self.lock:
-            self._project_start()
+            self._reconcile_start()
             state = self.state.to_dict()
             # L'invitation survit au lobby, pas l'annonce (AC60).
             if state["phase"] != "lobby":
@@ -2549,7 +2552,8 @@ class Engine:
                 "armed": self._idle_left_s() is not None,
                 "ports_open": self._ports_held(),
             }
-            return state
+        self._flush_start_records()
+        return state
 
     # -- préparation et go commun (sous le verrou du moteur) --------------
     def _open_start(self) -> None:
@@ -2575,7 +2579,7 @@ class Engine:
         if start.phase not in ("readiness", "arrival", "complete"):
             return
         start.connected = {side: bool(self.state.players.get(side)) for side in SIDES}
-        if start.go is not None and start.phase != "complete":
+        if start.go is not None and start.phase != "complete" and not start.timeout_latched:
             start.phase = "complete" if all(start.connected.values()) else "arrival"
         deadline = self._arrival_deadline if start.go is not None else self._readiness_deadline
         if start.phase == "complete" or deadline is None:
@@ -2584,6 +2588,38 @@ class Engine:
             # Le repère UTC est figé à l'ouverture ; un saut mural ne change aucun délai.
             start.deadline = self._start_wall_origin + deadline - self._start_mono_origin
             start.remaining_s = max(0.0, deadline - self._monotonic())
+
+    def _reconcile_start(self) -> bool:
+        """Verrouille une expiration une seule fois, avant mutation ou autorisation.
+
+        Les faits de présence sont ceux déjà admis par le moteur. `_change_state` appelle
+        aussi cette méthode avant d'appliquer de nouvelles arrivées : des arrivées tardives
+        ne peuvent ni effacer le timeout ni terminer l'attente sans décision de l'hôte.
+        Rend vrai si cet appel a verrouillé un nouveau timeout à journaliser.
+        """
+        start = self.state.start
+        timed_out = False
+        if (
+            self.state.phase == "lobby" and not self._stop.is_set() and not self._closing
+            and start.phase in ("readiness", "arrival") and not start.timeout_latched
+        ):
+            start.connected = {side: bool(self.state.players.get(side)) for side in SIDES}
+            deadline = self._arrival_deadline if start.go else self._readiness_deadline
+            missing = [side for side in SIDES if not (
+                start.connected[side] if start.go else start.effective_ready(side)
+            )]
+            if deadline is not None and self._monotonic() >= deadline:
+                if start.go is None or missing:
+                    start.timeout_latched = True
+                    start.timeout_missing = missing
+                    if start.pending_decision is None:
+                        start.pending_decision = {
+                            "cause": "timeout", "phase": start.phase, "missing": list(missing)
+                        }
+                    self._queue_start_record("timeout", phase=start.phase, missing=list(missing))
+                    timed_out = True
+        self._project_start()
+        return timed_out
 
     def _require_start_lobby(self, side: str, lobby_id: str) -> None:
         if not isinstance(side, str) or side not in SIDES:
@@ -2603,12 +2639,46 @@ class Engine:
             data["go"] = self.state.start.go
         return data
 
+    def _queue_start_record(self, transition: str, side: str | None = None, **details) -> None:
+        """Fige la transition et son match d'origine sous `self.lock`."""
+        if self._match is not None:
+            data = {**self._start_record(transition), **details}
+            self._pending_start_records.append((self._match, data, side))
+
+    def _flush_start_records(self, *, wait: bool = False) -> None:
+        # Un snapshot ou une présence peut découvrir un timeout pendant un fsync sans
+        # attendre le disque : l'écrivain actif reprend aussi les nouvelles lignes.
+        # L'appel qui a produit des lignes attend leur écriture, même confiée à un autre
+        # fil. Condition.wait libère `self.lock` pendant cette attente.
+        with self._start_written:
+            while wait and self._start_writing:
+                self._start_written.wait()
+            if self._start_writing or not self._pending_start_records:
+                return
+            self._start_writing = True
+        try:
+            while True:
+                with self.lock:
+                    if not self._pending_start_records:
+                        # Libérer le rôle d'écrivain et constater la file vide dans la même
+                        # section empêche qu'une lecture y abandonne sa dernière transition.
+                        self._start_writing = False
+                        self._start_written.notify_all()
+                        return
+                    match, data, side = self._pending_start_records.popleft()
+                match._record_state(data, side)
+        except BaseException:
+            with self.lock:
+                self._start_writing = False
+                self._start_written.notify_all()
+            raise
+
     def _maybe_issue_go(self) -> bool:
         start = self.state.start
         if (
             start.go is None and start.phase == "readiness"
             and not start.timeout_latched and start.pending_decision is None
-            and all(start.effective_ready(side) for side in SIDES)
+            and start.readiness_approved()
         ):
             start.go = uuid.uuid4().hex
             start.phase = "arrival"
@@ -2622,31 +2692,80 @@ class Engine:
 
         Ni présence ni processus ne valent préparation. Mutation et éventuel go sont
         atomiques sous `self.lock`. Les lignes figées s'écrivent ensuite hors de ce
-        verrou ; `_ready_lock` conserve leur ordre entre soumissions concurrentes.
+        verrou ; la file conserve leur ordre. `_ready_lock` sérialise les soumissions,
+        qui attendent leurs écritures avant de répondre, même si un autre fil les porte.
         """
         with self._ready_lock:
-            records = []
             with self.lock:
                 self._require_start_lobby(side, lobby_id)
-                self._project_start()
-                match = self._match
+                self._reconcile_start()
                 if not self.state.start.explicit_ready[side]:
                     self.state.start.explicit_ready[side] = True
-                    records.append((self._start_record("ready"), side))
+                    self._queue_start_record("ready", side)
                 if self._maybe_issue_go():
-                    records.append((self._start_record("go"), None))
-                status = self._side_start_status(side)
-            if match is not None:
-                for data, record_side in records:
-                    match._record_state(data, record_side)
-            return status
+                    self._queue_start_record("go")
+            self._flush_start_records(wait=True)
+            # Le fsync a pu traverser l'échéance : ne pas rendre l'autorisation calculée
+            # avant cette attente. La préparation explicite reste, elle, enregistrée.
+            return self.start_status(side, lobby_id)
 
     def start_status(self, side: str, lobby_id: str) -> dict:
         """Projection réutilisable par le partage, après son contrôle d'invitation."""
         with self.lock:
             self._require_start_lobby(side, lobby_id)
-            self._project_start()
-            return self._side_start_status(side)
+            timed_out = self._reconcile_start()
+        self._flush_start_records(wait=timed_out)
+        # L'écriture peut traverser l'échéance : recalculer avant de rendre un go.
+        # Si cette seconde mesure expire, écrire aussi ce nouveau timeout avant la
+        # réponse. Un timeout déjà confié à un écrivain laisse les lectures disponibles.
+        with self.lock:
+            self._require_start_lobby(side, lobby_id)
+            timed_out = self._reconcile_start()
+            status = self._side_start_status(side)
+        if not status["launch_authorized"]:
+            self._flush_start_records(wait=timed_out)
+        return status
+
+    def continue_start(self, lobby_id: str) -> dict:
+        """Décision locale explicite ; jamais une opération offerte aux invitations.
+
+        Avant go, approuve un départ dégradé même sans préparation complète. Après go,
+        renouvelle seulement l'attente d'arrivée depuis cette décision, avec le même go.
+        Le branchement à l'action locale protégée et au lancement relève de P9.
+        """
+        with self._ready_lock:
+            try:
+                with self.lock:
+                    self._require_start_lobby(HOST_SIDE, lobby_id)
+                    self._reconcile_start()
+                    start = self.state.start
+                    if not start.timeout_latched:
+                        raise ActionRefused("no start timeout awaiting continuation")
+                    phase = "arrival" if start.go else "readiness"
+                    cause = {
+                        "cause": "timeout_continuation", "phase": phase,
+                        "missing": list(start.timeout_missing),
+                    }
+                    start.degraded = True
+                    if cause not in start.degraded_causes:
+                        start.degraded_causes.append(cause)
+                    start.timeout_latched = False
+                    start.timeout_missing = []
+                    if (start.pending_decision or {}).get("cause") == "timeout":
+                        start.pending_decision = None
+                    self._queue_start_record("continue", **cause)
+                    if start.go:
+                        self._arrival_deadline = self._monotonic() + self.go_timing["go_timeout_s"]
+                    elif self._maybe_issue_go():
+                        self._queue_start_record("go")
+                    else:
+                        # Une autre décision peut encore bloquer go ; ne pas reverrouiller
+                        # aussitôt le timeout que l'hôte vient de lever.
+                        self._readiness_deadline = self._monotonic() + self.go_timing["go_timeout_s"]
+                    self._project_start()
+            finally:
+                self._flush_start_records(wait=True)
+            return self.snapshot()["start"]
 
     def _side_start_status(self, side: str) -> dict:
         start = self.state.start
@@ -3927,11 +4046,15 @@ class Engine:
 
     def _change_state(self, change: Callable[[MatchState], None]) -> None:
         with self.lock:
+            self._reconcile_start()
             previous_phase = self.state.phase
             change(self.state)
             if previous_phase != "lobby" and self.state.phase == "lobby":
                 self._open_start()
+            else:
+                self._project_start()
             left_lobby = self.state.phase not in SHARE_PHASES
+        self._flush_start_records()
         if left_lobby:
             self._close_share()
 

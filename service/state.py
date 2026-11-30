@@ -107,13 +107,23 @@ class StartView:
             self.implicit_ready[side] and self.connected[side]
         )
 
+    def readiness_approved(self) -> bool:
+        """Une continuation de timeout approuve aussi les préparations manquantes.
+
+        Cette décision ne transforme jamais une préparation absente en signal explicite.
+        """
+        return all(self.effective_ready(side) for side in ("A", "B")) or any(
+            cause.get("cause") == "timeout_continuation" and cause.get("phase") == "readiness"
+            for cause in self.degraded_causes
+        )
+
     def start_eligible(self) -> bool:
         """Condition du coordinateur ; contrat et sondes restent à vérifier par le match."""
         return bool(
             self.go and self.phase in ("arrival", "complete")
             and not self.timeout_latched and self.pending_decision is None
             and all(self.connected.values())
-            and all(self.effective_ready(side) for side in ("A", "B"))
+            and self.readiness_approved()
         )
 
     def to_dict(self) -> dict:
