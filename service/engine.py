@@ -9,6 +9,7 @@ bout : un échec finit en `error`, jamais dans le parcours simulé.
 from __future__ import annotations
 
 import copy
+import hmac
 import ipaddress
 import json
 import logging
@@ -270,7 +271,8 @@ SIDE_A_PORTS_REFUSED = "upnp_ports.external_ports_a"
 # Les externes de A sont ceux de B décalés d'autant (P9F14) : 49261, 49262 et 49270 pour les
 # 49271, 49272 et 49280 livrés, dans la plage haute des box, distincts de ceux de B.
 SIDE_A_EXTERNAL_OFFSET = -10
-# Le lobby s'ouvre depuis `contract` : l'écouteur naît juste avant lui, sans lui survivre.
+# `contract` préserve le contexte en préparation ; au lobby le partage reste ouvert,
+# même après les deux connexions, pour permettre de télécharger à nouveau avant de rejoindre.
 SHARE_PHASES = ("contract", "lobby")
 # Formes neutres de `ports_opening` ; les autres statuts viennent de `service/upnp.py`.
 PORTS_IDLE = "idle"
@@ -296,18 +298,30 @@ LOGGER = logging.getLogger(__name__)
 
 
 class _SideShare:
-    """Ce que l'écouteur de partage lit du moteur : le `.bat` d'un camp (P9F14).
-
-    `ShareServer` ne connaît que `guest_launcher()` ; l'écouteur de A reçoit cet adaptateur, qui
-    rend le lanceur de A sous les mêmes refus que celui de B.
-    """
+    """Façade d'un écouteur : camp, lobby et autorité capturés à son ouverture."""
 
     def __init__(self, engine: Engine, side: str) -> None:
         self._engine = engine
         self._side = side
+        self._lobby = engine.state.start.lobby_id
+        self._token = engine._share_token_a if side == HOST_SIDE else engine._share_token
 
     def guest_launcher(self) -> bytes:
-        return self._engine.side_launcher(self._side)
+        with self._engine.lock:
+            self._engine._require_share_authority(self._side, self._lobby, self._token)
+            return self._engine.side_launcher(self._side)
+
+    def submit_ready(self) -> dict:
+        try:
+            return self._engine.submit_ready(self._side, self._lobby, invitation_token=self._token)
+        except ActionRefused:
+            raise LauncherRefused(INVITE_CLOSED) from None
+
+    def start_status(self) -> dict:
+        try:
+            return self._engine.start_status(self._side, self._lobby, invitation_token=self._token)
+        except ActionRefused:
+            raise LauncherRefused(INVITE_CLOSED) from None
 
 
 def _tiles(value: float) -> str:
@@ -2752,7 +2766,14 @@ class Engine:
             return True
         return False
 
-    def submit_ready(self, side: str, lobby_id: str) -> dict:
+    def _require_share_authority(self, side: str, lobby_id: str, token: str) -> None:
+        """Sous `self.lock`, avant chaque application d'une opération réseau différée."""
+        current = self._share_token_a if side == HOST_SIDE else self._share_token
+        if token is None or current is None or not hmac.compare_digest(current, token):
+            raise ActionRefused("start invitation unavailable")
+        self._require_start_lobby(side, lobby_id)
+
+    def submit_ready(self, side: str, lobby_id: str, *, invitation_token: str | None = None) -> dict:
         """Préparation explicite idempotente du camp déjà autorisé par l'appelant.
 
         Ni présence ni processus ne valent préparation. Mutation et éventuel go sont
@@ -2763,6 +2784,8 @@ class Engine:
         with self._ready_lock:
             with self.lock:
                 self._require_start_lobby(side, lobby_id)
+                if invitation_token is not None:
+                    self._require_share_authority(side, lobby_id, invitation_token)
                 self._reconcile_start()
                 if not self.state.start.explicit_ready[side]:
                     self.state.start.explicit_ready[side] = True
@@ -2772,12 +2795,14 @@ class Engine:
             self._flush_start_records(wait=True)
             # Le fsync a pu traverser l'échéance : ne pas rendre l'autorisation calculée
             # avant cette attente. La préparation explicite reste, elle, enregistrée.
-            return self.start_status(side, lobby_id)
+            return self.start_status(side, lobby_id, invitation_token=invitation_token)
 
-    def start_status(self, side: str, lobby_id: str) -> dict:
+    def start_status(self, side: str, lobby_id: str, *, invitation_token: str | None = None) -> dict:
         """Projection réutilisable par le partage, après son contrôle d'invitation."""
         with self.lock:
             self._require_start_lobby(side, lobby_id)
+            if invitation_token is not None:
+                self._require_share_authority(side, lobby_id, invitation_token)
             timed_out = self._reconcile_start()
         self._flush_start_records(wait=timed_out)
         # L'écriture peut traverser l'échéance : recalculer avant de rendre un go.
@@ -2785,6 +2810,8 @@ class Engine:
         # réponse. Un timeout déjà confié à un écrivain laisse les lectures disponibles.
         with self.lock:
             self._require_start_lobby(side, lobby_id)
+            if invitation_token is not None:
+                self._require_share_authority(side, lobby_id, invitation_token)
             timed_out = self._reconcile_start()
             status = self._side_start_status(side)
         if not status["launch_authorized"]:
@@ -3785,8 +3812,11 @@ class Engine:
         port = self.runtime["share_port"]
         poll_s = self.runtime["tick_ms"] / MS_PER_S
         peer_max = self.runtime["share_connections_per_peer"]
+        context = {"lobby_id": self.state.start.lobby_id,
+                   "request_timeout_s": self.go_timing["go_request_timeout_s"]}
         try:
-            self._share = ShareServer(self, self._share_token, port, poll_s, peer_max=peer_max)
+            self._share = ShareServer(_SideShare(self, GUEST_SIDE), self._share_token, port,
+                                      poll_s, peer_max=peer_max, side=GUEST_SIDE, **context)
         except OSError:
             self.state.log(f"share link unavailable: TCP port {port} could not be opened", "warn")
         if not self._referee():
@@ -3794,7 +3824,8 @@ class Engine:
         port = self._share_port(HOST_SIDE)
         try:
             self._share_a = ShareServer(
-                _SideShare(self, HOST_SIDE), self._share_token_a, port, poll_s, peer_max=peer_max
+                _SideShare(self, HOST_SIDE), self._share_token_a, port, poll_s,
+                peer_max=peer_max, side=HOST_SIDE, **context
             )
         except OSError:
             self.state.log(
@@ -3808,6 +3839,10 @@ class Engine:
             share_a, self._share_a = self._share_a, None
             self._share_token = None
             self._share_token_a = None
+            for listener in (share, share_a):
+                revoke = getattr(listener, "revoke", None)
+                if revoke is not None:
+                    revoke()
             if share is None and share_a is None:
                 return
             # Une copie : `snapshot` a pu rendre ce dictionnaire à un lecteur encore en cours.
@@ -4232,12 +4267,15 @@ class Engine:
 
     def _open_lobby(self, match: RealMatch) -> None:
         mod = self._read_mod()  # avant le verrou : le hachage du mod ne fige pas `/api/state`
+        match.announce_table()
         with self.lock:
             self.state.set_step("contract", "ok", "contrat vérifié sur A et B")
             self.state.set_step("lobby", "running", "en attente des joueurs")
+            # Identité, délai et écouteurs apparaissent dans une même publication.
+            self.state.phase = "lobby"
+            self._open_start()
             self._open_invite(mod)
             self.state.log("lobby ouvert, invitation prête")
-        match.announce_table()
         match.enter_phase("lobby")
 
     def _finish_match(self, match: RealMatch, failure: str | None) -> None:

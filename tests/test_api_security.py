@@ -1340,6 +1340,7 @@ def test_thread_that_cannot_start_gives_its_place_back(monkeypatch):
 # -- écouteur de partage : aucune route de l'API, aucune ressource de l'UI ------
 SHARE_TOKEN = "fedcba9876543210fedcba9876543210"
 SHARE_PATH = f"/{SHARE_TOKEN}/pz-duel-join.bat"
+SHARE_LOBBY = "security-lobby"
 UI_FILES = sorted(path.name for path in (Path(__file__).parent.parent / "ui").iterdir())
 GET_ROUTES = ("/api/state", "/api/presets", "/api/setup", "/api/invite/launcher")
 
@@ -1353,6 +1354,13 @@ class LauncherOnly:
     def guest_launcher(self) -> bytes:
         return b"launcher"
 
+    def submit_ready(self) -> dict:
+        self.touched.append("ready")
+        return self.start_status()
+
+    def start_status(self) -> dict:
+        return {"side": "B", "lobby_id": SHARE_LOBBY, "launch_authorized": False, "go": None}
+
     def __getattr__(self, name: str):
         self.touched.append(name)
         raise AttributeError(name)
@@ -1364,7 +1372,8 @@ def share():
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
-    server = ShareServer(engine, SHARE_TOKEN, port, POLL_S, peer_max=CONNECTIONS_MAX)
+    server = ShareServer(engine, SHARE_TOKEN, port, POLL_S, peer_max=CONNECTIONS_MAX,
+                         side="B", lobby_id=SHARE_LOBBY, request_timeout_s=2)
     yield port, engine
     server.close()
 
@@ -1511,3 +1520,25 @@ def test_refused_ports_requests_reach_no_gateway(upnp_rig, igd, monkeypatch):
     finally:
         server.shutdown()
         server.server_close()
+
+
+@pytest.mark.parametrize("method,suffix", [("GET", "start"), ("POST", "ready")])
+def test_invitation_start_routes_have_no_cors_grant_or_secret_echo(share, method, suffix, caplog):
+    port, engine = share
+    secret = "submitted-secret-never-echoed"
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=WAIT_S)
+    try:
+        body = json.dumps({"side": "B", "lobby_id": SHARE_LOBBY}) if method == "POST" else None
+        conn.request(method, f"/{SHARE_TOKEN}/{suffix}", body,
+                     {"Content-Type": JSON_TYPE, "Origin": "http://evil.example", "Host": secret})
+        response = conn.getresponse()
+        assert response.status == 200
+        assert response.getheader("Cache-Control") == "no-store"
+        assert response.getheader("Access-Control-Allow-Origin") is None
+        answer = response.read()
+        assert json.loads(answer)["launch_authorized"] is False
+        assert SHARE_TOKEN.encode() not in answer and secret.encode() not in answer
+    finally:
+        conn.close()
+    assert engine.touched == (["ready"] if method == "POST" else [])
+    assert SHARE_TOKEN not in caplog.text and secret not in caplog.text

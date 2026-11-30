@@ -1023,6 +1023,38 @@ def test_each_request_asks_the_engine(stub_share):
     assert (second[0], second[2]) == (200, b"launcher 2")
 
 
+@pytest.mark.parametrize("readiness_timeout", [None, 0.05])
+def test_launcher_keeps_its_read_and_write_budgets(stub_share, monkeypatch, readiness_timeout):
+    share, engine = stub_share
+    share._httpd.request_timeout_s = readiness_timeout
+    monkeypatch.setattr(ShareHandler, "timeout", 0.6)
+    launcher = b"x" * (1 << 20)
+    monkeypatch.setattr(engine, "guest_launcher", lambda: launcher)
+    setup = ShareHandler.setup
+
+    def small_send_buffer(handler):
+        setup(handler)
+        handler.connection.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+
+    monkeypatch.setattr(ShareHandler, "setup", small_send_buffer)
+    with socket.socket() as conn:
+        conn.settimeout(WAIT_S)
+        conn.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)
+        conn.connect((LOOPBACK, port_of(share)))
+        head = get_line(STUB_PATH)
+        conn.sendall(head[:-2])
+        # A launcher head may outlast the readiness budget, within its own read budget.
+        time.sleep(0.4)
+        conn.sendall(head[-2:])
+        # Backpressure outlasts the remaining head budget, within a fresh write budget.
+        time.sleep(0.3)
+        answer = b""
+        while chunk := conn.recv(1 << 16):
+            answer += chunk
+    status, _, body = split_answer(answer)
+    assert status == 200 and body == launcher
+
+
 def test_listener_serves_all_interfaces_and_the_api_only_the_loopback(stub_share, lobby):
     assert stub_share[0]._httpd.server_address[0] == "0.0.0.0"
     assert inspect.signature(make_server).parameters["host"].default == LOOPBACK
@@ -1737,3 +1769,425 @@ def test_qr_holds_the_link_of_the_longest_host(lobby):
     (level,) = re.findall(r"qrcode\(0, '([LMQH])'\)", ui_script())
 
     assert len(text.encode("ascii")) <= qr_capacity(level, QR_VERSIONS)
+
+
+# P6: real HTTP handlers and coordinator, without game clients or external I/O.
+@pytest.fixture
+def start_share(runtime, tmp_path):
+    from types import SimpleNamespace
+    from test_phase4 import CoordinatorMatch
+
+    runtime.update(go_timeout_s=12, go_poll_s=0.25, go_request_timeout_s=2)
+    mono = SimpleNamespace(now=10.0)
+    wall = SimpleNamespace(now=1000.0)
+    engine = Engine("real", runtime=runtime, monotonic=lambda: mono.now)
+    engine._change_state(lambda current: setattr(current, "config", {
+        "mode": "referee", "host_password": "secret-A", "password": "secret-B", "code": "TEST"
+    }))
+    match = CoordinatorMatch(engine, tmp_path / "http-start", wall)
+    match.shutdown = lambda: True  # no servers exist in this coordinator double
+    engine._match = match
+    match.enter_phase("contract")
+    match.enter_phase("lobby")
+    engine._share_token, engine._share_token_a = STUB_TOKEN, "f" * 32
+    # Reserve both adjacent referee ports; a free B port alone says nothing about A.
+    for _ in range(100):
+        with socket.socket() as port_b, socket.socket() as port_a:
+            port_b.bind((LOOPBACK, 0))
+            port = port_b.getsockname()[1]
+            if port == 65535:
+                continue
+            try:
+                port_a.bind((LOOPBACK, port + 1))
+            except OSError:
+                continue
+        runtime["share_port"] = port
+        engine._open_share()
+        if engine._share is not None and engine._share_a is not None:
+            break
+        engine._close_share()
+        engine._share_token, engine._share_token_a = STUB_TOKEN, "f" * 32
+    assert engine._share is not None and engine._share_a is not None
+    try:
+        yield engine, mono, match
+    finally:
+        engine._close_share()
+        match.close()
+
+
+def start_request(engine, side="B", method="GET", *, body=None, path=None):
+    listener = engine._share_a if side == "A" else engine._share
+    token = engine._share_token_a if side == "A" else engine._share_token
+    if path is None:
+        path = f"/{token}/{'ready' if method == 'POST' else 'start'}"
+    return request(port_of(listener), method, path, body)
+
+
+def ready_body(engine, side="B"):
+    return {"side": side, "lobby_id": engine.state.start.lobby_id}
+
+
+def start_json(answer, code=200):
+    status, headers, body = answer
+    assert status == code, body
+    assert headers["Cache-Control"] == "no-store"
+    assert headers["Content-Type"].startswith("application/json")
+    assert b"secret-A" not in body and b"secret-B" not in body
+    return json.loads(body)
+
+
+def test_p6_concurrent_ready_and_status_are_side_bound_and_idempotent(start_share):
+    from concurrent.futures import ThreadPoolExecutor
+    from test_phase4 import start_records
+
+    engine, _, match = start_share
+    assert engine._share._httpd.request_timeout_s == 2
+    assert engine.runtime["upnp"]["request_timeout_s"] == 3
+    assert start_json(start_request(engine))["go"] is None
+    for side in ("A", "B"):
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            answers = list(pool.map(lambda _: start_request(
+                engine, side, "POST", body=ready_body(engine, side)), range(8)))
+        for answer in answers:
+            status = start_json(answer)
+            assert status["side"] == side and status["explicit_ready"] is True
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        statuses = list(pool.map(lambda _: start_json(start_request(engine)), range(12)))
+    go = engine.state.start.go
+    assert go and {s["go"] for s in statuses} == {go}
+    assert all(s["launch_authorized"] for s in statuses)
+    assert [(r["data"]["start"], r["side"]) for r in start_records(match._journal.path)] == [
+        ("ready", "A"), ("ready", "B"), ("go", None)]
+
+
+def test_p6_delayed_first_status_survives_other_side_arrival(start_share):
+    engine, _, match = start_share
+    assert engine.set_invite_address(LAN_ADDRESS)[0]
+    invite = engine.snapshot()["invite"]
+    downloads = {side: request(port_of(engine._share_a if side == "A" else engine._share),
+                               "GET", share_path(invite["A"] if side == "A" else invite))
+                 for side in ("A", "B")}
+    assert all(answer[0] == 200 for answer in downloads.values())
+    # Ready operations can return pending; the delayed side has not retrieved go.
+    start_json(start_request(engine, "B", "POST", body=ready_body(engine)))
+    go = start_json(start_request(engine, "A", "POST", body=ready_body(engine, "A")))["go"]
+    match.observe(A="host")
+    assert engine._share is not None
+    status = start_json(start_request(engine))
+    assert status["go"] == go and status["launch_authorized"]
+    match.observe(B="guest")
+    assert engine.state.start.phase == "complete"
+    # Completion is sticky; a disconnect must still leave the same downloads available.
+    match.observe(B=None)
+    assert engine.snapshot()["invite"] == invite
+    for side in ("A", "B"):
+        listener = engine._share_a if side == "A" else engine._share
+        path = share_path(invite["A"] if side == "A" else invite)
+        assert request(port_of(listener), "GET", path) == downloads[side]
+    match.enter_phase("running")
+    assert engine._share is None and engine._share_a is None
+
+
+@pytest.mark.parametrize("body", [None, [], {}, {"side": "A"},
+    {"side": "A", "lobby_id": "old"}, {"side": "B", "lobby_id": "old"},
+    {"side": "B", "lobby_id": [], "extra": True}])
+def test_p6_invalid_ready_never_mutates(start_share, body):
+    engine, _, _ = start_share
+    answer = start_request(engine, method="POST", body=body)
+    assert answer[0] in (400, 403, 415)
+    assert answer[1]["Cache-Control"] == "no-store"
+    assert not any(engine.state.start.explicit_ready.values())
+
+
+@pytest.mark.parametrize("method,suffix", [("GET", "ready"), ("POST", "start"),
+    ("PUT", "ready"), ("HEAD", "start"), ("GET", "start?x=1"),
+    ("GET", "start/"), ("POST", "ready/extra"), ("POST", "../api/action")])
+def test_p6_strict_routes_and_verbs(start_share, method, suffix):
+    engine, _, _ = start_share
+    answer = start_request(engine, method=method, path=f"/{STUB_TOKEN}/{suffix}",
+                           body=ready_body(engine))
+    assert answer[0] in (404, 405)
+    assert answer[1]["Cache-Control"] == "no-store"
+    assert not any(engine.state.start.explicit_ready.values())
+
+
+def test_p6_timeout_latch_late_readiness_and_arrival_renewal(start_share):
+    engine, mono, _ = start_share
+    mono.now += 12
+    status = start_json(start_request(engine, method="POST", body=ready_body(engine)))
+    assert status["timeout_latched"] and status["explicit_ready"]
+    assert not status["launch_authorized"] and engine.state.start.go is None
+    engine.continue_start(engine.state.start.lobby_id)
+    go = start_json(start_request(engine))["go"]
+    assert go
+    mono.now += 12
+    status = start_json(start_request(engine))
+    assert status["timeout_latched"] and not status["launch_authorized"] and status["go"] is None
+    engine.continue_start(engine.state.start.lobby_id)
+    status = start_json(start_request(engine))
+    assert status["go"] == go and status["remaining_s"] == 12
+    assert status["go_poll_s"] == 0.25 and status["go_request_timeout_s"] == 2
+
+
+@pytest.mark.parametrize("framing,body,code", [
+    ("Content-Type: text/plain\r\nContent-Length: 2", b"{}", 415),
+    ("Content-Type: application/json; charset=latin-1\r\nContent-Length: 2", b"{}", 415),
+    ("Content-Type: application/json; unknown=utf-8\r\nContent-Length: 2", b"{}", 415),
+    ("Content-Type: application/json; charset=utf-8; charset=utf-8\r\nContent-Length: 2", b"{}", 415),
+    ("Content-Type: application/json\r\nContent-Type: application/json\r\nContent-Length: 2", b"{}", 415),
+    ("Content-Length: 2\r\nContent-Length: 2", b"{}", 400),
+    ("Transfer-Encoding: chunked", b"0\r\n\r\n", 400),
+    ("Content-Length: +2", b"{}", 400),
+    ("Content-Length: 99999999999999999999999999999999", b"", 413),
+    ("Content-Length: 1025", b"x" * 1025, 413),
+    ("Content-Length: 1", b"{", 400),
+    ("Content-Length: 1", b"\xff", 400),
+    ("Content-Length: 0", b"", 400),
+    ("Content-Length: 23", b'{"side":"B","side":"A"}', 400),
+])
+def test_p6_framing_and_json_are_checked_before_mutation(start_share, framing, body, code):
+    engine, _, _ = start_share
+    head = (f"POST /{STUB_TOKEN}/ready HTTP/1.1\r\nHost: x\r\n"
+            f"Content-Type: application/json\r\n{framing}\r\n\r\n").encode()
+    # Content-type cases supply their own type (and deliberately duplicated types).
+    if framing.startswith("Content-Type:"):
+        head = head.replace(b"Content-Type: application/json\r\n", b"", 1)
+    answer = raw(port_of(engine._share), head + body)
+    status, headers, response = split_answer(answer)
+    assert status == code
+    assert b"Cache-Control: no-store" in headers
+    assert json.loads(response)["ok"] is False
+    assert STUB_TOKEN.encode() not in answer
+    assert set(json.loads(response)) == {"ok", "error"}
+    assert not any(engine.state.start.explicit_ready.values())
+
+
+@pytest.mark.parametrize("content_type", [
+    "application/json", "application/json; charset=utf-8", "application/json;charset=utf-8",
+    'application/json; charset="utf-8"', 'Application/JSON; CHARSET="UTF-8"',
+])
+def test_p6_equivalent_json_content_types_are_accepted(start_share, content_type):
+    engine, _, _ = start_share
+    body = json.dumps(ready_body(engine)).encode()
+    head = (f"POST /{STUB_TOKEN}/ready HTTP/1.1\r\nHost: x\r\n"
+            f"Content-Type: {content_type}\r\nContent-Length: {len(body)}\r\n\r\n").encode()
+    status, _, response = split_answer(raw(port_of(engine._share), head + body))
+    assert status == 200
+    assert json.loads(response)["explicit_ready"] is True
+
+
+@pytest.mark.parametrize("side", ["A", "B"])
+def test_p6_wrong_token_side_lobby_and_non_lobby_are_refused(start_share, side, monkeypatch):
+    engine, _, _ = start_share
+    other = "B" if side == "A" else "A"
+    for suffix, method in (("ready", "POST"), ("start", "GET")):
+        answer = start_request(engine, side, method, body=ready_body(engine, side),
+                               path=f"/{'0' * 32}/{suffix}")
+        assert answer[0] in (404, 405)
+        assert answer[1]["Cache-Control"] == "no-store"
+    start_json(start_request(engine, side, "POST", body=ready_body(engine, other)), 403)
+    start_json(start_request(engine, side, "POST", body={"side": side, "lobby_id": "old"}), 403)
+    assert not any(engine.state.start.explicit_ready.values())
+    # Keep the socket open to prove application checks also enforce the match phase.
+    with monkeypatch.context() as patch:
+        patch.setattr(engine, "_close_share", lambda: None)
+        engine._match.enter_phase("running")
+    start_json(start_request(engine, side), 410)
+    start_json(start_request(engine, side, "POST", body=ready_body(engine, side)), 410)
+    assert not any(engine.state.start.explicit_ready.values())
+
+
+@pytest.mark.parametrize("drip", [False, True])
+def test_p6_total_deadline_covers_headers_and_slow_body(start_share, drip):
+    engine, _, _ = start_share
+    engine._share._httpd.request_timeout_s = SHORT_READ_S
+    port = port_of(engine._share)
+    body = json.dumps(ready_body(engine)).encode()
+    head = (f"POST /{STUB_TOKEN}/ready HTTP/1.1\r\nHost: x\r\n"
+            f"Content-Type: application/json\r\nContent-Length: {len(body)}\r\n\r\n").encode()
+    started = time.monotonic()
+    with socket.create_connection((LOOPBACK, port), timeout=WAIT_S) as conn:
+        # Spend most of the budget on the head; the body must not get a fresh budget.
+        conn.sendall(head[:-2])
+        time.sleep(SHORT_READ_S * 0.65)
+        conn.sendall(head[-2:])
+        if drip:
+            for byte in body[:5]:
+                try:
+                    conn.sendall(bytes([byte]))
+                    time.sleep(SHORT_READ_S / 10)
+                except OSError:
+                    break
+        answer = b""
+        try:
+            while chunk := conn.recv(4096):
+                answer += chunk
+        except ConnectionResetError:
+            pass
+        response_elapsed = time.monotonic() - started
+        # FIN ends the response, but the read half must remain open for late request bytes.
+        time.sleep(LATE_REQUEST_S)
+        assert engine._share._httpd._slots._value == CONNECTIONS_MAX - 1
+        conn.sendall(b"late body bytes")
+        conn.shutdown(socket.SHUT_WR)
+    assert response_elapsed < SHORT_READ_S * 1.8
+    assert split_answer(answer)[0] == 408
+    assert b"Cache-Control: no-store" in answer
+    wait_free_slots(engine._share, CONNECTIONS_MAX)
+    assert not any(engine.state.start.explicit_ready.values())
+
+
+@pytest.mark.parametrize("operation", ["submit_ready", "start_status"])
+@pytest.mark.parametrize("termination", ["cancel", "error", "shutdown", "rematch", "close"])
+def test_p6_admitted_request_rechecks_authority_after_invalidation(
+    start_share, monkeypatch, operation, termination
+):
+    from concurrent.futures import ThreadPoolExecutor
+    engine, _, _ = start_share
+    listener = engine._share
+    port = port_of(listener)
+    old_lobby = engine.state.start.lobby_id
+    admitted, release = threading.Event(), threading.Event()
+    original = getattr(engine, operation)
+
+    def paused(*args, **kwargs):
+        admitted.set()
+        assert release.wait(WAIT_S)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(engine, operation, paused)
+    method = "POST" if operation == "submit_ready" else "GET"
+    path = f"/{STUB_TOKEN}/{'ready' if method == 'POST' else 'start'}"
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(request, port, method, path,
+                              ready_body(engine) if method == "POST" else None)
+        assert admitted.wait(WAIT_S)
+        started = time.monotonic()
+        try:
+            if termination == "cancel":
+                engine._cancel_state()
+            elif termination == "error":
+                engine._fail("test failure")
+            elif termination == "shutdown":
+                assert engine.shutdown()
+            else:
+                engine._close_share()
+                if termination == "rematch":
+                    with engine.lock:
+                        engine._invalidate_start("rematch")
+                    engine._match.enter_phase("contract")
+                    engine._match.enter_phase("lobby")
+                    engine._share_token, engine._share_token_a = "e" * 32, "d" * 32
+                    engine._open_share()
+            assert time.monotonic() - started < CLOSE_LIMIT_S
+            assert not listener._thread.is_alive()
+            assert lock_is_free(engine)
+        finally:
+            release.set()
+        start_json(pending.result(timeout=WAIT_S), 410)
+    assert not any(engine.state.start.explicit_ready.values())
+    assert engine.state.start.go is None
+    if termination == "rematch":
+        assert engine.state.start.lobby_id != old_lobby
+        assert request(port, "GET", path)[0] == 404
+        assert start_json(start_request(engine))["explicit_ready"] is False
+
+
+def test_p6_incomplete_request_admitted_before_close_cannot_apply_to_rematch(start_share):
+    engine, _, _ = start_share
+    listener = engine._share
+    with socket.create_connection((LOOPBACK, port_of(listener)), timeout=WAIT_S) as conn:
+        conn.sendall(b"POST ")
+        wait_free_slots(listener, CONNECTIONS_MAX - 1)
+        engine._close_share()
+        with engine.lock:
+            engine._invalidate_start("rematch")
+        engine._match.enter_phase("contract")
+        engine._match.enter_phase("lobby")
+        engine._share_token, engine._share_token_a = "e" * 32, "d" * 32
+        engine._open_share()
+        body = json.dumps(ready_body(engine)).encode()
+        conn.sendall((f"/{STUB_TOKEN}/ready HTTP/1.1\r\nContent-Type: application/json\r\n"
+                      f"Content-Length: {len(body)}\r\n\r\n").encode() + body)
+        answer = b""
+        while chunk := conn.recv(4096):
+            answer += chunk
+    assert split_answer(answer)[0] == 410
+    assert not any(engine.state.start.explicit_ready.values())
+
+
+def test_p6_real_lobby_listener_captures_the_published_lobby(lobby):
+    engine = lobby.engine
+    lobby_id = lobby.state()["start"]["lobby_id"]
+    assert engine._share._httpd.lobby_id == lobby_id
+    pending = start_json(start_request(engine, method="POST", body=ready_body(engine)))
+    assert pending["lobby_id"] == lobby_id and pending["explicit_ready"]
+    assert not pending["launch_authorized"]
+    go = engine.submit_ready("A", lobby_id)["go"]
+    assert start_json(start_request(engine))["go"] == go
+
+
+@pytest.mark.parametrize("side", ["A", "B"])
+def test_p6_configured_status_deadline_also_bounds_incomplete_headers(start_share, side):
+    engine, _, _ = start_share
+    listener = engine._share_a if side == "A" else engine._share
+    assert listener._httpd.request_timeout_s == 2
+    started = time.monotonic()
+    with socket.create_connection((LOOPBACK, port_of(listener)), timeout=WAIT_S) as conn:
+        # Once the route is identified, its configured total budget bounds the headers.
+        token = engine._share_token_a if side == "A" else engine._share_token
+        conn.sendall(f"GET /{token}/start HTTP/1.1\r\nHost:".encode())
+        assert conn.recv(4096) == b""
+    assert 1.5 < time.monotonic() - started < 3
+    wait_free_slots(listener, CONNECTIONS_MAX)
+
+
+@pytest.mark.parametrize("method,suffix", [("POST", "ready"), ("GET", "start")])
+def test_p6_start_routes_keep_the_peer_cap_and_leave_room_for_another_peer(start_share, method, suffix):
+    engine, _, _ = start_share
+    listener = engine._share
+    port = port_of(listener)
+    held = hold(port, PEER_MAX)
+    try:
+        wait_free_slots(listener, CONNECTIONS_MAX - PEER_MAX)
+        head = get_line(f"/{STUB_TOKEN}/{suffix}", method)
+        answer = raw(port, head)
+        assert answer == turned_away(CONNECTIONS_MAX)
+        assert not any(engine.state.start.explicit_ready.values())
+        with socket.create_connection((LOOPBACK, port), timeout=WAIT_S,
+                                      source_address=(OTHER_LOOPBACK, 0)) as conn:
+            conn.sendall(get_line(f"/{STUB_TOKEN}/start"))
+            answer = b""
+            while chunk := conn.recv(4096):
+                answer += chunk
+        assert split_answer(answer)[0] == 200
+        assert b"Cache-Control: no-store" in answer
+    finally:
+        for conn in held:
+            conn.close()
+    wait_free_slots(listener, CONNECTIONS_MAX)
+
+
+def test_p6_start_transitions_and_refusals_never_log_submitted_secrets(start_share, caplog, capfd):
+    from test_phase4 import start_records
+    engine, _, match = start_share
+    caplog.set_level(logging.DEBUG)
+    submitted = "submitted-secret-marker"
+    bad = start_request(engine, method="POST", body={"side": "B", "lobby_id": submitted})
+    start_json(bad, 403)
+    start_json(start_request(engine, method="POST", body=ready_body(engine)))
+    records = json.dumps(start_records(match._journal.path))
+    captured = capfd.readouterr()
+    for secret in (STUB_TOKEN, engine._share_token_a, "secret-A", "secret-B", submitted):
+        assert secret not in records + caplog.text + captured.out + captured.err
+        assert secret.encode() not in bad[2]
+
+
+@pytest.mark.parametrize("method,suffix", [("POST", "ready"), ("GET", "start")])
+def test_p6_normalized_request_targets_do_not_alias_start_routes(start_share, method, suffix):
+    engine, _, _ = start_share
+    answer = start_request(engine, method=method, path=f"//{STUB_TOKEN}/{suffix}",
+                           body=ready_body(engine) if method == "POST" else None)
+    assert answer[0] in (404, 405)
+    assert answer[1]["Cache-Control"] == "no-store"
+    assert not any(engine.state.start.explicit_ready.values())
