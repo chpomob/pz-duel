@@ -12,6 +12,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 
 ROOT = "/home/chpo/pz-duel"
 CAMP = os.path.join(ROOT, "docs/campaigns/phase4")
@@ -22,6 +23,26 @@ DEV = ("codex exec --dangerously-bypass-approvals-and-sandbox "
 REVIEW = ("python3 /home/chpo/claude-tmux-wrapper/claude-tmux.py "
           "--timeout 900 --hard-timeout 2400")
 LOG = os.path.join(CAMP, "campaign.log")
+
+
+RESET_RE = re.compile(r"try again at (\d{1,2}):(\d{2})\s*([AP]M)", re.I)
+
+
+def quota_reset_seconds(text):
+    """Secondes à attendre si le journal dit « try again at H:MM PM », sinon None."""
+    m = RESET_RE.search(text or "")
+    if not m:
+        return None
+    hour, minute, half = int(m.group(1)), int(m.group(2)), m.group(3).upper()
+    if half == "PM" and hour != 12:
+        hour += 12
+    if half == "AM" and hour == 12:
+        hour = 0
+    now = datetime.datetime.now()
+    target = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    if target <= now:
+        target += datetime.timedelta(days=1)
+    return max(60, int((target - now).total_seconds()) + 300)
 
 
 def log(msg):
@@ -69,9 +90,22 @@ def step(step_id, title):
            f"--timeout 5400 --max-loops 3 --no-arbiter --out {out} "
            f"> {logfile} 2>&1")
     log(f"{step_id} — démarrage ({title})")
-    r = run(cmd)
-    if r.returncode != 0:
-        log(f"{step_id} — ÉCHEC de la boucle (exit {r.returncode}), voir {logfile}")
+    for attempt in range(1, 4):
+        r = run(cmd)
+        if r.returncode == 0:
+            break
+        try:
+            tail = open(logfile).read()[-4000:]
+        except OSError:
+            tail = ""
+        wait = quota_reset_seconds(tail)
+        if wait is None or attempt == 3:
+            log(f"{step_id} — ÉCHEC de la boucle (exit {r.returncode}), voir {logfile}")
+            return False
+        log(f"{step_id} — quota Codex épuisé, attente {wait // 60} min jusqu'au reset (tentative {attempt}/3)")
+        time.sleep(wait)
+        log(f"{step_id} — reprise après reset (tentative {attempt + 1}/3)")
+    else:
         return False
     ok, tail, flakes = suite()
     log(f"{step_id} — approuvée, suite : {'verte' if ok else 'ROUGE'}"

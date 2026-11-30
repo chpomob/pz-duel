@@ -40,6 +40,15 @@ Fichiers autorisés (cette liste est la frontière de l'étape) :
 - Python **stdlib uniquement** : aucune dépendance nouvelle, `tests/test_stdlib_only.py` reste vert.
 - Aucun changement de sandbox, d'équilibrage, de packaging, de CI ni de publication Workshop.
 
+## Leçon de la tentative précédente (30/11/2026)
+
+Un premier passage a été coupé par le quota Codex (`You've hit your usage limit`) après 31 min de
+BUILD : ce n'était pas un défaut de code. Le diff partiel est conservé dans
+`docs/campaigns/phase4/steps/P10-attempt1.patch` — **base de lecture uniquement**, ne l'applique pas
+aveuglément : la bascule arbitre↔mod doit rester atomique dans cette étape. Rappel : aucun test ne doit
+bloquer, la suite complète doit être verte en moins de 25 minutes, et rien hors périmètre ne doit être
+touché.
+
 ## Risques identifiés
 
 Hold code shares tick and command plumbing with legitimate operations; deleting whole listeners can reintroduce the empty-server contract deadlock; source-name checks alone could accept renamed protection behavior; removing Lua ahead of its engine consumer strands the match in a release wait, so both must change together.
