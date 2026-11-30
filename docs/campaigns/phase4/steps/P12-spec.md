@@ -44,6 +44,21 @@ Fichiers autorisés (cette liste est la frontière de l'étape) :
 - Python **stdlib uniquement** : aucune dépendance nouvelle, `tests/test_stdlib_only.py` reste vert.
 - Aucun changement de sandbox, d'équilibrage, de packaging, de CI ni de publication Workshop.
 
+## Constat du premier passage : diff vide (30/11/2026)
+
+La première tentative a été rejetée `EMPTY_DIFF` : le DEV n'a rien changé, sans doute parce que P10 et
+P11 ont déjà absorbé une partie de cette étape (les verrous `go`/`latch` existent dans
+`service/engine.py`). **Un diff vide reste un échec.** Si le comportement est déjà là, cette étape doit
+au minimum :
+
+- ajouter les tests de régression qui le **prouvent** : barrières AC3 (a) après la première readiness,
+  (b) après les deux connexions avant l'éligibilité, (c) avant la transition décompte→running, au niveau
+  `RealMatch` et non du seul coordinateur ; intégration du latch d'arrivée AC9 ; zéro émission
+  `hold_time`/`release_time` sur un match complet et un match dégradé ; base de dérive prise au
+  `running` malgré un écart d'âge avant le départ ;
+- écrire `docs/campaigns/phase4/steps/P12-report.md` : ce qui existait déjà, ce qui manquait, et quels
+  tests couvrent désormais chaque critère.
+
 ## Risques identifiés
 
 Broad removal of drift helpers causes unrelated forfeits; countdown order can use stale presence; changing command sequence numbers must remain consistent with replay, not be papered over by weakened assertions.
