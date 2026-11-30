@@ -2444,6 +2444,9 @@ class Engine:
         ))
         self._readiness_deadline: float | None = None
         self._arrival_deadline: float | None = None
+        self._go_delivered: set[str] = set()
+        self._mock_participants: set[str] = set()
+        self._mock_launched: set[str] = set()
         self._start_wall_origin = 0.0
         self._start_mono_origin = 0.0
         self.state.reset_steps()
@@ -2566,11 +2569,47 @@ class Engine:
         self._start_wall_origin = self._clock()
         self._readiness_deadline = self._start_mono_origin + self.go_timing["go_timeout_s"]
         self._arrival_deadline = None
+        self._go_delivered.clear()
+        self._mock_participants.clear()
+        self._mock_launched.clear()
         self.state.start = StartView(
             phase="readiness", lobby_id=uuid.uuid4().hex,
             go_poll_s=self.go_timing["go_poll_s"],
             go_request_timeout_s=self.go_timing["go_request_timeout_s"],
         )
+        self._project_start()
+
+    def _pending_bypass(self) -> dict | None:
+        start = self.state.start
+        if start.go is None:
+            for cause in start.degraded_causes:
+                if cause.get("cause") == "legacy_bypass" and not start.implicit_ready[cause["side"]]:
+                    return dict(cause)
+        return None
+
+    def _observe_start(self) -> None:
+        """Admet les présences ; seul le parcours readiness puis remise du go est normal.
+
+        Une cause persiste même après déconnexion. L'approbation reste acquise mais sa
+        préparation implicite n'est effective que pendant une présence actuelle.
+        """
+        start = self.state.start
+        if start.phase not in ("readiness", "arrival", "complete") or self._stop.is_set():
+            return
+        start.connected = {side: bool(self.state.players.get(side)) for side in SIDES}
+        for side in SIDES:
+            # Une continuation de timeout peut avoir autorisé ce go sans readiness.
+            if not start.connected[side] or side in self._go_delivered:
+                continue
+            cause = {"cause": "legacy_bypass", "side": side}
+            if cause not in start.degraded_causes:
+                start.degraded = True
+                start.degraded_causes.append(cause)
+                self._queue_start_record("bypass", side, cause="legacy_bypass")
+        if start.pending_decision is None:
+            start.pending_decision = self._pending_bypass()
+        if self._maybe_issue_go():
+            self._queue_start_record("go")
         self._project_start()
 
     def _project_start(self) -> None:
@@ -2612,10 +2651,11 @@ class Engine:
                 if start.go is None or missing:
                     start.timeout_latched = True
                     start.timeout_missing = missing
-                    if start.pending_decision is None:
-                        start.pending_decision = {
-                            "cause": "timeout", "phase": start.phase, "missing": list(missing)
-                        }
+                    # Continue traite le timeout en premier ; le bypass reste dans
+                    # degraded_causes et sera reproposé après cette décision.
+                    start.pending_decision = {
+                        "cause": "timeout", "phase": start.phase, "missing": list(missing)
+                    }
                     self._queue_start_record("timeout", phase=start.phase, missing=list(missing))
                     timed_out = True
         self._project_start()
@@ -2729,8 +2769,9 @@ class Engine:
     def continue_start(self, lobby_id: str) -> dict:
         """Décision locale explicite ; jamais une opération offerte aux invitations.
 
-        Avant go, approuve un départ dégradé même sans préparation complète. Après go,
-        renouvelle seulement l'attente d'arrivée depuis cette décision, avec le même go.
+        Un timeout est traité en premier ; chaque bypass pré-go garde sa décision propre.
+        Son approbation vaut préparation implicite pendant la présence du camp seulement.
+        Après go, renouvelle l'attente d'arrivée depuis la décision, avec le même go.
         Le branchement à l'action locale protégée et au lancement relève de P9.
         """
         with self._ready_lock:
@@ -2739,29 +2780,38 @@ class Engine:
                     self._require_start_lobby(HOST_SIDE, lobby_id)
                     self._reconcile_start()
                     start = self.state.start
-                    if not start.timeout_latched:
-                        raise ActionRefused("no start timeout awaiting continuation")
-                    phase = "arrival" if start.go else "readiness"
-                    cause = {
-                        "cause": "timeout_continuation", "phase": phase,
-                        "missing": list(start.timeout_missing),
-                    }
-                    start.degraded = True
-                    if cause not in start.degraded_causes:
-                        start.degraded_causes.append(cause)
-                    start.timeout_latched = False
-                    start.timeout_missing = []
-                    if (start.pending_decision or {}).get("cause") == "timeout":
-                        start.pending_decision = None
-                    self._queue_start_record("continue", **cause)
-                    if start.go:
-                        self._arrival_deadline = self._monotonic() + self.go_timing["go_timeout_s"]
-                    elif self._maybe_issue_go():
-                        self._queue_start_record("go")
+                    if start.timeout_latched:
+                        phase = "arrival" if start.go else "readiness"
+                        cause = {
+                            "cause": "timeout_continuation", "phase": phase,
+                            "missing": list(start.timeout_missing),
+                        }
+                        start.degraded = True
+                        if cause not in start.degraded_causes:
+                            start.degraded_causes.append(cause)
+                        start.timeout_latched = False
+                        start.timeout_missing = []
+                        if (start.pending_decision or {}).get("cause") == "timeout":
+                            start.pending_decision = self._pending_bypass()
+                        self._queue_start_record("continue", **cause)
+                        if start.go:
+                            self._arrival_deadline = self._monotonic() + self.go_timing["go_timeout_s"]
+                        elif self._maybe_issue_go():
+                            self._queue_start_record("go")
+                        else:
+                            # Le timeout est approuvé, mais un bypass attend encore sa décision.
+                            self._readiness_deadline = self._monotonic() + self.go_timing["go_timeout_s"]
                     else:
-                        # Une autre décision peut encore bloquer go ; ne pas reverrouiller
-                        # aussitôt le timeout que l'hôte vient de lever.
-                        self._readiness_deadline = self._monotonic() + self.go_timing["go_timeout_s"]
+                        pending = start.pending_decision or {}
+                        if start.go is not None or pending.get("cause") != "legacy_bypass":
+                            raise ActionRefused("no start decision awaiting continuation")
+                        side = pending["side"]
+                        start.implicit_ready[side] = True
+                        self._queue_start_record("continue", side, cause="bypass_continuation")
+                        start.pending_decision = self._pending_bypass()
+                        if self._maybe_issue_go():
+                            self._queue_start_record("go")
+                        # L'approbation ne renouvelle jamais le budget de readiness.
                     self._project_start()
             finally:
                 self._flush_start_records(wait=True)
@@ -2773,6 +2823,8 @@ class Engine:
             start.go and start.phase == "arrival"
             and not start.timeout_latched and start.pending_decision is None
         )
+        if authorized:
+            self._go_delivered.add(side)
         return start.for_side(side, launch_authorized=authorized)
 
     # -- arrêt sur inactivité (P9F4) -----------------------------------------
@@ -2966,6 +3018,8 @@ class Engine:
             return False, f"action inconnue: {name}"
         if name == "open_game":
             return self._open_game()
+        if name == "simulate_join":
+            return self._simulate_join()
         with self.lock:
             phase = self.state.phase
             if self._closing and name in ("start", "rematch"):
@@ -3000,24 +3054,62 @@ class Engine:
                         target=self._match.shutdown, name="duel-cancel", daemon=True
                     ).start()
                 return True, "annulation"
-            if name == "simulate_join":
-                if self.real:
-                    return False, "action indisponible avec de vrais serveurs"
-                if phase != "lobby":
-                    return False, "personne à faire entrer (phase %s)" % phase
-                if self._referee() and not self.state.players.get(HOST_SIDE):
-                    # P9F14 : deux invités, le premier simulé tient A.
-                    self.state.players[HOST_SIDE] = "joueur A (sim)"
-                    self.state.log("joueur A simulé connecté")
-                    self.state.event("joueur connecté", HOST_SIDE)
-                    return True, "joueur A connecté"
-                if self.state.players.get("B"):
-                    return False, "l'adversaire est déjà là"
-                self.state.players["B"] = "invité (sim)"
-                self.state.log("adversaire simulé connecté")
-                self.state.event("adversaire connecté", "B")
-                return True, "invité connecté"
         return False, "action non traitée"
+
+    def _simulate_join(self) -> tuple[bool, str]:
+        with self.lock:
+            if self.real:
+                return False, "action indisponible avec de vrais serveurs"
+            if self.state.phase != "lobby":
+                return False, "personne à faire entrer (phase %s)" % self.state.phase
+            side = "A" if self._referee() and "A" not in self._mock_participants else "B"
+            if side in self._mock_participants:
+                return False, "l'adversaire est déjà là"
+            self._mock_participants.add(side)
+            lobby = self.state.start.lobby_id
+        try:
+            self.submit_ready(side, lobby)
+            self._advance_mock_start(lobby)
+        except ActionRefused as exc:
+            with self.lock:
+                # La réservation précède submit_ready pour les joins concurrents.
+                # Un ancien appel ne doit pas libérer une place du nouveau lobby.
+                if self.state.start.lobby_id == lobby:
+                    self._mock_participants.discard(side)
+            return False, str(exc)
+        return True, "joueur simulé prêt, arrivée après go"
+
+    def _advance_mock_start(self, lobby: str) -> None:
+        """Simule autorisation/lancement puis observations, sans client ni réseau."""
+        with self.lock:
+            self._require_start_lobby(HOST_SIDE, lobby)
+            participants = set(self._mock_participants)
+            if not self._referee():
+                participants.add(HOST_SIDE)
+        arrivals = {}
+        for side in SIDES:
+            if side not in participants:
+                continue
+            status = self.start_status(side, lobby)
+            with self.lock:
+                self._require_start_lobby(side, lobby)
+                if not status["launch_authorized"] or side in self._mock_launched:
+                    continue
+                self._mock_launched.add(side)
+                self.state.log(f"lancement du client {side} après go (simulé)")
+                arrivals[side] = (
+                    self.state.config.get("pseudo", "hôte") + " (toi)"
+                    if side == HOST_SIDE and not self._referee() else f"joueur {side} (sim)"
+                )
+        if arrivals:
+            def observed(state):
+                # Une annulation intervenue après autorisation empêche encore l'arrivée.
+                if not self._stop.is_set() and state.start.lobby_id == lobby:
+                    state.players.update(arrivals)
+                    for side in arrivals:
+                        state.log(f"joueur {side} connecté (simulé)")
+                        state.event("joueur connecté", side)
+            self._change_state(observed)
 
     def shutdown(self) -> bool:
         """Arrête le service : plus aucun départ, duel en cours clos comme par `cancel`.
@@ -3641,7 +3733,7 @@ class Engine:
         `mod` vient de `_read_mod`, appelé avant le verrou ; `None` hors du vrai mode. En mode
         arbitre (P9F14), A reçoit son propre jeton : un lien ne sert jamais l'autre camp.
         """
-        self._detected_ip = local_ip()
+        self._detected_ip = local_ip() if self.real else CLIENT_HOST
         self._share_token = token_hex(SHARE_TOKEN_BYTES)
         if self._referee():
             self._share_token_a = token_hex(SHARE_TOKEN_BYTES)
@@ -4051,8 +4143,7 @@ class Engine:
             change(self.state)
             if previous_phase != "lobby" and self.state.phase == "lobby":
                 self._open_start()
-            else:
-                self._project_start()
+            self._observe_start()
             left_lobby = self.state.phase not in SHARE_PHASES
         self._flush_start_records()
         if left_lobby:
@@ -4214,25 +4305,23 @@ class Engine:
             self._open_invite(None)
             self._open_start()
             self.state.log("lobby ouvert, invitation prête (simulé)")
-        # l'hôte rejoint son propre serveur
-        if not self._sleep(1.2):
-            return self._cancel_state()
-        with self.lock:
-            # P9F14 : en mode arbitre, personne ne joue ici ; A est un invité simulé lui aussi.
-            if not self._referee():
-                self.state.players["A"] = self.state.config["pseudo"] + " (toi)"
-                self.state.log("hôte connecté au serveur A (simulé)")
-        # attente de l'adversaire (bouton « simuler » en mode mock)
+            lobby = self.state.start.lobby_id
+        # Readiness, go et arrivées utilisent le même coordinateur que le mode réel.
         while True:
-            with self.lock:
-                if self.state.players.get("B") and self.state.players.get("A"):
-                    break
             if not self._sleep(0.3):
                 return self._cancel_state()
+            try:
+                self._advance_mock_start(lobby)
+            except ActionRefused:
+                return self._cancel_state()
+            with self.lock:
+                self._reconcile_start()
+                if self.state.start.start_eligible():
+                    break
         with self.lock:
             # Même règle que `RealMatch._enter_countdown` : vu sous `self.lock`, un arrêt
             # engagé (`claim_idle_stop`, `shutdown`) n'ouvre pas de duel.
-            stopping = self._stop.is_set()
+            stopping = self._stop.is_set() or not self.state.start.start_eligible()
             if not stopping:
                 self.state.set_step("lobby", "ok", "les deux joueurs sont connectés")
                 self.state.phase = "countdown"

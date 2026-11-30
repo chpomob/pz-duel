@@ -43,6 +43,7 @@ from service.api import make_server
 from service.guest_launcher import LauncherRefused
 from service.journal import JOURNAL_NAME, JournalError
 from service.proofs import PROOFS_NAME
+from service.preflight import check_ports
 from service.protocol import dump_line, parse_event, parse_session
 from service.replay import main as replay_main
 from service.rules import load_effects, narrow_table, rules_hash
@@ -339,6 +340,41 @@ def test_each_side_has_its_own_password(engine_rig):
     assert read_ini(server_dir / "duelA.ini")["Password"] == state["config"]["host_password"]
     assert state["config"]["host_password"] != PLAYER_PASSWORD
     assert state["config"]["host_password"] not in state["invite"].values()
+
+
+def test_p4_manual_heartbeat_is_accepted_and_journaled_without_refusal(engine_rig):
+    engine = None
+    try:
+        lobby = Lobby(engine_rig, PRESET)
+        engine = lobby.engine
+        lobby_id = lobby.state()["start"]["lobby_id"]
+        lobby.mods["A"].beat(players=(PLAYERS["A"],))
+        state = engine_rig.until(lambda s: s["start"]["pending_decision"] is not None)
+        assert state["players"] == {"A": PLAYERS["A"], "B": None}
+        assert state["start"]["pending_decision"] == {"cause": "legacy_bypass", "side": "A"}
+        engine.submit_ready("A", lobby_id)
+        engine.submit_ready("B", lobby_id)
+        assert lobby.state()["start"]["go"] is None
+        for _ in range(3):
+            lobby.mods["A"].beat(players=(PLAYERS["A"],))
+        lobby.sync_pump()
+        transitions = [r for r in lobby.records("state") if r["data"].get("start") == "bypass"]
+        assert len(transitions) == 1 and transitions[0]["side"] == "A"
+        assert lobby.records("player_refused") == []
+        assert lobby.state()["phase"] == "lobby"
+        approved = engine.continue_start(lobby_id)
+        assert approved["go"] and approved["start_eligible"] is False
+        assert approved["connected"] == {"A": True, "B": False}
+        assert lobby.state()["servers"] == {"A": "up", "B": "up"}
+        assert "countdown" not in lobby.phases()
+    finally:
+        # Even an assertion/error in the lobby must close listeners and both doubles.
+        if engine is not None:
+            engine.shutdown()
+        else:
+            engine_rig.cleanup()
+    assert stopped_for_good(engine_rig)
+    assert check_ports(engine_rig.runtime["ports"])[1] == []
 
 
 def test_side_follows_the_connection_identity(engine_rig):

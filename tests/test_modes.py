@@ -13,12 +13,13 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from doubles.fake_server import compile_windows_client, plan_windows_client, write_script
 from doubles.fake_mod import FakeMod
 from doubles.waiting import WAIT_S, wait_until
-from test_phase4 import initial_start
+from test_phase4 import CoordinatorMatch, initial_start
 from test_preflight import free_ports, make_install, zomboid_home  # noqa: F401
 from test_snapshots import engine_rig  # noqa: F401
 
@@ -100,11 +101,20 @@ def forbidden_factory(*args, **kwargs):
 
 
 def wait_phase(engine: Engine, *phases: str) -> dict:
+    """Attend une phase ; les fixtures qui finissent un mock jouent aussi sa readiness hôte.
+
+    Jusqu'à P9, l'action locale ne la soumet pas : les consommateurs de ce helper
+    demandant la fin du scénario pilotent directement le coordinateur.
+    """
     deadline = time.monotonic() + WAIT_S
     while time.monotonic() < deadline:
         state = engine.snapshot()
         if state["phase"] in phases:
             return state
+        if ("over" in phases and not engine.real and state["phase"] == "lobby"
+                and state["config"].get("mode") != "referee"
+                and not state["start"]["explicit_ready"]["A"]):
+            engine.submit_ready("A", state["start"]["lobby_id"])
         time.sleep(0.01)
     raise AssertionError(f"phase {phases} non atteinte : {engine.snapshot()['phase']}")
 
@@ -142,28 +152,30 @@ def test_mock_never_claims_real(runtime):
     assert SIMULATED in engine.snapshot()["logs"][0]["msg"]
 
     assert engine.action("start", {"preset": "demo"})[0]
-    state = wait_phase(engine, "lobby")
-    assert state["mode"] == "mock"
-    deadline = time.monotonic() + WAIT_S
-    while not state["players"]["A"] and time.monotonic() < deadline:
-        state = engine.snapshot()
+    try:
+        state = wait_phase(engine, "lobby")
+        assert state["mode"] == "mock"
+        assert state["players"] == {"A": None, "B": None}
+        assert state["start"]["go"] is None
+        engine.submit_ready("A", state["start"]["lobby_id"])
 
-    for step_id in CHECK_STEPS:
-        assert SIMULATED in step(state, step_id)["detail"]
-    preflight = step(state, "preflight")["detail"]
-    assert "Go" not in preflight
-    assert not re.search(r"\d", preflight)
+        for step_id in CHECK_STEPS:
+            assert SIMULATED in step(state, step_id)["detail"]
+        preflight = step(state, "preflight")["detail"]
+        assert "Go" not in preflight
+        assert not re.search(r"\d", preflight)
 
-    ports = [str(port) for side in runtime["ports"].values() for port in side.values()]
-    for line in [item["detail"] for item in state["steps"]] + [
-        entry["msg"] for entry in state["logs"]
-    ]:
-        assert not any(port in line for port in ports)
+        ports = [str(port) for side in runtime["ports"].values() for port in side.values()]
+        for line in [item["detail"] for item in state["steps"]] + [
+            entry["msg"] for entry in state["logs"]
+        ]:
+            assert not any(port in line for port in ports)
 
-    # Le parcours vu par l'UI ne change pas : invitation, simulation de l'adversaire.
-    assert state["invite"]["port"] == runtime["ports"]["A"]["game"]
-    assert engine.action("simulate_join")[0]
-    assert wait_phase(engine, "over")["mode"] == "mock"
+        assert state["invite"]["port"] == runtime["ports"]["A"]["game"]
+        assert engine.action("simulate_join")[0]
+        assert wait_phase(engine, "over")["mode"] == "mock"
+    finally:
+        interrupt(engine)
 
 
 def test_real_never_falls_back(zomboid_home, runtime):
@@ -624,10 +636,13 @@ def test_open_game_waits_for_the_guest_in_mock_too(runtime):
     Lobby posé sans le fil du moteur : il passerait au décompte dès l'invité entré."""
     engine = Engine("mock", runtime=runtime, clock=FastClock())
     engine.state.phase = "lobby"
+    with engine.lock:
+        engine._open_start()
 
     ok, message = engine.action("open_game")
     assert ok is False and "l'adversaire n'est pas encore connecté" in message
 
+    engine.submit_ready("A", engine.state.start.lobby_id)
     assert engine.action("simulate_join")[0]
     assert engine.action("open_game")[0] is True
 
@@ -1056,13 +1071,89 @@ def test_a_stop_engaged_in_the_mock_lobby_never_opens_a_duel(runtime):
 
     engine._sleep = sleep_then_claim
     assert engine.action("start", {"preset": "demo"})[0]
-    wait_phase(engine, "lobby")
-    assert engine.action("simulate_join")[0]
-    state = settle(engine)
+    try:
+        state = wait_phase(engine, "lobby")
+        engine.submit_ready("A", state["start"]["lobby_id"])
+        assert engine.action("simulate_join")[0]
+        state = settle(engine)
+    finally:
+        interrupt(engine)
     assert claimed == [False]
     # Le décompte ne dure qu'un instant avant l'annulation : son entrée se lit au journal.
     assert "décompte" not in [line["msg"] for line in engine.state.logs]
     assert state["phase"] == "idle"
+
+
+@pytest.mark.parametrize("play_mode", ["host", "referee"])
+def test_p4_mock_go_precedes_authorization_launch_and_observed_arrivals(runtime, monkeypatch, play_mode):
+    def forbidden(*args, **kwargs):
+        pytest.fail("mock opened a real client, listener or network operation")
+
+    engine = Engine("mock", runtime=runtime, clock=FastClock(),
+                    client_launcher=forbidden, server_factory=forbidden)
+    monkeypatch.setattr(engine_module.socket, "socket", forbidden)
+    monkeypatch.setattr(engine_module, "local_ip", forbidden)
+    monkeypatch.setattr(engine_module, "ShareServer", forbidden)
+    observations = []
+    observe = engine._observe_start
+
+    def checked_observation():
+        if any(engine.state.players.values()):
+            assert engine.state.start.go
+            for side, player in engine.state.players.items():
+                if player:
+                    assert side in engine._go_delivered
+                    assert side in engine._mock_launched
+            observations.append(dict(engine.state.players))
+        observe()
+
+    monkeypatch.setattr(engine, "_observe_start", checked_observation)
+    assert engine.action("start", {"preset": "demo", "mode": play_mode})[0]
+    try:
+        state = wait_phase(engine, "lobby")
+        lobby = state["start"]["lobby_id"]
+        assert state["players"] == {"A": None, "B": None}
+        if play_mode == "host":
+            engine.submit_ready("A", lobby)
+        else:
+            assert engine.action("simulate_join")[0]
+        one = engine.snapshot()["start"]
+        assert one["explicit_ready"] == {"A": True, "B": False}
+        assert one["go"] is None and one["connected"] == {"A": False, "B": False}
+        assert engine.action("simulate_join")[0]
+        state = wait_phase(engine, "over")
+        assert observations
+        assert state["start"]["go"]
+        assert state["start"]["degraded_causes"] == []
+        launches = [line for line in state["logs"] if "après go (simulé)" in line["msg"]]
+        assert len(launches) == 2
+        for _ in range(5):
+            engine.snapshot()
+        assert engine._mock_launched == {"A", "B"}
+    finally:
+        interrupt(engine)
+
+
+def test_p4_mock_early_arrival_offers_decision_and_cancel_prevents_countdown(runtime, tmp_path):
+    engine = Engine("mock", runtime=runtime, clock=FastClock())
+    observation = CoordinatorMatch(engine, tmp_path / "observation", SimpleNamespace(now=0))
+    assert engine.action("start", {"preset": "demo"})[0]
+    try:
+        state = wait_phase(engine, "lobby")
+        lobby = state["start"]["lobby_id"]
+        observation.observe(A="manual (sim)")
+        engine.submit_ready("A", lobby)
+        assert engine.action("simulate_join")[0]
+        state = engine.snapshot()
+        assert state["start"]["pending_decision"] == {"cause": "legacy_bypass", "side": "A"}
+        assert state["start"]["go"] is None
+        assert state["players"] == {"A": "manual (sim)", "B": None}
+        assert engine.action("cancel")[0]
+        assert settle(engine)["phase"] == "idle"
+        assert not any(line["msg"] == "décompte" for line in engine.state.logs)
+    finally:
+        interrupt(engine)
+        observation.close()
 
 
 def test_watchdog_takes_the_quit_path_once_due():

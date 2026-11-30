@@ -336,9 +336,14 @@ def test_p2_presence_does_not_replace_explicit_readiness(coordinator):
     assert engine.snapshot()["start"]["explicit_ready"]["A"] is True
     engine.submit_ready("B", lobby)
     assert engine.snapshot()["start"]["start_eligible"] is False
+    # Ces présences manuelles requièrent désormais chacune leur approbation.
+    assert engine.continue_start(lobby)["go"] is None
+    assert engine.continue_start(lobby)["go"]
     engine._match.observe(A="returned-A")
     assert engine.snapshot()["start"]["start_eligible"] is True
-    assert len(start_records(path)) == 3
+    assert [r["data"]["start"] for r in start_records(path)] == [
+        "bypass", "bypass", "ready", "ready", "continue", "continue", "go"
+    ]
 
 
 @pytest.mark.parametrize("block", ["timeout", "bypass"])
@@ -426,6 +431,7 @@ def test_p2_partial_arrival_keeps_same_go_and_original_arrival_budget(coordinato
     engine.submit_ready("A", lobby)
     mono.now += 15
     go = engine.submit_ready("B", lobby)["go"]
+    engine.start_status("A", lobby)
     original_readiness_deadline = engine._readiness_deadline
     arrival_deadline = engine.snapshot()["start"]["deadline"]
     mono.now += 20
@@ -450,10 +456,9 @@ def test_p2_partial_arrival_keeps_same_go_and_original_arrival_budget(coordinato
 def test_p2_approved_implicit_readiness_requires_current_presence(coordinator):
     engine, wall, mono, path = coordinator
     lobby = open_coordinator(engine)
-    # Bypass observation/approval belongs to P4; inject its approved fact here.
-    engine._change_state(lambda current: setattr(current, "start", replace(
-        current.start, implicit_ready={"A": True, "B": False}
-    )))
+    engine._match.observe(A="manual-A")
+    engine.continue_start(lobby)
+    engine._match.observe(A=None)
     engine.submit_ready("B", lobby)
     assert engine.snapshot()["start"]["implicit_ready"]["A"] is False
     assert engine.snapshot()["start"]["go"] is None
@@ -484,6 +489,7 @@ def test_p2_completed_arrival_does_not_reauthorize_after_disconnect(coordinator)
     lobby = open_coordinator(engine)
     engine.submit_ready("A", lobby)
     go = engine.submit_ready("B", lobby)["go"]
+    engine.start_status("A", lobby)
     engine._match.observe(A="arrived-A", B="arrived-B")
     assert engine.snapshot()["start"]["start_eligible"] is True
     before = path.read_bytes()
@@ -577,6 +583,7 @@ def test_p3_late_readiness_latches_before_mutation_and_continues_once(
     assert records[-2]["data"]["missing"] == ["B"]
     assert sum(r["data"]["start"] == "go" for r in records) == 1
     # Approval of a readiness timeout also permits arrival without invented readiness.
+    engine.start_status("A", lobby)
     engine._match.observe(A="arrived-A", B="arrived-B")
     public = engine.snapshot()["start"]
     assert public["start_eligible"] is True
@@ -592,6 +599,7 @@ def test_p3_arrival_continuations_renew_from_decision_and_keep_go(coordinator, s
     budget = engine.go_timing["go_timeout_s"]
     engine.submit_ready("A", lobby)
     go = engine.submit_ready("B", lobby)["go"]
+    engine.start_status("A", lobby)
     readiness_deadline = engine._readiness_deadline
     engine._match.observe(A="arrived-A")
     for renewal in range(2):
@@ -657,7 +665,7 @@ def test_p3_readiness_continuation_renews_while_another_decision_blocks_go(
     engine, wall, mono, path = coordinator
     lobby = open_coordinator(engine)
     pending = {"cause": "legacy_bypass", "side": "A"}
-    engine._change_state(lambda current: setattr(current.start, "pending_decision", pending))
+    engine._match.observe(A="manual-A")
     if both_ready:
         engine.submit_ready("A", lobby)
         engine.submit_ready("B", lobby)
@@ -686,7 +694,8 @@ def test_p3_readiness_continuation_renews_while_another_decision_blocks_go(
     mono.now = decision + budget
     assert engine.start_status("B", lobby)["timeout_latched"] is True
     assert [r["data"]["start"] for r in start_records(path)] == (
-        (["ready", "ready"] if both_ready else []) + ["timeout", "continue", "timeout"]
+        ["bypass"] + (["ready", "ready"] if both_ready else [])
+        + ["timeout", "continue", "timeout"]
     )
 
 
@@ -767,6 +776,9 @@ def test_p3_two_late_presence_facts_do_not_clear_timeout(coordinator, expired_ph
     assert public["remaining_s"] == 0 and public["start_eligible"] is False
     assert engine.start_status("B", lobby)["launch_authorized"] is False
     assert sum(r["data"]["start"] == "timeout" for r in start_records(path)) == 1
+    if expired_phase == "readiness":
+        assert engine.continue_start(lobby)["go"] is None
+        assert engine.continue_start(lobby)["go"] is None
     assert engine.continue_start(lobby)["start_eligible"] is True
 
 
@@ -881,6 +893,7 @@ def test_p3_arrivals_before_deadline_complete_without_timeout(coordinator):
     engine.submit_ready("A", lobby)
     delivered = engine.submit_ready("B", lobby)
     go = delivered["go"]
+    engine.start_status("A", lobby)
     mono.now += engine.go_timing["go_timeout_s"] - 1
     engine._match.observe(A="on-time-A", B="on-time-B")
     mono.now += 1000
@@ -909,4 +922,199 @@ def test_p3_timeout_cancellation_stays_available(coordinator, monkeypatch):
         engine.continue_start(lobby)
     # A previously returned go is a fact already delivered, never a mutable revocation.
     assert delivered["launch_authorized"] is True and delivered["go"]
+    assert engine._client is None and engine._thread is None
+
+
+# P4: observations are accepted facts, never launch permission.
+@pytest.mark.parametrize("ready_sides", [("B",), ("A", "B")])
+def test_p4_bypass_blocks_even_explicit_readiness_until_approval(coordinator, ready_sides):
+    engine, wall, mono, path = coordinator
+    lobby = open_coordinator(engine)
+    engine._match.observe(A="manual-A")
+    for side in ready_sides:
+        engine.submit_ready(side, lobby)
+    public = engine.snapshot()["start"]
+    cause = {"cause": "legacy_bypass", "side": "A"}
+    assert public["go"] is None and public["start_eligible"] is False
+    assert public["pending_decision"] == cause
+    assert public["degraded"] is True and public["degraded_causes"] == [cause]
+    assert public["connected"] == {"A": True, "B": False}
+    assert engine.state.players["A"] == "manual-A"
+    assert not any(r["data"]["start"] == "go" for r in start_records(path))
+    continued = engine.continue_start(lobby)
+    assert continued["go"] and continued["pending_decision"] is None
+    assert continued["explicit_ready"] == {"A": "A" in ready_sides, "B": True}
+    assert continued["implicit_ready"] == {"A": True, "B": False}
+    assert continued["start_eligible"] is False
+    assert engine.start_status("B", lobby)["go"] == continued["go"]
+    engine._match.observe(B="supported-B")
+    assert engine.snapshot()["start"]["start_eligible"] is True
+    assert engine.snapshot()["start"]["degraded_causes"] == [cause]
+    records = start_records(path)
+    assert sum(r["data"]["start"] == "go" for r in records) == 1
+    bypass = [r for r in records if r["data"]["start"] == "bypass"]
+    approvals = [r for r in records if r["data"].get("cause") == "bypass_continuation"]
+    assert len(bypass) == len(approvals) == 1
+    assert bypass[0]["side"] == approvals[0]["side"] == "A"
+    assert bypass[0]["data"]["cause"] == "legacy_bypass"
+
+
+@pytest.mark.parametrize("disconnect", [False, True])
+def test_p4_early_approval_preserves_deadline_and_requires_current_presence(coordinator, disconnect):
+    engine, wall, mono, path = coordinator
+    lobby = open_coordinator(engine)
+    deadline = engine._readiness_deadline
+    mono.now += 30
+    engine._match.observe(A="manual-A")
+    continued = engine.continue_start(lobby)
+    assert continued["go"] is None and continued["implicit_ready"]["A"] is True
+    assert continued["explicit_ready"]["A"] is False
+    assert engine._readiness_deadline == deadline
+    assert continued["remaining_s"] == 90
+    if disconnect:
+        engine._match.observe(A=None)
+    engine.submit_ready("B", lobby)
+    public = engine.snapshot()["start"]
+    assert public["implicit_ready"]["A"] is (not disconnect)
+    assert bool(public["go"]) is (not disconnect)
+    if disconnect:
+        engine._match.observe(A="returned-A")
+    go = engine.start_status("B", lobby)["go"]
+    assert go
+    assert engine.snapshot()["start"]["start_eligible"] is False
+    assert sum(r["data"]["start"] == "bypass" for r in start_records(path)) == 1
+
+
+@pytest.mark.parametrize("timeout_first", [False, True])
+def test_p4_timeout_and_bypass_each_require_a_decision(coordinator, timeout_first):
+    engine, wall, mono, path = coordinator
+    lobby = open_coordinator(engine)
+    if timeout_first:
+        mono.now += 120
+        assert engine.snapshot()["start"]["timeout_latched"] is True
+    engine._match.observe(A="manual-A")
+    if not timeout_first:
+        mono.now += 120
+    engine.submit_ready("A", lobby)
+    engine.submit_ready("B", lobby)
+    timeout = {"cause": "timeout", "phase": "readiness", "missing": ["A", "B"]}
+    assert engine.snapshot()["start"]["pending_decision"] == timeout
+    for side in ("A", "B"):
+        status = engine.start_status(side, lobby)
+        assert status["timeout_latched"] is True
+        assert status["pending_decision"] == timeout
+    first = engine.continue_start(lobby)
+    assert first["timeout_latched"] is False
+    assert first["pending_decision"] == {"cause": "legacy_bypass", "side": "A"}
+    assert first["go"] is None
+    assert engine.start_status("B", lobby)["launch_authorized"] is False
+    second = engine.continue_start(lobby)
+    assert second["go"] and second["pending_decision"] is None
+    assert second["start_eligible"] is False
+    assert any(c["cause"] == "timeout_continuation" for c in second["degraded_causes"])
+    assert sum(r["data"]["start"] == "timeout" for r in start_records(path)) == 1
+    assert [r["data"]["cause"] for r in start_records(path)
+            if r["data"]["start"] == "continue"] == [
+        "timeout_continuation", "bypass_continuation"
+    ]
+
+
+@pytest.mark.parametrize("coordinator", [("mock", "host"), ("mock", "referee")], indirect=True)
+def test_p4_refused_simulated_join_releases_its_slot(coordinator, monkeypatch):
+    engine, wall, mono, path = coordinator
+    lobby = open_coordinator(engine)
+    submit_ready = engine.submit_ready
+
+    def cancelled_ready(side, lobby_id):
+        engine._stop.set()
+        return submit_ready(side, lobby_id)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(engine, "submit_ready", cancelled_ready)
+        assert engine.action("simulate_join") == (False, "start lobby unavailable")
+    assert engine._mock_participants == set()
+    assert engine.snapshot()["start"]["explicit_ready"] == {"A": False, "B": False}
+    engine._stop.clear()
+    assert engine.action("simulate_join")[0] is True
+    side = "A" if engine._referee() else "B"
+    assert engine._mock_participants == {side}
+    assert engine.start_status(side, lobby)["explicit_ready"] is True
+
+
+@pytest.mark.parametrize("coordinator", [("mock", "host"), ("mock", "referee")], indirect=True)
+def test_p4_refused_old_simulated_join_preserves_new_lobby_slot(coordinator, monkeypatch):
+    engine, wall, mono, path = coordinator
+    old_lobby = open_coordinator(engine)
+    submit_ready = engine.submit_ready
+
+    def replaced_lobby_ready(side, lobby_id):
+        with engine.lock:
+            engine._open_start()
+        monkeypatch.setattr(engine, "submit_ready", submit_ready)
+        assert engine.action("simulate_join")[0] is True
+        return submit_ready(side, lobby_id)
+
+    monkeypatch.setattr(engine, "submit_ready", replaced_lobby_ready)
+    assert engine.action("simulate_join") == (False, "start lobby unavailable")
+    assert engine.snapshot()["start"]["lobby_id"] != old_lobby
+    side = "A" if engine._referee() else "B"
+    assert engine._mock_participants == {side}
+    assert engine.snapshot()["start"]["explicit_ready"][side] is True
+
+
+def test_p4_bypass_approval_does_not_extend_readiness_expiration(coordinator):
+    engine, wall, mono, path = coordinator
+    lobby = open_coordinator(engine)
+    engine._match.observe(A="manual-A")
+    mono.now += 119
+    assert engine.continue_start(lobby)["remaining_s"] == 1
+    mono.now += 1
+    status = engine.submit_ready("B", lobby)
+    assert status["timeout_latched"] is True and status["go"] is None
+    assert engine.continue_start(lobby)["go"]
+
+
+def test_p4_both_bypasses_and_repeated_telemetry_are_idempotent(coordinator):
+    engine, wall, mono, path = coordinator
+    lobby = open_coordinator(engine)
+    engine._match.observe(A="manual-A", B="manual-B")
+    before = path.read_bytes()
+    for _ in range(5):
+        engine._match.observe(A="manual-A", B="manual-B")
+        engine.snapshot()
+        engine.start_status("B", lobby)
+    assert path.read_bytes() == before
+    assert len(engine.snapshot()["start"]["degraded_causes"]) == 2
+    assert engine.continue_start(lobby)["go"] is None
+    approved = engine.continue_start(lobby)
+    assert approved["go"] and approved["start_eligible"] is True
+    assert approved["explicit_ready"] == {"A": False, "B": False}
+    assert sum(r["data"]["start"] == "bypass" for r in start_records(path)) == 2
+
+
+@pytest.mark.parametrize("ready", [False, True])
+def test_p4_post_go_bypass_keeps_go_and_arrival_interval(coordinator, ready):
+    engine, wall, mono, path = coordinator
+    lobby = open_coordinator(engine)
+    if ready:
+        engine.submit_ready("A", lobby)
+        go = engine.submit_ready("B", lobby)["go"]
+    else:
+        mono.now += 120
+        go = engine.continue_start(lobby)["go"]
+    # A has never retrieved go; B's supported status operation has done so.
+    engine.start_status("B", lobby)
+    arrival_deadline = engine._arrival_deadline
+    mono.now += 10
+    engine._match.observe(A="manual-A")
+    public = engine.snapshot()["start"]
+    assert public["go"] == go and public["pending_decision"] is None
+    assert public["degraded_causes"][-1] == {"cause": "legacy_bypass", "side": "A"}
+    assert public["remaining_s"] == 110
+    assert engine._arrival_deadline == arrival_deadline
+    before = path.read_bytes()
+    engine._match.observe(A="manual-A")
+    assert engine.start_status("B", lobby)["go"] == go
+    assert path.read_bytes() == before
+    assert sum(r["data"]["start"] == "go" for r in start_records(path)) == 1
     assert engine._client is None and engine._thread is None
