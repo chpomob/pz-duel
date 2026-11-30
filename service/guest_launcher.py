@@ -22,8 +22,8 @@ s'exécute dans le fichier contrôlé, et un `.bat` substitué n'a qu'à l'omett
 fichier altéré qui garde ce contrôle, et le code n'est jamais affiché par le lanceur.
 
 P9F18 : ce code est une option, éteinte par défaut (`check=False`). Le `.bat` direct ne demande
-rien : ni saisie, ni comparaison, ni `pause`. Il ne protège donc de rien : un fichier remplacé
-s'exécute. Avec `check=True`, les octets sont ceux d'avant, à l'identique.
+pas de code. Les deux variantes portent le contexte de l'invitation courante en données
+inertes ; ni date de génération ni échéance de l'attente n'y figure.
 """
 
 from __future__ import annotations
@@ -31,9 +31,13 @@ from __future__ import annotations
 import base64
 import hashlib
 import ipaddress
+import json
+import math
 import os
 import re
+from collections.abc import Mapping
 from pathlib import Path
+from urllib.parse import urlsplit
 
 CRLF = "\r\n"
 # `cmd` coupe une ligne à 8191 caractères ; AC30 fixe le plafond du format.
@@ -65,10 +69,12 @@ PASSWORD_REFUSED = "password refused: only letters, digits, '.', '_' and '-' are
 MOD_REFUSED = "mod refused: the folder holds no file"
 MOD_UNREADABLE = "mod refused: its files could not be read"
 FORMAT_REFUSED = "launcher refused: it would not fit the size limits of a .bat file"
+INVITATION_REFUSED = "launcher refused: invalid invitation context"
 
 SCRIPT_MARK = "::PZDUEL-SCRIPT"
 DATA_MARK = "::PZDUEL-DATA"
 JOIN_MARK = "::PZDUEL-JOIN"
+WAIT_MARK = "::PZDUEL-WAIT"
 MOD_MARK = "::PZDUEL-MOD"
 FILE_MARK = "::PZDUEL-FILE"
 
@@ -97,7 +103,7 @@ set "PZDUEL_CODE=%ERRORLEVEL%"
 if not "%PZDUEL_CODE%"=="0" echo pz-duel: the launcher failed. If no cause is shown above, PowerShell is probably blocked on this PC.
 """
 _BATCH_EXIT = "exit /b %PZDUEL_CODE%"
-# Avec le code : celui d'avant P9F18, à l'octet près.
+# Avec le code : saisie et contrôle du fichier réellement servi.
 BATCH = _BATCH_HEAD + _BATCH_ASK + _BATCH_RUN + 'if not "%PZDUEL_CODE%"=="0" pause\n' + _BATCH_EXIT
 # Sans le code (P9F18, le défaut) : ni question, ni `pause`. Après un échec seulement, `timeout`
 # laisse `FAILURE_READ_S` secondes pour lire la cause, puis la fenêtre se ferme d'elle-même.
@@ -208,13 +214,15 @@ function Read-Client {
 function Read-Join([string[]]$Lines, [int]$Data) {
     $join = $Lines[$Data + 1].Split(' ')
     if ($join.Count -ne 4 -or $join[0] -cne '::PZDUEL-JOIN') { throw $Damaged }
+    $wait = $Lines[$Data + 2].Split(' ')
+    if ($wait.Count -ne 2 -or $wait[0] -cne '::PZDUEL-WAIT' -or -not $wait[1]) { throw $Damaged }
     $join
 }
 
 function Write-Mod([string[]]$Lines, [int]$Data, [string]$Root) {
     $entries = New-Object Collections.ArrayList
     $entry = $null
-    for ($i = $Data + 3; $i -lt $Lines.Count; $i++) {
+    for ($i = $Data + 4; $i -lt $Lines.Count; $i++) {
         $line = $Lines[$i]
         if ($line.StartsWith('::PZDUEL-FILE ')) {
             $fields = $line.Split(' ')
@@ -224,7 +232,7 @@ function Write-Mod([string[]]$Lines, [int]$Data, [string]$Root) {
             [void]$entry.Data.Append($line)
         }
     }
-    $header = $Lines[$Data + 2].Split(' ')
+    $header = $Lines[$Data + 3].Split(' ')
     if ($header.Count -ne 2 -or $header[0] -cne '::PZDUEL-MOD' -or $header[1] -cne [string]$entries.Count) {
         throw $Damaged
     }
@@ -490,6 +498,7 @@ def build_launcher(
     password: str,
     mod: str | os.PathLike[str] | tuple[str, ...] | LauncherRefused,
     *,
+    invitation: Mapping[str, object],
     check: bool = False,
 ) -> bytes:
     """Rend les octets du `.bat`, ou lève `LauncherRefused`. Rien n'est écrit (R6).
@@ -502,8 +511,14 @@ def build_launcher(
 
     `check` (P9F18) : faux, le défaut, rend le lanceur direct, qui ne demande rien ; vrai, celui
     qui exige le code de `launcher_code`. La ligne `JOIN_MARK` est la même dans les deux.
+
+    `invitation` est obligatoire : side, lobby_id, token, ready_url, status_url et les trois
+    durées go_*_s. Les routes doivent désigner la même autorité HTTP et le même jeton, sur
+    l'hôte de JOIN. Les données sont validées puis sérialisées dans un ordre fixe, sans
+    interpolation PowerShell.
     """
     _check_join(address, port, password)
+    wait_line = _invitation_line(invitation, address)
     if isinstance(mod, LauncherRefused):
         raise mod
     lines = [
@@ -512,12 +527,60 @@ def build_launcher(
         *(POWERSHELL if check else POWERSHELL_DIRECT).splitlines(),
         DATA_MARK,
         f"{JOIN_MARK} {address} {port} {password}",
+        wait_line,
         *(mod if isinstance(mod, tuple) else read_mod(mod)),
     ]
     launcher = (CRLF.join(lines) + CRLF).encode("ascii")
     if max(map(len, lines)) > MAX_LINE_BYTES or len(launcher) >= MAX_LAUNCHER_BYTES:
         raise LauncherRefused(FORMAT_REFUSED)
     return launcher
+
+
+def _invitation_line(invitation: Mapping[str, object], address: str) -> str:
+    timing_keys = ("go_timeout_s", "go_poll_s", "go_request_timeout_s")
+    keys = {"side", "lobby_id", "token", "ready_url", "status_url", *timing_keys}
+    if not isinstance(invitation, Mapping) or set(invitation) != keys:
+        raise LauncherRefused(INVITATION_REFUSED)
+    context = dict(invitation)
+    if context["side"] not in ("A", "B"):
+        raise LauncherRefused(INVITATION_REFUSED)
+    for key in ("lobby_id", "token"):
+        value = context[key]
+        if not isinstance(value, str) or re.fullmatch(r"[0-9a-f]{32}", value) is None:
+            raise LauncherRefused(INVITATION_REFUSED)
+    origin = None
+    for key, route in (("ready_url", "ready"), ("status_url", "start")):
+        value = context[key]
+        if not isinstance(value, str):
+            raise LauncherRefused(INVITATION_REFUSED)
+        try:
+            url = urlsplit(value)
+            host, port = url.hostname, url.port
+            current_origin = f"http://{host}:{port}"
+            expected = f"http://{url.netloc}/{context['token']}/{route}"
+            valid = (is_usable_address(host)
+                     and host.removesuffix(".") == address.removesuffix(".").lower()
+                     and _is_port(port) and url.netloc.lower() == f"{host}:{port}"
+                     and value == expected)
+        except ValueError:
+            raise LauncherRefused(INVITATION_REFUSED) from None
+        if not valid or (origin is not None and current_origin != origin):
+            raise LauncherRefused(INVITATION_REFUSED)
+        origin = current_origin
+    for key in timing_keys:
+        value = context[key]
+        if type(value) not in (int, float):
+            raise LauncherRefused(INVITATION_REFUSED)
+        try:
+            valid = math.isfinite(value) and value > 0
+        except OverflowError:
+            valid = False
+        if not valid:
+            raise LauncherRefused(INVITATION_REFUSED)
+        context[key] = float(value)
+    payload = json.dumps(context, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    encoded = base64.b64encode(payload.encode("ascii")).decode("ascii")
+    return f"{WAIT_MARK} {encoded}"
 
 
 def _check_join(address: object, port: object, password: object) -> None:

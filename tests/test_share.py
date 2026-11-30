@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import http.client
+import base64
+import hashlib
 import itertools
 import inspect
 import json
@@ -501,7 +503,10 @@ def test_ac38_rematch_keeps_the_launcher_and_changes_the_token(engine_rig, monke
     if entered:
         assert engine.set_invite_address(entered)[0]
     first = duel.state()["invite"]
-    launcher = engine.guest_launcher()
+    first_lobby = duel.state()["start"]["lobby_id"]
+    first_credentials = (engine.state.config["password"], engine.state.config["host_password"])
+    launcher = served_by_the_link(first)
+    assert first["launcher_code"] == hashlib.sha256(launcher).hexdigest()[:16]
     duel.start_match()
     duel.at_match(duel.state()["config"]["duration_s"])
     duel.finish()
@@ -518,7 +523,23 @@ def test_ac38_rematch_keeps_the_launcher_and_changes_the_token(engine_rig, monke
     assert token_of(first) != token_of(second)
     assert second["scope"] == first["scope"]
     assert join_line(engine.guest_launcher()) == join_line(launcher)
-    assert second["launcher_code"] == first["launcher_code"]
+    current = served_by_the_link(second)
+    assert current == engine.guest_launcher() and current != launcher
+    assert second["launcher_code"] != first["launcher_code"]
+    assert second["launcher_code"] == hashlib.sha256(current).hexdigest()[:16]
+    assert (engine.state.config["password"], engine.state.config["host_password"]) == first_credentials
+    assert state["start"]["lobby_id"] != first_lobby
+    assert state["start"]["explicit_ready"] == {"A": False, "B": False}
+    assert state["start"]["go"] is None
+    old_context = launcher_context(launcher)
+    new_context = launcher_context(current)
+    assert old_context["lobby_id"] == first_lobby
+    assert new_context["lobby_id"] == state["start"]["lobby_id"]
+    assert old_context["token"] == token_of(first)
+    assert new_context["token"] == token_of(second)
+    note = second["rematch_note"]
+    assert "download and send the new phase-4 file and optional code" in note
+    assert "legacy" in note and "retained game credentials" in note
     assert join_line(launcher)[0] == (entered or LAN_ADDRESS)
     assert join_line(launcher)[2] == b_password(rig)
 
@@ -529,6 +550,63 @@ def served_by_the_link(invite: dict) -> bytes:
     status, _, launcher = request(url.port, "GET", url.path)
     assert status == 200
     return launcher
+
+
+def launcher_context(launcher):
+    line, = [line for line in launcher.split(b"\r\n") if line.startswith(b"::PZDUEL-WAIT ")]
+    return json.loads(base64.b64decode(line.split(b" ")[1], validate=True))
+
+
+@pytest.mark.parametrize("check", [False, True])
+@pytest.mark.parametrize("mode", ["host", "referee"])
+def test_p7_served_context_binds_each_side_and_configured_wait(engine_rig, monkeypatch, check, mode):
+    detect(monkeypatch, LAN_ADDRESS)
+    engine_rig.runtime.update(go_timeout_s=12, go_poll_s=0.25, go_request_timeout_s=2)
+    engine = engine_rig.build()
+    state = start_lobby(engine_rig, launcher_check=check, mode=mode)
+    for side in (["A", "B"] if mode == "referee" else ["B"]):
+        invite = state["invite"]["A"] if side == "A" else state["invite"]
+        body = served_by_the_link(invite)
+        context = launcher_context(body)
+        base = invite["link"].rsplit("/", 1)[0]
+        assert context == {
+            "side": side, "lobby_id": state["start"]["lobby_id"], "token": token_of(invite),
+            "ready_url": base + "/ready", "status_url": base + "/start",
+            "go_timeout_s": 12, "go_poll_s": 0.25, "go_request_timeout_s": 2,
+        }
+        assert body == engine.side_launcher(side)
+        assert max(map(len, body.split(b"\r\n"))) <= 8000
+        assert len(body) < 262144
+        if check:
+            assert invite["launcher_code"] == hashlib.sha256(body).hexdigest()[:16]
+        else:
+            assert "launcher_code" not in invite
+
+
+@pytest.mark.parametrize("check", [False, True])
+def test_p7_context_uses_the_links_mapped_share_authority(start_share, monkeypatch, check):
+    engine, _, _ = start_share
+    externals = {"A": [49273, 49274, 49281], "B": [49271, 49272, 49280]}
+    monkeypatch.setattr(engine, "_invite_externals", lambda side="B": externals[side])
+    engine._change_state(lambda current: current.config.update(launcher_check=check))
+    assert engine.set_invite_address(PUBLIC_NAME)[0]
+    state = engine.snapshot()
+    for side in ("A", "B"):
+        invite = state["invite"]["A"] if side == "A" else state["invite"]
+        url = urlsplit(invite["link"])
+        assert url.hostname == PUBLIC_NAME and url.port == externals[side][2]
+        assert invite["port"] == externals[side][0]
+        # La box est simulée : lire le même chemin sur l'écouteur interne réel.
+        listener = engine._share_a if side == "A" else engine._share
+        status, _, body = request(port_of(listener), "GET", url.path)
+        assert status == 200 and body == engine.side_launcher(side)
+        context = launcher_context(body)
+        base = invite["link"].rsplit("/", 1)[0]
+        assert context["ready_url"] == base + "/ready"
+        assert context["status_url"] == base + "/start"
+        assert context["side"] == side
+        if check:
+            assert invite["launcher_code"] == launcher_code(body)
 
 
 @pytest.mark.usefixtures("launcher_checked")
@@ -554,6 +632,7 @@ def test_shown_code_comes_from_the_very_bytes_served(engine_rig, monkeypatch, ap
     generated = []
 
     def unique_generation(*args, **options) -> bytes:
+        assert options["invitation"]["lobby_id"]
         generated.append(build_launcher(*args, **options) + b"%d" % len(generated))
         return generated[-1]
 
@@ -774,8 +853,9 @@ def test_p9f18_option_gives_back_the_code_and_the_same_join_line(engine_rig, mon
     assert direct != checked
     game = rig.runtime["ports"]["B"]["game"]
     assert join_line(direct) == join_line(checked) == (LAN_ADDRESS, game, PLAYER_PASSWORD)
-    # Les données sont les mêmes octets : l'option n'est qu'un contrôle en plus.
-    data = b"\r\n::PZDUEL-DATA\r\n"
+    # Deux lobbies ont des autorités distinctes, mais l'option conserve le même mod et JOIN.
+    assert launcher_context(direct) != launcher_context(checked)
+    data = b"\r\n::PZDUEL-MOD "
     assert direct[direct.index(data) :] == checked[checked.index(data) :]
 
 
@@ -1616,19 +1696,68 @@ def taken_port(runtime):
         yield holder
 
 
-def test_ac42_taken_port_keeps_the_lobby_and_the_save(lobby_on_taken_port, api_port):
-    lobby = lobby_on_taken_port
-    invite = lobby.state()["invite"]
+@pytest.mark.parametrize("check", [False, True])
+def test_ac42_taken_port_keeps_the_lobby_and_the_save(
+    engine_rig, monkeypatch, taken_port, api_port, check
+):
+    """Phase 4 : le lobby reste ouvert, mais enregistrer un lanceur sans go est refusé."""
+    detect(monkeypatch, LAN_ADDRESS)
+    engine = engine_rig.build()
+    state = start_lobby(engine_rig, launcher_check=check)
+    invite = state["invite"]
 
-    assert lobby.state()["phase"] == "lobby"
+    assert state["phase"] == "lobby"
     assert invite["share_available"] is False
     assert invite["link"] is None and invite["qr_text"] is None
     text = invite["share_text"]
     assert "unavailable" in text and text.isascii()
-    assert str(share_port_of(lobby)) in text
-    status, _, launcher = request(api_port(lobby.engine), "GET", LAUNCHER_ROUTE)
-    assert status == 200
-    assert join_line(launcher)[0] == LAN_ADDRESS
+    assert str(engine_rig.runtime["share_port"]) in text
+    assert "Free that port and restart the lobby" in text
+    assert invite["launcher_refused"] == text
+    assert "launcher_code" not in invite
+    with pytest.raises(LauncherRefused, match="launcher.*unavailable"):
+        engine.guest_launcher()
+    status, _, body = request(api_port(engine), "GET", LAUNCHER_ROUTE)
+    assert status == 409
+    assert text in json.loads(body)["error"]
+
+
+@pytest.mark.parametrize("check", [False, True])
+@pytest.mark.parametrize("blocked_side", ["A", "B"])
+def test_p7_failed_referee_listener_only_refuses_its_own_launcher(
+    engine_rig, monkeypatch, api_port, check, blocked_side
+):
+    detect(monkeypatch, LAN_ADDRESS)
+    share_server = engine_module.ShareServer
+
+    def open_share(*args, **kwargs):
+        if kwargs["side"] == blocked_side:
+            raise OSError("port already in use")
+        return share_server(*args, **kwargs)
+
+    monkeypatch.setattr(engine_module, "ShareServer", open_share)
+    engine = engine_rig.build()
+    state = start_lobby(engine_rig, mode="referee", launcher_check=check)
+    local_port = api_port(engine)
+    for side in ("A", "B"):
+        invite = state["invite"]["A"] if side == "A" else state["invite"]
+        status, _, body = request(local_port, "GET", LAUNCHER_ROUTE + f"?side={side}")
+        if side == blocked_side:
+            assert not invite["share_available"]
+            assert invite["link"] is None and invite["qr_text"] is None
+            assert "launcher_code" not in invite
+            assert invite["launcher_refused"] == invite["share_text"]
+            with pytest.raises(LauncherRefused):
+                engine.side_launcher(side)
+            assert status == 409
+            assert invite["launcher_refused"] in json.loads(body)["error"]
+        else:
+            assert invite["share_available"]
+            assert status == 200
+            assert body == served_by_the_link(invite) == engine.side_launcher(side)
+            assert launcher_context(body)["side"] == side
+            if check:
+                assert invite["launcher_code"] == launcher_code(body)
 
 
 @pytest.fixture
@@ -1646,7 +1775,9 @@ def test_ac42_entered_address_keeps_the_notice(lobby_on_taken_port):
     assert invite["address"] == PUBLIC_ADDRESS
     assert invite["share_available"] is False
     assert "share_text" in invite
-    assert join_line(lobby.engine.guest_launcher())[0] == PUBLIC_ADDRESS
+    assert invite["launcher_refused"] == invite["share_text"]
+    with pytest.raises(LauncherRefused):
+        lobby.engine.guest_launcher()
 
 
 def test_ac42_notice_lives_in_the_lobby_only(lobby_on_taken_port):

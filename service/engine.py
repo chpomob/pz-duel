@@ -234,13 +234,14 @@ SCOPE_NO_ADDRESS_TEXT = "No usable address was detected: enter an address your g
 SCOPE_MOCK_TEXT = "Simulated duel: there is no link and no launcher."
 REMATCH_NOTE = "rematch_note"
 REMATCH_NOTE_TEXT = (
-    "A launcher you already sent stays valid for a rematch. "
-    "A new duel can make it stale: send the new one then."
+    "For every rematch, download and send the new phase-4 file and optional code. "
+    "A phase-4 file belongs to one lobby and becomes stale when that lobby ends. "
+    "Only legacy files or manual joins can reuse the retained game credentials."
 )
 SHARE_TEXT = "share_text"
 SHARE_UNAVAILABLE_TEXT = (
-    "The share link is unavailable: TCP port {port} could not be opened. "
-    "Save the launcher and send it to your guest."
+    "The share link and launcher are unavailable: TCP port {port} could not be opened. "
+    "Free that port and restart the lobby, then download a new launcher."
 )
 # Arrêt sur inactivité (P9F4, resserré en P9F5) : seules ces phases, où rien n'est en cours,
 # l'autorisent. De `preflight` à la fin du `lobby`, un lancement attend sans onglet ouvert (le
@@ -3808,7 +3809,7 @@ class Engine:
         self.state.invite = self._build_invite(mod)
 
     def _open_share(self) -> None:
-        """Un port pris laisse le lobby ouvert : le `.bat` s'enregistre encore depuis l'UI."""
+        """Un port pris laisse le lobby ouvert, mais empêche le lanceur de ce camp : pas de go."""
         port = self.runtime["share_port"]
         poll_s = self.runtime["tick_ms"] / MS_PER_S
         peer_max = self.runtime["share_connections_per_peer"]
@@ -3885,11 +3886,23 @@ class Engine:
         invite = self._invite_fields(side)
         if not self.real:
             return invite, None, None
+        if not invite["share_available"]:
+            refusal = invite["launcher_refused"] = invite[SHARE_TEXT]
+            return invite, None, refusal
         # P9F18 : sans l'option, le `.bat` ne demande rien et l'invitation ne porte aucun code.
         check = self.state.config.get(LAUNCHER_CHECK) is True
+        token = self._share_token_a if side == HOST_SIDE else self._share_token
+        # Le lien fixe déjà l'adresse, le port externe éventuel et le jeton. Sans lien,
+        # build_launcher refuse d'abord l'adresse ou le mot de passe, comme auparavant.
+        base = invite["link"].rsplit("/", 1)[0] if invite["link"] else ""
         try:
             launcher = build_launcher(
-                invite["address"], invite["port"], invite["password"], mod, check=check
+                invite["address"], invite["port"], invite["password"], mod, check=check,
+                invitation={
+                    "side": side, "lobby_id": self.state.start.lobby_id, "token": token,
+                    "ready_url": base + "/ready", "status_url": base + "/start",
+                    **self.go_timing,
+                },
             )
         except LauncherRefused as refused:
             return invite, None, str(refused)
@@ -3995,8 +4008,8 @@ class Engine:
         play = payload.get("mode", PLAY_HOST)
         if not isinstance(play, str) or play not in PLAY_MODES:
             raise ActionRefused(PLAY_MODE_REFUSED)
-        # P9F18 : absent, pas de code. La revanche relit celui de `config`, pour que le `.bat`
-        # déjà donné reste le bon.
+        # P9F18 : absent, pas de code. La revanche garde cette option, mais génère un fichier
+        # et un éventuel code neufs, liés à sa propre autorité d'invitation.
         launcher_check = payload.get(LAUNCHER_CHECK, False)
         if not isinstance(launcher_check, bool):
             raise ActionRefused(LAUNCHER_CHECK_REFUSED)

@@ -20,6 +20,7 @@ import pytest
 from doubles.fake_server import assert_private, on_host
 from doubles.waiting import WAIT_S
 from test_match import Duel
+from test_guest_launcher import INVITATION
 from test_snapshots import ENGINE_READY, engine_rig, free_port  # noqa: F401
 from service.api import make_server
 from service.engine import Engine
@@ -171,7 +172,8 @@ def test_launcher_refusal_never_cites_the_value(runtime, caplog, secret, make_ar
     address, password = make_args(secret)
 
     with pytest.raises(LauncherRefused) as refused:
-        build_launcher(address, runtime["ports"]["B"]["game"], password, MOD_SRC)
+        build_launcher(address, runtime["ports"]["B"]["game"], password, MOD_SRC,
+                       invitation=INVITATION)
 
     assert_clean("".join(format_exception(refused.value)))
     assert_clean(repr(refused.value))

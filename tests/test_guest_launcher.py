@@ -5,12 +5,14 @@ from __future__ import annotations
 import base64
 import difflib
 import hashlib
+import json
 import os
 import shutil
 import subprocess
 import sys
 import time
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import pytest
 
@@ -38,6 +40,31 @@ from service.servers import gen_secret
 
 ADDRESS = "192.168.1.20"
 PASSWORD = "0123abcdef"
+INVITATION = {
+    "side": "B",
+    "lobby_id": "a" * 32,
+    "token": "b" * 32,
+    "ready_url": f"http://{ADDRESS}:18765/" + "b" * 32 + "/ready",
+    "status_url": f"http://{ADDRESS}:18765/" + "b" * 32 + "/start",
+    "go_timeout_s": 120,
+    "go_poll_s": 1,
+    "go_request_timeout_s": 5,
+}
+
+
+def invitation_at(address):
+    return {
+        **INVITATION,
+        **{key: INVITATION[key].replace(ADDRESS, address)
+           for key in ("ready_url", "status_url")},
+    }
+
+
+def context_of(launcher):
+    line, = [line for line in lines_of(launcher) if line.startswith(b"::PZDUEL-WAIT ")]
+    return json.loads(base64.b64decode(line.split(b" ")[1], validate=True))
+
+
 # AC33, mot pour mot.
 HOSTILE_PASSWORDS = (
     "100%",
@@ -63,13 +90,13 @@ def port(runtime):
 @pytest.fixture
 def launcher(port):
     """Le lanceur à code (P9F18 : une option). Tout test qui parle du code le prend ici."""
-    return build_launcher(ADDRESS, port, PASSWORD, MOD_SRC, check=True)
+    return build_launcher(ADDRESS, port, PASSWORD, MOD_SRC, check=True, invitation=INVITATION)
 
 
 @pytest.fixture
 def direct(port):
     """Le lanceur par défaut (P9F18) : sans code, il ne demande rien."""
-    return build_launcher(ADDRESS, port, PASSWORD, MOD_SRC)
+    return build_launcher(ADDRESS, port, PASSWORD, MOD_SRC, invitation=INVITATION)
 
 
 def lines_of(launcher: bytes) -> list[bytes]:
@@ -123,13 +150,133 @@ def test_launcher_respects_line_and_size_limits(launcher):
 
 
 def test_two_generations_are_identical(launcher, port):
-    assert build_launcher(ADDRESS, port, PASSWORD, MOD_SRC, check=True) == launcher
+    assert build_launcher(ADDRESS, port, PASSWORD, MOD_SRC, check=True, invitation=INVITATION) == launcher
+
+
+@pytest.mark.parametrize("check", [False, True])
+def test_p7_context_is_inert_complete_and_independent_of_generation_time(port, monkeypatch, check):
+    monkeypatch.setattr(time, "time", lambda: 1000)
+    monkeypatch.setattr(time, "monotonic", lambda: 1000)
+    first = build_launcher(ADDRESS, port, PASSWORD, MOD_SRC, invitation=INVITATION, check=check)
+    monkeypatch.setattr(time, "time", lambda: 1030)
+    monkeypatch.setattr(time, "monotonic", lambda: 1030)
+    second = build_launcher(ADDRESS, port, PASSWORD, MOD_SRC,
+                            invitation=dict(reversed(list(INVITATION.items()))), check=check)
+    assert first == second
+    assert context_of(first) == INVITATION
+    assert b"deadline" not in first.lower()
+    assert INVITATION["token"].encode() not in first
+    assert INVITATION["ready_url"].encode() not in first
+    assert launcher_code(first) == hashlib.sha256(first).hexdigest()[:16]
+    assert max(map(len, lines_of(first))) <= 8000
+    assert len(first) < 262144
+
+
+@pytest.mark.parametrize("check", [False, True])
+@pytest.mark.parametrize("key,value", [
+    ("side", "A"), ("lobby_id", "c" * 32), ("token", "d" * 32),
+    ("origin", f"http://{ADDRESS}:18766"),
+    ("origin", "http://DUEL.Example.net:18766"),
+    ("go_timeout_s", 12), ("go_poll_s", 0.25), ("go_request_timeout_s", 2),
+])
+def test_p7_each_invitation_input_changes_bytes_and_code(port, check, key, value):
+    context = dict(INVITATION)
+    address = ADDRESS
+    if key == "origin":
+        address = urlsplit(value).hostname
+        for field in ("ready_url", "status_url"):
+            context[field] = context[field].replace(f"http://{ADDRESS}:18765", value)
+    else:
+        context[key] = value
+        if key == "token":
+            for field in ("ready_url", "status_url"):
+                context[field] = context[field].replace(INVITATION["token"], value)
+    first = build_launcher(ADDRESS, port, PASSWORD, MOD_SRC, invitation=INVITATION, check=check)
+    second = build_launcher(address, port, PASSWORD, MOD_SRC, invitation=context, check=check)
+    assert context_of(second) == context
+    assert second != first
+    assert launcher_code(second) != launcher_code(first)
+    assert script_of(second) == script_of(first)
+
+
+@pytest.mark.parametrize("check", [False, True])
+def test_p7_mod_changes_bytes_and_code_in_both_modes(port, tmp_path, check):
+    mod = tmp_path / "mod"
+    mod.mkdir()
+    (mod / "file").write_bytes(b"first")
+    first = build_launcher(ADDRESS, port, PASSWORD, mod, invitation=INVITATION, check=check)
+    (mod / "file").write_bytes(b"second")
+    second = build_launcher(ADDRESS, port, PASSWORD, mod, invitation=INVITATION, check=check)
+    assert second != first and launcher_code(second) != launcher_code(first)
+    assert context_of(second) == context_of(first) == INVITATION
+    assert unpack_mod(second, tmp_path / "unpacked") == 1
+    assert (tmp_path / "unpacked" / "file").read_bytes() == b"second"
+
+
+def test_p7_context_is_required(port):
+    with pytest.raises(TypeError):
+        build_launcher(ADDRESS, port, PASSWORD, MOD_SRC)
+
+
+@pytest.mark.parametrize("key", list(INVITATION))
+def test_p7_context_fields_are_required(port, key):
+    context = dict(INVITATION)
+    del context[key]
+    with pytest.raises(LauncherRefused):
+        build_launcher(ADDRESS, port, PASSWORD, MOD_SRC, invitation=context)
+
+
+@pytest.mark.parametrize("key,value", [
+    ("side", "C"), ("side", None), ("lobby_id", ""), ("token", "bad secret&"),
+    ("lobby_id", "x\n::PZDUEL-MOD 0"), ("ready_url", "https://example.net/ready"),
+    ("ready_url", "http://user:password@example.net:80/ready"),
+    ("ready_url", INVITATION["ready_url"] + "?secret=value"),
+    ("status_url", INVITATION["status_url"].replace("18765", "18766")),
+    ("status_url", INVITATION["status_url"].replace("b" * 32, "c" * 32)),
+    ("status_url", INVITATION["ready_url"]),
+    *[(key, value) for key in ("go_timeout_s", "go_poll_s", "go_request_timeout_s")
+      for value in (0, -1, True, "secret", None, float("nan"), float("inf"), 10 ** 400)],
+])
+def test_p7_invalid_context_is_refused_without_echo(port, key, value):
+    with pytest.raises(LauncherRefused) as refused:
+        build_launcher(ADDRESS, port, PASSWORD, MOD_SRC, invitation={**INVITATION, key: value})
+    assert str(refused.value) == "launcher refused: invalid invitation context"
+
+
+@pytest.mark.parametrize("check", [False, True])
+@pytest.mark.parametrize("host", ["192.168.1.21", "other.example.net", "127.0.0.1", "localhost"])
+@pytest.mark.parametrize("routes", [("ready_url",), ("status_url",), ("ready_url", "status_url")])
+def test_p7_readiness_host_must_match_join(port, check, host, routes):
+    context = dict(INVITATION)
+    for key in routes:
+        context[key] = context[key].replace(ADDRESS, host)
+    with pytest.raises(LauncherRefused) as refused:
+        build_launcher(ADDRESS, port, PASSWORD, MOD_SRC, invitation=context, check=check)
+    assert str(refused.value) == guest_launcher.INVITATION_REFUSED
+
+
+@pytest.mark.parametrize("check", [False, True])
+@pytest.mark.parametrize("address,host", [
+    ("DUEL.Example.net", "duel.example.net"),
+    ("duel.example.net.", "DUEL.Example.net"),
+    ("duel.example.net", "DUEL.Example.net."),
+])
+def test_p7_readiness_host_accepts_equivalent_dns_spelling(port, check, address, host):
+    context = invitation_at(host)
+    launcher = build_launcher(address, port, PASSWORD, MOD_SRC, invitation=context, check=check)
+    assert context_of(launcher) == context
+
+
+@pytest.mark.parametrize("context", [None, {}, [], {**INVITATION, "deadline": 1000}])
+def test_p7_missing_or_extra_context_is_refused(port, context):
+    with pytest.raises(LauncherRefused):
+        build_launcher(ADDRESS, port, PASSWORD, MOD_SRC, invitation=context)
 
 
 def test_generation_ignores_where_the_mod_lies(launcher, port, tmp_path):
     copy = tmp_path / "elsewhere" / "copy"
     shutil.copytree(MOD_SRC, copy)
-    assert build_launcher(ADDRESS, port, PASSWORD, copy, check=True) == launcher
+    assert build_launcher(ADDRESS, port, PASSWORD, copy, check=True, invitation=INVITATION) == launcher
 
 
 def test_payload_rebuilds_the_exact_mod(launcher, tmp_path):
@@ -144,7 +291,7 @@ def test_payload_carries_any_relative_name(port, tmp_path):
     (mod / "dossier é" / "fichier vide.txt").write_bytes(b"")
     (mod / "binaire").write_bytes(bytes(range(256)))
 
-    launcher = build_launcher(ADDRESS, port, PASSWORD, mod)
+    launcher = build_launcher(ADDRESS, port, PASSWORD, mod, invitation=INVITATION)
 
     assert launcher.isascii()
     assert unpack_mod(launcher, tmp_path / "out") == 2
@@ -156,7 +303,7 @@ def test_a_long_file_is_cut_under_the_line_limit(port, tmp_path):
     mod.mkdir()
     (mod / "gros").write_bytes(b"\xff" * (MAX_LINE_BYTES * 2))
 
-    launcher = build_launcher(ADDRESS, port, PASSWORD, mod)
+    launcher = build_launcher(ADDRESS, port, PASSWORD, mod, invitation=INVITATION)
 
     assert max(map(len, lines_of(launcher))) <= MAX_LINE_BYTES
     assert unpack_mod(launcher, tmp_path / "out") == 1
@@ -167,12 +314,12 @@ def test_oversized_mod_is_refused(port, tmp_path):
     mod.mkdir()
     (mod / "gros").write_bytes(b"\0" * MAX_LAUNCHER_BYTES)
     with pytest.raises(LauncherRefused):
-        build_launcher(ADDRESS, port, PASSWORD, mod)
+        build_launcher(ADDRESS, port, PASSWORD, mod, invitation=INVITATION)
 
 
 def test_password_too_long_for_a_line_is_refused(port):
     with pytest.raises(LauncherRefused):
-        build_launcher(ADDRESS, port, "a" * MAX_LINE_BYTES, MOD_SRC)
+        build_launcher(ADDRESS, port, "a" * MAX_LINE_BYTES, MOD_SRC, invitation=INVITATION)
 
 
 @pytest.mark.parametrize(
@@ -182,7 +329,7 @@ def test_mod_without_files_is_refused(port, tmp_path, make):
     folder = tmp_path / "mod"
     make(folder)
     with pytest.raises(LauncherRefused):
-        build_launcher(ADDRESS, port, PASSWORD, folder)
+        build_launcher(ADDRESS, port, PASSWORD, folder, invitation=INVITATION)
 
 
 # Le format que lit `cmd`, puis PowerShell ---------------------------------------------------
@@ -214,7 +361,8 @@ def test_batch_never_finds_powershell_in_the_current_folder(launcher):
 
 
 def test_script_text_is_the_same_for_every_duel(launcher, port):
-    other = build_launcher("example.org", port + 1, "autre", MOD_SRC, check=True)
+    other = build_launcher("example.org", port + 1, "autre", MOD_SRC, check=True,
+                           invitation=invitation_at("example.org"))
     head = launcher[: launcher.index(JOIN_MARK.encode())]
     assert other[: other.index(JOIN_MARK.encode())] == head
     assert PASSWORD.encode() not in head
@@ -259,14 +407,15 @@ def test_code_is_stable_over_two_generations_and_follows_each_input(launcher, po
     mod = tmp_path / "mod"
     shutil.copytree(MOD_SRC, mod)
     code = launcher_code(launcher)
-    assert launcher_code(build_launcher(ADDRESS, port, PASSWORD, mod, check=True)) == code
+    assert launcher_code(build_launcher(ADDRESS, port, PASSWORD, mod, check=True, invitation=INVITATION)) == code
 
     (mod / "ajout.txt").write_bytes(b"x")
     others = (
-        build_launcher("192.168.1.21", port, PASSWORD, MOD_SRC, check=True),
-        build_launcher(ADDRESS, port + 1, PASSWORD, MOD_SRC, check=True),
-        build_launcher(ADDRESS, port, PASSWORD + "0", MOD_SRC, check=True),
-        build_launcher(ADDRESS, port, PASSWORD, mod, check=True),
+        build_launcher("192.168.1.21", port, PASSWORD, MOD_SRC, check=True,
+                       invitation=invitation_at("192.168.1.21")),
+        build_launcher(ADDRESS, port + 1, PASSWORD, MOD_SRC, check=True, invitation=INVITATION),
+        build_launcher(ADDRESS, port, PASSWORD + "0", MOD_SRC, check=True, invitation=INVITATION),
+        build_launcher(ADDRESS, port, PASSWORD, mod, check=True, invitation=INVITATION),
     )
     assert code not in map(launcher_code, others)
 
@@ -418,9 +567,6 @@ def test_embedded_check_refuses_the_right_code_on_a_changed_byte(launcher, tmp_p
 
 # P9F18 : le code est une option, éteinte par défaut -----------------------------------------
 
-# Les textes du lanceur à code, tels qu'ils étaient avant P9F18 : l'option ne les a pas touchés.
-CHECKED_BATCH_SHA256 = "ac3decfdede1e297cdd52fa21d3caac1c8ec17773fc9d6a3ddca52efacd79ab4"
-CHECKED_SCRIPT_SHA256 = "6a8e46ce8b9f50ae529e3f117f6f212e2d210fda6995b40e13df972bb36df91d"
 CODE_WORDS = (b"certutil", b"set /p", b"PZDUEL_TYPED", b"Test-Code", b"CodeChars", b"CodeRefused")
 
 
@@ -437,7 +583,7 @@ def test_p9f18_default_launcher_asks_nothing_and_ends_on_the_launch(direct, port
     Mutation : `check: bool = True` dans `build_launcher`, ou `BATCH_DIRECT = BATCH` — la saisie
     du code, `certutil` et `pause` reviennent dans le fichier par défaut.
     """
-    assert direct == build_launcher(ADDRESS, port, PASSWORD, MOD_SRC, check=False)
+    assert direct == build_launcher(ADDRESS, port, PASSWORD, MOD_SRC, check=False, invitation=INVITATION)
     header = batch_header(direct)
     for word in (*CODE_WORDS, b"pause", b"choice"):
         assert not any(word in line.lower() for line in map(bytes.lower, header)), word
@@ -473,14 +619,10 @@ def test_p9f18_failure_of_the_default_launcher_waits_without_asking(direct):
 
 
 def test_p9f18_check_gives_back_the_launcher_of_before(launcher):
-    """`check=True` rend l'ancien lanceur, texte pour texte : saisie obligatoire, `certutil`,
-    refus avant tout le reste.
-
-    Mutation : toute retouche de `BATCH` ou de `POWERSHELL` (retirer `set /p`, le bloc
-    `Test-Code`, ou y glisser le texte du lanceur direct) change ces empreintes.
-    """
-    assert hashlib.sha256(guest_launcher.BATCH.encode()).hexdigest() == CHECKED_BATCH_SHA256
-    assert hashlib.sha256(guest_launcher.POWERSHELL.encode()).hexdigest() == CHECKED_SCRIPT_SHA256
+    """Le code porte sur le fichier actuel entier ; son refus précède toute préparation."""
+    assert launcher_code(launcher) == hashlib.sha256(launcher).hexdigest()[:16]
+    assert b"ComputeHash([IO.File]::ReadAllBytes($Path))" in launcher
+    assert context_of(launcher) == INVITATION
     lines = lines_of(launcher)
     data = lines.index(guest_launcher.DATA_MARK.encode())
     expected = [
@@ -522,7 +664,7 @@ def test_p9f18_join_line_carries_its_three_values_in_both_modes(port, check):
     """`::PZDUEL-JOIN <ip> <port> <mdp>` : c'est là que le lanceur retrouve ses paramètres, avec
     ou sans code. Mutation : `f"{JOIN_MARK} {address} {port}"` quand `check` est faux — le
     lanceur direct n'a plus de mot de passe à donner au jeu."""
-    built = build_launcher(ADDRESS, port, PASSWORD, MOD_SRC, check=check)
+    built = build_launcher(ADDRESS, port, PASSWORD, MOD_SRC, check=check, invitation=INVITATION)
     lines = lines_of(built)
     data = lines.index(guest_launcher.DATA_MARK.encode())
     assert lines[data + 1] == f"{JOIN_MARK} {ADDRESS} {port} {PASSWORD}".encode()
@@ -588,6 +730,35 @@ def stages_of(folder: Path) -> list[Path]:
     return sorted((folder / "profile" / "Zomboid").glob(f".{MOD_ID}-*"))
 
 
+@pytest.mark.parametrize("check", [False, True])
+@pytest.mark.parametrize("damage", ["missing", "misplaced", "wrong-marker", "empty", "extra-field"])
+def test_p7_damaged_wait_marker_refuses_before_install_or_launch(port, tmp_path, check, damage):
+    launcher = build_launcher(ADDRESS, port, PASSWORD, MOD_SRC, invitation=INVITATION, check=check)
+    lines = lines_of(launcher)
+    index = lines.index(guest_launcher.DATA_MARK.encode()) + 2
+    if damage == "missing":
+        del lines[index]
+    elif damage == "misplaced":
+        lines[index], lines[index + 1] = lines[index + 1], lines[index]
+    elif damage == "wrong-marker":
+        lines[index] = lines[index].replace(b"::PZDUEL-WAIT", b"::PZDUEL-OTHER")
+    elif damage == "empty":
+        lines[index] = b"::PZDUEL-WAIT "
+    else:
+        lines[index] += b" extra"
+    damaged = CRLF.join(lines) + CRLF
+    args = plan_posix_client(tmp_path, 1)
+    mod, before = posix_guest_mod(tmp_path)
+
+    done = run_embedded_check(damaged, launcher_code(damaged) if check else "", tmp_path)
+
+    assert done.returncode == 1, done.stdout
+    assert b"This launcher file is damaged. Ask the host for a new one." in done.stdout
+    assert not args.exists()
+    assert mod_fingerprint(mod) == before
+    assert stages_of(tmp_path) == []
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="test_windows_client_closing_at_once_fails")
 def test_client_closing_at_once_fails_and_puts_the_old_mod_back(launcher, tmp_path):
     """Constat 2 de P19F6 : un jeu qui se ferme aussitôt était rapporté comme un succès."""
@@ -640,7 +811,7 @@ def test_running_client_succeeds_and_keeps_the_previous_mod(launcher, tmp_path):
 @pytest.mark.parametrize("password", HOSTILE_PASSWORDS)
 def test_hostile_password_is_refused_without_being_cited(port, password):
     with pytest.raises(LauncherRefused) as refused:
-        build_launcher(ADDRESS, port, password, MOD_SRC)
+        build_launcher(ADDRESS, port, password, MOD_SRC, invitation=INVITATION)
     assert password not in str(refused.value)
     assert password not in repr(refused.value)
 
@@ -648,18 +819,18 @@ def test_hostile_password_is_refused_without_being_cited(port, password):
 def test_generated_passwords_are_never_refused(port):
     for _ in range(HEX_DRAWS):
         password = gen_secret()
-        assert password.encode() in build_launcher(ADDRESS, port, password, MOD_SRC)
+        assert password.encode() in build_launcher(ADDRESS, port, password, MOD_SRC, invitation=INVITATION)
 
 
 @pytest.mark.parametrize("password", ["a", "A.b_c-9", "-x", "..", "0" * 64])
 def test_whitelist_admits_its_whole_alphabet(port, password):
-    assert password.encode() in build_launcher(ADDRESS, port, password, MOD_SRC)
+    assert password.encode() in build_launcher(ADDRESS, port, password, MOD_SRC, invitation=INVITATION)
 
 
 @pytest.mark.parametrize("password", ["", "a\n", "a\r\nb", "a\tb", "é", "١", None, 12, b"abc"])
 def test_whitelist_refuses_the_rest(port, password):
     with pytest.raises(LauncherRefused):
-        build_launcher(ADDRESS, port, password, MOD_SRC)
+        build_launcher(ADDRESS, port, password, MOD_SRC, invitation=INVITATION)
 
 
 # H7 : adresses et port ----------------------------------------------------------------------
@@ -682,7 +853,9 @@ def test_whitelist_refuses_the_rest(port, password):
 )
 def test_usable_addresses(address, port):
     assert is_usable_address(address)
-    assert f" {address} ".encode() in build_launcher(address, port, PASSWORD, MOD_SRC)
+    assert f" {address} ".encode() in build_launcher(
+        address, port, PASSWORD, MOD_SRC, invitation=invitation_at(address)
+    )
 
 
 @pytest.mark.parametrize(
@@ -729,7 +902,7 @@ def test_usable_addresses(address, port):
 def test_unusable_addresses(address, port):
     assert not is_usable_address(address)
     with pytest.raises(LauncherRefused) as refused:
-        build_launcher(address, port, PASSWORD, MOD_SRC)
+        build_launcher(address, port, PASSWORD, MOD_SRC, invitation=INVITATION)
     if address and isinstance(address, str):
         assert address not in str(refused.value)
 
@@ -737,7 +910,7 @@ def test_unusable_addresses(address, port):
 @pytest.mark.parametrize("value", [0, -1, 65536, True, "17271", 17271.0, None])
 def test_invalid_port_is_refused(value):
     with pytest.raises(LauncherRefused):
-        build_launcher(ADDRESS, value, PASSWORD, MOD_SRC)
+        build_launcher(ADDRESS, value, PASSWORD, MOD_SRC, invitation=INVITATION)
 
 
 # Vrai Windows (D-A) -------------------------------------------------------------------------
@@ -834,8 +1007,8 @@ if sys.platform == "win32":
         return [path for path in guest.mods.parent.iterdir() if path not in (guest.mods, backup)]
 
     def test_windows_two_generations_are_identical(port):
-        first = build_launcher(ADDRESS, port, PASSWORD, MOD_SRC)
-        assert build_launcher(ADDRESS, port, PASSWORD, MOD_SRC) == first
+        first = build_launcher(ADDRESS, port, PASSWORD, MOD_SRC, invitation=INVITATION)
+        assert build_launcher(ADDRESS, port, PASSWORD, MOD_SRC, invitation=INVITATION) == first
 
     def test_windows_launcher_installs_the_mod_and_connects(guest, launcher, port):
         guest.install_game()
@@ -894,7 +1067,7 @@ if sys.platform == "win32":
         """Refusé, ou reçu à l'identique : le `pwned.txt` n'existe dans aucun des deux cas."""
         guest.install_game()
         try:
-            launcher = build_launcher(ADDRESS, port, password, MOD_SRC)
+            launcher = build_launcher(ADDRESS, port, password, MOD_SRC, invitation=INVITATION)
         except LauncherRefused as refused:
             assert password not in str(refused)
         else:
@@ -906,7 +1079,7 @@ if sys.platform == "win32":
     def test_windows_admitted_password_arrives_unchanged(guest, port, password):
         guest.install_game()
 
-        done = guest.run(build_launcher(ADDRESS, port, password, MOD_SRC))
+        done = guest.run(build_launcher(ADDRESS, port, password, MOD_SRC, invitation=INVITATION))
 
         assert done.returncode == 0, done.stdout
         assert guest.client_args() == expected_args(port, password)
