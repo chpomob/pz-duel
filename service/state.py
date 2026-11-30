@@ -83,7 +83,8 @@ class StartView:
     sans dépendre de leur horloge locale. Un timeout reste verrouillé jusqu'à la décision
     de l'hôte, avec ses camps manquants. Les causes dégradées publiques portent un motif
     et, si applicable, un camp ; jetons d'invitation, mots de passe et autorité restent
-    dans le moteur.
+    dans le moteur. Elles persistent pendant le match actif. À la terminaison, le
+    moteur remplace toute la vue (identité comprise) ; le journal conserve l'historique.
     """
 
     phase: Literal["idle", "readiness", "arrival", "complete", "terminated"] = "idle"

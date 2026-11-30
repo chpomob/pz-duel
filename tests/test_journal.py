@@ -285,3 +285,143 @@ def test_torn_write_never_reaches_the_middle_of_the_journal(journal):
     assert content.incomplete is None
     assert [record["n"] for record in content.records] == [1, 2]
     assert [record["data"]["phase"] for record in content.records] == ["running", "stopping"]
+
+
+@pytest.fixture
+def lifecycle_engine(runtime, tmp_path):
+    from types import SimpleNamespace
+
+    from service.engine import Engine
+    from test_phase4 import CoordinatorMatch
+
+    wall = SimpleNamespace(now=1000.0)
+    engine = Engine("mock", runtime=runtime)
+    match = CoordinatorMatch(engine, tmp_path / "coordinator", wall)
+    engine._match = match
+    yield engine, match._journal
+    match.close()
+
+
+@pytest.mark.parametrize("termination", ["cancel", "error", "shutdown", "over", "rematch"])
+def test_p5_invalidation_is_once_secret_free_and_preserves_history(
+    lifecycle_engine, monkeypatch, termination
+):
+    from service.engine import ActionRefused
+
+    engine, journal = lifecycle_engine
+    engine._change_state(lambda current: setattr(current, "config", {
+        "password": SECRET, "host_password": "host-" + SECRET
+    }))
+    engine._share_token = "token-" + SECRET
+    engine._share_token_a = "token-A-" + SECRET
+    monkeypatch.setattr(engine._match, "shutdown", lambda: True)
+    engine._change_state(lambda current: setattr(current, "phase", "lobby"))
+    old = engine.state.start.lobby_id
+    engine._match.observe(A="legacy")
+    engine.continue_start(old)
+    engine.submit_ready("B", old)
+    engine._change_state(lambda current: setattr(current, "phase", "running"))
+    assert engine.snapshot()["start"]["degraded_causes"] == [
+        {"cause": "legacy_bypass", "side": "A"}
+    ]
+    history = read_journal(journal.path).records
+    if termination == "cancel":
+        assert engine.action("cancel")[0]
+    elif termination == "error":
+        engine._fail("failure")
+    elif termination == "shutdown":
+        assert engine.shutdown()
+    elif termination == "over":
+        engine._change_state(lambda current: setattr(current, "phase", "over"))
+    else:
+        # Exercise begin's defensive reset with live authority still present. The action's
+        # terminal-phase admission is covered by the coordinator rematch tests.
+        with monkeypatch.context() as patch:
+            patch.setattr("threading.Thread.start", lambda self: None)
+            with engine.lock:
+                engine._begin(dict(engine.state.config), host_password="host-" + SECRET)
+        engine._thread = None
+    # Repeated cleanup/error/shutdown paths must neither erase evidence nor duplicate it.
+    engine._cancel_state()
+    engine._fail("cleanup failure")
+    engine.shutdown()
+    engine.snapshot()
+    with pytest.raises(ActionRefused):
+        engine.start_status("B", old)
+    records = read_journal(journal.path).records
+    assert records[:-1] == history
+    assert records[-1]["data"] == {
+        "start_invalidated": True, "lobby_id": old, "cause": termination
+    }
+    assert records[-1]["side"] is None
+    assert [record["n"] for record in records] == list(range(1, len(records) + 1))
+    assert SECRET not in journal.path.read_text(encoding="utf-8")
+    assert engine.state.start.degraded_causes == []
+
+
+def test_p5_queued_evidence_keeps_its_original_lobby_and_journal(journal, runtime, monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    from service.engine import Engine
+
+    engine = Engine("mock", runtime=runtime)
+    first_match = SimpleNamespace(
+        _record_state=lambda data, side: journal.write("state", data, side=side)
+    )
+    engine._match = first_match
+    engine._change_state(lambda current: setattr(current, "phase", "lobby"))
+    old = engine.state.start.lobby_id
+    next_journal = Journal(tmp_path / "next-match", FakeClock())
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(engine, "_flush_start_records", lambda **kwargs: None)
+            engine.submit_ready("A", old)
+            engine._cancel_state()
+            engine._match = SimpleNamespace(
+                _record_state=lambda data, side: next_journal.write("state", data, side=side)
+            )
+            engine._change_state(lambda current: setattr(current, "phase", "lobby"))
+            new = engine.state.start.lobby_id
+            engine.submit_ready("B", new)
+        engine._flush_start_records(wait=True)
+        first = read_journal(journal.path).records
+        second = read_journal(next_journal.path).records
+        assert [r["data"] for r in first] == [
+            {"start": "ready", "lobby_id": old},
+            {"start_invalidated": True, "lobby_id": old, "cause": "cancel"},
+        ]
+        assert [r["data"] for r in second] == [{"start": "ready", "lobby_id": new}]
+        assert old != new
+    finally:
+        next_journal.close()
+
+
+def test_p5_concurrent_termination_records_one_invalidation(lifecycle_engine, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    engine, journal = lifecycle_engine
+    monkeypatch.setattr(engine._match, "shutdown", lambda: True)
+    engine._match.enter_phase("lobby")
+    old = engine.state.start.lobby_id
+    engine.submit_ready("A", old)
+    barrier = threading.Barrier(3)
+
+    def terminate(operation):
+        barrier.wait(timeout=5)
+        operation()
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        results = [pool.submit(terminate, operation) for operation in (
+            engine._cancel_state, lambda: engine._fail("failure"), engine.shutdown
+        )]
+        for result in results:
+            result.result(timeout=5)
+    engine._flush_start_records(wait=True)
+    records = read_journal(journal.path).records
+    invalidations = [r for r in records if r["data"].get("start_invalidated")]
+    assert len(invalidations) == 1
+    assert invalidations[0]["data"]["lobby_id"] == old
+    assert invalidations[0]["data"]["cause"] in ("cancel", "error", "shutdown")
+    assert any(r["data"].get("start") == "ready" and r["side"] == "A" for r in records)
+    assert engine.state.start.lobby_id is None
+    assert engine.state.start.go is None

@@ -1104,8 +1104,9 @@ def test_p4_mock_go_precedes_authorization_launch_and_observed_arrivals(runtime,
                 if player:
                     assert side in engine._go_delivered
                     assert side in engine._mock_launched
-            observations.append(dict(engine.state.players))
         observe()
+        if any(engine.state.players.values()):
+            observations.append((engine.state.start.to_dict(), set(engine._mock_launched)))
 
     monkeypatch.setattr(engine, "_observe_start", checked_observation)
     assert engine.action("start", {"preset": "demo", "mode": play_mode})[0]
@@ -1123,13 +1124,19 @@ def test_p4_mock_go_precedes_authorization_launch_and_observed_arrivals(runtime,
         assert engine.action("simulate_join")[0]
         state = wait_phase(engine, "over")
         assert observations
-        assert state["start"]["go"]
-        assert state["start"]["degraded_causes"] == []
-        launches = [line for line in state["logs"] if "après go (simulé)" in line["msg"]]
-        assert len(launches) == 2
+        # Live authorization and launch evidence precede terminal-state invalidation.
+        start, launched = observations[-1]
+        assert start["go"]
+        assert start["degraded_causes"] == []
+        assert start["connected"] == {"A": True, "B": True}
+        assert launched == {"A", "B"}
+        assert state["start"]["phase"] == "terminated"
+        assert state["start"]["go"] is None
         for _ in range(5):
             engine.snapshot()
-        assert engine._mock_launched == {"A", "B"}
+        launches = [line for line in engine.snapshot()["logs"] if "après go (simulé)" in line["msg"]]
+        assert len(launches) == 2
+        assert engine._mock_launched == set()
     finally:
         interrupt(engine)
 

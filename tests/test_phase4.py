@@ -10,7 +10,7 @@ from types import MappingProxyType, SimpleNamespace
 
 import pytest
 
-from service import journal
+from service import journal, upnp
 from service.engine import ActionRefused, Engine, RealMatch
 from service.journal import Journal, read_journal
 from service.rules import TableError
@@ -164,7 +164,7 @@ def coordinator(request, runtime, tmp_path, start_timing):
                     client_launcher=lambda *a, **kw: pytest.fail("client launched"),
                     server_factory=lambda *a, **kw: pytest.fail("server launched"))
     engine._change_state(lambda current: setattr(current, "config", {
-        "mode": play_mode, "host_password": "secret-A", "password": "secret-B"
+        "mode": play_mode, "host_password": "secret-A", "password": "secret-B", "code": "TEST"
     }))
     engine._share_token = "secret-token-B"
     engine._share_token_a = "secret-token-A"
@@ -1118,3 +1118,296 @@ def test_p4_post_go_bypass_keeps_go_and_arrival_interval(coordinator, ready):
     assert path.read_bytes() == before
     assert sum(r["data"]["start"] == "go" for r in start_records(path)) == 1
     assert engine._client is None and engine._thread is None
+
+
+# P5: lifecycle identity and invitation consistency; no live listeners or match pump.
+def restart_coordinator(engine, monkeypatch, *, rematch=False):
+    payload = dict(engine.state.config)
+    # Exercise the actual begin/rematch reset without preparing servers or dispatching work.
+    with monkeypatch.context() as patch:
+        patch.setattr("threading.Thread.start", lambda self: None)
+        assert engine.action("rematch" if rematch else "start", payload)[0]
+    engine._thread = None
+    with engine.lock:
+        # Invitation authority is generated normally, with network/listeners excluded.
+        with monkeypatch.context() as patch:
+            patch.setattr("service.engine.local_ip", lambda: "127.0.0.1")
+            patch.setattr(engine, "_open_share", lambda: None)
+            engine._open_invite(None)
+    return open_coordinator(engine)
+
+
+def assert_discarded_start(engine):
+    expected = {**initial_start(), "phase": "terminated",
+                "go_poll_s": engine.go_timing["go_poll_s"],
+                "go_request_timeout_s": engine.go_timing["go_request_timeout_s"]}
+    assert engine.snapshot()["start"] == expected
+    assert engine._readiness_deadline is engine._arrival_deadline is None
+    assert engine._start_mono_origin == engine._start_wall_origin == 0
+    assert not engine._go_delivered
+    assert not engine._mock_participants and not engine._mock_launched
+
+
+@pytest.mark.parametrize("coordinator", [("real", "host"), ("real", "referee")], indirect=True)
+@pytest.mark.parametrize("merge", ["result", "failure"])
+def test_p5_cancel_keeps_invite_tokens_until_share_cleanup(coordinator, monkeypatch, merge):
+    engine, wall, mono, path = coordinator
+    lobby = open_coordinator(engine)
+    engine._detected_ip = "192.168.1.2"
+    sides = ("B", "A") if engine._referee() else ("B",)
+    closed = []
+    engine._share = SimpleNamespace(close=lambda: closed.append("B"))
+    if engine._referee():
+        engine._share_a = SimpleNamespace(close=lambda: closed.append("A"))
+    monkeypatch.setattr(engine, "_read_mod", lambda: ())
+    assert engine.set_invite_address("duel.example")[0]
+    monkeypatch.setattr(engine._match, "shutdown", lambda: True)
+
+    assert engine.action("cancel")[0]
+    assert engine.state.phase == "lobby"  # The match thread has not cleaned up yet.
+    assert_discarded_start(engine)
+    with pytest.raises(ActionRefused):
+        engine.start_status("B", lobby)
+
+    for side in sides:
+        before = engine.state.invite
+        with engine.lock:
+            cfg = upnp.merged_config(engine.runtime)
+            click = wall.now, mono.now
+            if merge == "result":
+                engine._merge_opening({"status": upnp.NO_GATEWAY}, None, [], cfg, click, side)
+            else:
+                engine._merge_failed(engine._upnp_ports(side), None, cfg, click, side)
+        assert engine.state.invite is not before
+        for invited_side in sides:
+            invite = engine.state.invite if invited_side == "B" else engine.state.invite["A"]
+            assert invite["share_available"] is True
+            assert f"/secret-token-{invited_side}/" in invite["link"]
+            assert invite["qr_text"] == invite["link"]
+        assert closed == []
+
+    engine._cancel_state()
+    assert engine._share is engine._share_a is None
+    assert engine._share_token is engine._share_token_a is None
+    assert sorted(closed) == sorted(sides)
+
+
+def test_p5_cancel_before_delayed_second_readiness(coordinator, monkeypatch):
+    engine, wall, mono, path = coordinator
+    lobby = open_coordinator(engine)
+    engine.submit_ready("A", lobby)
+    admitted, resume = Event(), Event()
+
+    def delayed_ready():
+        with engine.lock:
+            engine._require_start_lobby("B", lobby)
+        admitted.set()
+        assert resume.wait(timeout=5)
+        return engine.submit_ready("B", lobby)
+
+    monkeypatch.setattr(engine._match, "shutdown", lambda: True)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        delayed = pool.submit(delayed_ready)
+        try:
+            assert admitted.wait(timeout=5)
+            assert engine.action("cancel")[0]
+            # Revocation is visible before cleanup or any delayed operation resumes.
+            assert_discarded_start(engine)
+        finally:
+            resume.set()
+        with pytest.raises(ActionRefused):
+            delayed.result(timeout=5)
+    assert not any(r["data"]["start"] == "go" for r in start_records(path))
+    for operation in (engine.submit_ready, engine.start_status):
+        with pytest.raises(ActionRefused):
+            operation("B", lobby)
+
+
+@pytest.mark.parametrize("termination", ["cancel", "error", "shutdown", "rematch"])
+def test_p5_termination_discards_live_state_and_new_lobby_is_fresh(
+    coordinator, monkeypatch, termination
+):
+    engine, wall, mono, path = coordinator
+    old = open_coordinator(engine)
+    passwords = {key: engine.state.config[key] for key in ("password", "host_password")}
+    engine._match.observe(A="legacy-A")
+    engine.continue_start(old)
+    engine.submit_ready("B", old)
+    engine.start_status("A", old)
+    engine._mock_participants.add("B")
+    engine._mock_launched.add("A")
+    mono.now += engine.go_timing["go_timeout_s"]
+    assert engine.snapshot()["start"]["timeout_latched"]
+    monkeypatch.setattr(engine._match, "shutdown", lambda: True)
+    if termination == "cancel":
+        assert engine.action("cancel")[0]
+        assert_discarded_start(engine)
+        engine._cancel_state()
+    elif termination == "error":
+        engine._fail("coordinator error")
+    elif termination == "shutdown":
+        assert engine.shutdown()
+    else:
+        # A completed match preserves causes through running, then revokes authority.
+        engine._match.enter_phase("running")
+        assert engine.snapshot()["start"]["degraded_causes"]
+        engine._match.enter_phase("over")
+    assert_discarded_start(engine)
+    assert engine._share_token is engine._share_token_a is None
+    for operation in (engine.submit_ready, engine.start_status):
+        for side in ("A", "B"):
+            with pytest.raises(ActionRefused):
+                operation(side, old)
+    with pytest.raises(ActionRefused):
+        engine.continue_start(old)
+    if termination == "shutdown":
+        return  # Shutdown permanently closes this service.
+    mono.now += 30
+    new = restart_coordinator(engine, monkeypatch, rematch=termination == "rematch")
+    assert new and new != old
+    fresh = engine.snapshot()["start"]
+    assert fresh == {**initial_start(), "phase": "readiness", "lobby_id": new,
+                     "deadline": wall.now + engine.go_timing["go_timeout_s"],
+                     "remaining_s": engine.go_timing["go_timeout_s"],
+                     "go_poll_s": engine.go_timing["go_poll_s"],
+                     "go_request_timeout_s": engine.go_timing["go_request_timeout_s"]}
+    assert engine._share_token and engine._share_token != "secret-token-B"
+    if engine._referee():
+        assert engine._share_token_a and engine._share_token_a != "secret-token-A"
+    if termination == "rematch":
+        assert {key: engine.state.config[key] for key in passwords} == passwords
+    for operation in (engine.submit_ready, engine.start_status):
+        with pytest.raises(ActionRefused):
+            operation("B", old)
+    with pytest.raises(ActionRefused):
+        engine.continue_start(old)
+    assert engine.snapshot()["start"] == fresh
+
+
+@pytest.mark.parametrize("operation", ["ready", "status", "continue"])
+@pytest.mark.parametrize("termination", ["cancel", "error", "shutdown", "rematch"])
+def test_p5_admitted_operation_cannot_return_or_mutate_replacement_lobby(
+    coordinator, monkeypatch, operation, termination
+):
+    engine, wall, mono, path = coordinator
+    old = open_coordinator(engine)
+    if operation == "continue":
+        engine._match.observe(A="legacy-A")
+    else:
+        engine.submit_ready("A", old)
+    admitted, resume = Event(), Event()
+    flush = engine._flush_start_records
+
+    def delayed_flush(*, wait=False):
+        if not admitted.is_set():
+            admitted.set()
+            assert resume.wait(timeout=5)
+        return flush(wait=wait)
+
+    monkeypatch.setattr(engine._match, "shutdown", lambda: True)
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with monkeypatch.context() as patch:
+            patch.setattr(engine, "_flush_start_records", delayed_flush)
+            call = (lambda: engine.continue_start(old)) if operation == "continue" else (
+                lambda: (engine.submit_ready if operation == "ready" else engine.start_status)("B", old)
+            )
+            delayed = pool.submit(call)
+            try:
+                assert admitted.wait(timeout=5)
+                if termination == "cancel":
+                    assert engine.action("cancel")[0]
+                    engine._cancel_state()
+                elif termination == "error":
+                    engine._fail("delayed operation failure")
+                elif termination == "shutdown":
+                    assert engine.shutdown()
+                else:
+                    engine._match.enter_phase("over")
+                if termination != "shutdown":
+                    new = restart_coordinator(engine, monkeypatch, rematch=termination == "rematch")
+                    assert new != old
+                fresh = engine.snapshot()["start"]
+            finally:
+                resume.set()
+            with pytest.raises(ActionRefused):
+                delayed.result(timeout=5)
+        assert engine.snapshot()["start"] == fresh
+    assert engine._go_delivered == set()
+    if operation == "continue":
+        # A refused response after invalidation does not roll back an admitted decision.
+        approvals = [r for r in start_records(path) if r["data"]["start"] == "continue"]
+        assert len(approvals) == 1
+        assert approvals[0]["data"]["lobby_id"] == old
+        assert approvals[0]["data"]["cause"] == "bypass_continuation"
+
+
+def test_p5_legacy_credentials_reconnect_on_rematch_requires_new_approval(coordinator, monkeypatch):
+    engine, wall, mono, path = coordinator
+    old = open_coordinator(engine)
+    passwords = {key: engine.state.config[key] for key in ("password", "host_password")}
+    engine._match.observe(A="legacy-A")
+    engine.continue_start(old)
+    engine.submit_ready("B", old)
+    engine._match.enter_phase("running")
+    assert engine.snapshot()["start"]["degraded_causes"] == [
+        {"cause": "legacy_bypass", "side": "A"}
+    ]
+    engine._match.enter_phase("over")
+    new = restart_coordinator(engine, monkeypatch, rematch=True)
+    assert {key: engine.state.config[key] for key in passwords} == passwords
+    # Equivalent to a manual/legacy join authenticated with these retained game passwords.
+    engine._match.observe(A="legacy-A", B=None)
+    engine.submit_ready("B", new)
+    pending = engine.snapshot()["start"]
+    assert engine.state.players["A"] == "legacy-A"
+    assert pending["pending_decision"] == {"cause": "legacy_bypass", "side": "A"}
+    assert pending["explicit_ready"] == {"A": False, "B": True}
+    assert pending["implicit_ready"] == {"A": False, "B": False}
+    assert pending["go"] is None
+    with pytest.raises(ActionRefused):
+        engine.continue_start(old)
+    with pytest.raises(ActionRefused):
+        engine.start_status("A", old)
+    approved = engine.continue_start(new)
+    assert approved["implicit_ready"] == {"A": True, "B": False}
+    assert approved["explicit_ready"] == {"A": False, "B": True}
+    assert engine.start_status("B", new)["go"] == approved["go"]
+    approvals = [r for r in start_records(path) if r["data"].get("cause") == "bypass_continuation"]
+    assert [r["data"]["lobby_id"] for r in approvals] == [old, new]
+
+
+@pytest.mark.parametrize("coordinator", [("mock", "host"), ("mock", "referee")], indirect=True)
+def test_p5_delayed_mock_arrival_cannot_apply_to_new_lobby(coordinator, monkeypatch):
+    engine, wall, mono, path = coordinator
+    old = open_coordinator(engine)
+    engine._mock_participants.update(("A", "B"))
+    engine.submit_ready("A", old)
+    engine.submit_ready("B", old)
+    applying, resume = Event(), Event()
+    change_state = engine._change_state
+
+    def delayed_apply(change, **scope):
+        applying.set()
+        assert resume.wait(timeout=5)
+        return change_state(change, **scope)
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with monkeypatch.context() as patch:
+            patch.setattr(engine, "_change_state", delayed_apply)
+            arrival = pool.submit(engine._advance_mock_start, old)
+            try:
+                assert applying.wait(timeout=5)
+                engine._cancel_state()
+                new = restart_coordinator(engine, monkeypatch)
+                assert new != old
+                # A stale application must not even reconcile deadlines in the new lobby.
+                mono.now += engine.go_timing["go_timeout_s"]
+                fresh = engine.state.start.to_dict()
+            finally:
+                resume.set()
+            with pytest.raises(ActionRefused):
+                arrival.result(timeout=5)
+        assert engine.state.start.to_dict() == fresh
+    assert engine.state.players == {"A": None, "B": None}
+    assert not engine._mock_launched

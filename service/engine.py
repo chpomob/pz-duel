@@ -2559,24 +2559,49 @@ class Engine:
         return state
 
     # -- préparation et go commun (sous le verrou du moteur) --------------
+    def _reset_start(self, phase: str = "idle") -> None:
+        """Remplace ensemble la projection et tout l'état vivant de coordination."""
+        self.state.start = StartView(
+            phase=phase,
+            go_poll_s=self.go_timing["go_poll_s"],
+            go_request_timeout_s=self.go_timing["go_request_timeout_s"],
+        )
+        self._readiness_deadline = self._arrival_deadline = None
+        self._start_mono_origin = self._start_wall_origin = 0.0
+        self._go_delivered.clear()
+        self._mock_participants.clear()
+        self._mock_launched.clear()
+
+    def _invalidate_start(self, cause: str) -> None:
+        """Révoque sous `self.lock`, avant nettoyage lent ou remplacement du lobby.
+
+        La ligne garde son lobby et son journal d'origine. Effacer l'identité rend
+        les chemins de terminaison suivants idempotents, sans effacer l'historique.
+        Aucun jeton ni mot de passe n'entre dans cette preuve d'invalidation.
+        Les jetons de partage restent avec leurs écouteurs jusqu'à `_close_share`,
+        pour qu'une invitation reconstruite pendant le nettoyage reste cohérente.
+        """
+        if self.state.start.lobby_id is not None and self._match is not None:
+            # Preuve de cycle de vie, distincte des transitions readiness/go.
+            self._pending_start_records.append((self._match, {
+                "start_invalidated": True,
+                "lobby_id": self.state.start.lobby_id, "cause": cause,
+            }, None))
+        self._reset_start("terminated")
+
     def _open_start(self) -> None:
         """Ouvre l'intervalle à l'entrée du lobby jouable, jamais au préflight.
 
         L'identité publique du lobby sert à refuser un résultat devenu ancien ; elle
         ne remplace pas l'autorisation d'invitation, à vérifier par l'appelant réseau.
         """
+        if self.state.start.lobby_id is not None:
+            self._invalidate_start("rematch")
+        self._reset_start("readiness")
+        self.state.start.lobby_id = uuid.uuid4().hex
         self._start_mono_origin = self._monotonic()
         self._start_wall_origin = self._clock()
         self._readiness_deadline = self._start_mono_origin + self.go_timing["go_timeout_s"]
-        self._arrival_deadline = None
-        self._go_delivered.clear()
-        self._mock_participants.clear()
-        self._mock_launched.clear()
-        self.state.start = StartView(
-            phase="readiness", lobby_id=uuid.uuid4().hex,
-            go_poll_s=self.go_timing["go_poll_s"],
-            go_request_timeout_s=self.go_timing["go_request_timeout_s"],
-        )
         self._project_start()
 
     def _pending_bypass(self) -> dict | None:
@@ -2772,6 +2797,9 @@ class Engine:
         Un timeout est traité en premier ; chaque bypass pré-go garde sa décision propre.
         Son approbation vaut préparation implicite pendant la présence du camp seulement.
         Après go, renouvelle l'attente d'arrivée depuis la décision, avec le même go.
+        La décision est appliquée puis journalisée hors verrou avant la réponse.
+        Si le lobby est invalidé pendant cette écriture, l'appel lève `ActionRefused`
+        sans annuler la décision déjà enregistrée dans le journal du lobby d'origine.
         Le branchement à l'action locale protégée et au lancement relève de P9.
         """
         with self._ready_lock:
@@ -2815,7 +2843,13 @@ class Engine:
                     self._project_start()
             finally:
                 self._flush_start_records(wait=True)
-            return self.snapshot()["start"]
+            with self.lock:
+                # L'écriture hors verrou peut avoir traversé une invalidation.
+                self._require_start_lobby(HOST_SIDE, lobby_id)
+                self._reconcile_start()
+                result = self.state.start.to_dict()
+            self._flush_start_records()
+            return result
 
     def _side_start_status(self, side: str) -> dict:
         start = self.state.start
@@ -3031,30 +3065,35 @@ class Engine:
                     self._begin(payload)
                 except ActionRefused as exc:
                     return False, str(exc)
-                return True, "démarrage"
-            if name == "rematch":
+                result = True, "démarrage"
+            elif name == "rematch":
                 if phase not in ("over", "error"):
                     return False, "revanche possible seulement après un match"
                 cfg = dict(self.state.config)
                 try:
-                    # En réel, l'invitation déjà donnée reste valable.
+                    # Seuls les accès de jeu sont réutilisables ; le lobby est neuf.
                     code = cfg.get("code") if self.real else None
                     self._begin(cfg, code, cfg.get("host_password"))
                 except ActionRefused as exc:
                     return False, str(exc)
-                return True, "revanche"
-            if name == "cancel":
+                result = True, "revanche"
+            elif name == "cancel":
                 if phase in ("idle", "over"):
                     return False, "rien à annuler"
                 self._stop.set()
+                self._invalidate_start("cancel")
                 self.state.log("annulation demandée", "warn")
                 if self._match is not None:
                     # Hors du verrou : `on_status` le prend, et un arrêt dure.
                     threading.Thread(
                         target=self._match.shutdown, name="duel-cancel", daemon=True
                     ).start()
-                return True, "annulation"
-        return False, "action non traitée"
+                # L'invalidation précède l'arrêt ; le journal se vide hors verrou.
+                result = True, "annulation"
+            else:
+                return False, "action non traitée"
+        self._flush_start_records()
+        return result
 
     def _simulate_join(self) -> tuple[bool, str]:
         with self.lock:
@@ -3103,13 +3142,11 @@ class Engine:
                 )
         if arrivals:
             def observed(state):
-                # Une annulation intervenue après autorisation empêche encore l'arrivée.
-                if not self._stop.is_set() and state.start.lobby_id == lobby:
-                    state.players.update(arrivals)
-                    for side in arrivals:
-                        state.log(f"joueur {side} connecté (simulé)")
-                        state.event("joueur connecté", side)
-            self._change_state(observed)
+                state.players.update(arrivals)
+                for side in arrivals:
+                    state.log(f"joueur {side} connecté (simulé)")
+                    state.event("joueur connecté", side)
+            self._change_state(observed, lobby_id=lobby)
 
     def shutdown(self) -> bool:
         """Arrête le service : plus aucun départ, duel en cours clos comme par `cancel`.
@@ -3127,7 +3164,9 @@ class Engine:
         with self.lock:
             self._closing = True
             self._stop.set()
+            self._invalidate_start("shutdown")
             match, thread = self._match, self._thread
+        self._flush_start_records()
         self._close_share()
         stopped = match is None or match.shutdown()
         if thread is not None:
@@ -3960,10 +3999,9 @@ class Engine:
         cfg["password"] = password or gen_player_password()
         cfg["host_password"] = host_password or gen_player_password()
         cfg["host_address"] = f"{CLIENT_HOST}:{self.runtime['ports'][HOST_SIDE]['game']}"
-        self.state = MatchState(mode=self.mode, config=cfg, start=StartView(
-            go_poll_s=self.go_timing["go_poll_s"],
-            go_request_timeout_s=self.go_timing["go_request_timeout_s"],
-        ))
+        self._invalidate_start("rematch")
+        self.state = MatchState(mode=self.mode, config=cfg)
+        self._reset_start()
         self._table = table
         self.state.reset_steps()
         # Dès ici et non dans le fil : un second `start` ne doit pas passer entre les deux.
@@ -4050,11 +4088,13 @@ class Engine:
             self._fail(f"erreur interne: {self._redactor.redact_exception(exc)}")
 
     def _fail(self, message: str) -> None:
-        self._close_share()
         with self.lock:
+            self._invalidate_start("error")
             self.state.phase = "error"
             self.state.error = message
             self.state.log(message, "error")
+        self._flush_start_records()
+        self._close_share()
 
     def _run_real(self) -> None:
         with self.lock:
@@ -4136,13 +4176,22 @@ class Engine:
         with self.lock:
             apply_status(self.state, side, status, detail)
 
-    def _change_state(self, change: Callable[[MatchState], None]) -> None:
+    def _change_state(
+        self, change: Callable[[MatchState], None], *, lobby_id: str | None = None
+    ) -> None:
         with self.lock:
+            # Un résultat différé du coordinateur est contrôlé avant toute application,
+            # y compris la réconciliation des délais ou des présences du nouveau lobby.
+            if lobby_id is not None:
+                self._require_start_lobby(HOST_SIDE, lobby_id)
             self._reconcile_start()
             previous_phase = self.state.phase
             change(self.state)
             if previous_phase != "lobby" and self.state.phase == "lobby":
                 self._open_start()
+            if (self.state.start.lobby_id is not None
+                    and self.state.phase in ("idle", "stopping", "over", "error")):
+                self._invalidate_start(self.state.phase)
             self._observe_start()
             left_lobby = self.state.phase not in SHARE_PHASES
         self._flush_start_records()
@@ -4193,6 +4242,11 @@ class Engine:
 
     def _finish_match(self, match: RealMatch, failure: str | None) -> None:
         """Toute sortie passe ici : arrêt d'abord, puis état final, puis fermeture du journal."""
+        with self.lock:
+            self._invalidate_start("error" if failure else (
+                "over" if match.result is not None else "cancel"
+            ))
+        self._flush_start_records(wait=True)
         self._close_share()
         match.enter_phase("stopping")
         match.end_notice(self._stop.wait)
@@ -4239,8 +4293,8 @@ class Engine:
         return False
 
     def _cancel_state(self) -> None:
-        self._close_share()
         with self.lock:
+            self._invalidate_start("cancel")
             self.state.phase = "idle"
             self.state.servers = {"A": "down", "B": "down"}
             self.state.players = {"A": None, "B": None}
@@ -4252,6 +4306,8 @@ class Engine:
                     step["detail"] = "annulé"
             self.state.set_step("lobby", "pending", "annulé")
             self.state.log("duel annulé", "warn")
+        self._flush_start_records()
+        self._close_share()
 
     def _sleep(self, seconds: float) -> bool:
         end = self._clock() + seconds
@@ -4370,7 +4426,9 @@ class Engine:
                     self.state.threats_per_min = round(random.uniform(1.5, 6.5), 1)
         with self.lock:
             self.state.phase = "over"
+            self._invalidate_start("over")
             a, b = self.state.score["A"], self.state.score["B"]
             verdict = "égalité" if a == b else ("victoire A" if a > b else "victoire B")
             self.state.log(f"match terminé — A {a} / B {b} ({verdict}, simulé)")
             self.state.event(f"fin du match — {verdict}")
+        self._flush_start_records()
