@@ -59,6 +59,15 @@ au minimum :
 - écrire `docs/campaigns/phase4/steps/P12-report.md` : ce qui existait déjà, ce qui manquait, et quels
   tests couvrent désormais chaque critère.
 
+## Constats de la revue de la tentative 3, à satisfaire
+
+`docs/campaigns/phase4/steps/P12-review-attempt3.md` liste les cinq constats rendus sur le BUILD
+précédent, dont un bloquant : la nouvelle garde de départ cassait des tests existants et le rapport de
+l'étape se disait incomplet. Deux autres portent sur des règles du dépôt qu'il ne faut pas casser :
+le journal ne s'écrit **jamais** sous le verrou d'état (un fsync y bloquerait `/api/state`), et les
+atomes lus en retard ne doivent pas atterrir dans le journal d'avant-match ni en changer l'ordre.
+Lis-les avant d'écrire, ils sont la liste de ce que cette étape doit régler.
+
 ## Risques identifiés
 
 Broad removal of drift helpers causes unrelated forfeits; countdown order can use stale presence; changing command sequence numbers must remain consistent with replay, not be papered over by weakened assertions.

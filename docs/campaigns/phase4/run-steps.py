@@ -21,7 +21,7 @@ PY = os.path.join(ROOT, ".venv/bin/python")
 DEV = ("codex exec --dangerously-bypass-approvals-and-sandbox "
        "--sandbox danger-full-access --skip-git-repo-check")
 REVIEW = ("python3 /home/chpo/claude-tmux-wrapper/claude-tmux.py "
-          "--timeout 900 --hard-timeout 2400")
+          "--timeout 1800 --hard-timeout 3600")
 LOG = os.path.join(CAMP, "campaign.log")
 
 
