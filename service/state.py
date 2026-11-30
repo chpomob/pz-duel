@@ -98,10 +98,43 @@ class StartView:
     pending_decision: dict | None = None
     degraded: bool = False
     degraded_causes: list = field(default_factory=list)
+    lobby_id: str | None = None
+    go_poll_s: float = 1
+    go_request_timeout_s: float = 5
+
+    def effective_ready(self, side: str) -> bool:
+        return self.explicit_ready[side] or (
+            self.implicit_ready[side] and self.connected[side]
+        )
+
+    def start_eligible(self) -> bool:
+        """Condition du coordinateur ; contrat et sondes restent à vérifier par le match."""
+        return bool(
+            self.go and self.phase in ("arrival", "complete")
+            and not self.timeout_latched and self.pending_decision is None
+            and all(self.connected.values())
+            and all(self.effective_ready(side) for side in ("A", "B"))
+        )
 
     def to_dict(self) -> dict:
         # Seulement les champs déclarés de la vue, détachés de l'état mutable du moteur.
-        return asdict(self)
+        public = asdict(self)
+        public["implicit_ready"] = {
+            side: self.implicit_ready[side] and self.connected[side] for side in ("A", "B")
+        }
+        public["start_eligible"] = self.start_eligible()
+        return public
+
+    def for_side(self, side: str, *, launch_authorized: bool) -> dict:
+        """Statut d'un invité : aucun accès à `config`, `invite` ni aux secrets du moteur."""
+        public = self.to_dict()
+        for key in ("explicit_ready", "implicit_ready", "connected"):
+            public[key] = public[key][side]
+        public["side"] = side
+        public["launch_authorized"] = launch_authorized
+        if not launch_authorized:
+            public["go"] = None
+        return public
 
 
 @dataclass

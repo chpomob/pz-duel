@@ -102,7 +102,7 @@ from .snapshots import (
     SnapshotStore,
     prepare_worlds,
 )
-from .state import MatchState
+from .state import MatchState, StartView
 from .transport import Anomaly, CommandChannel, OutReader, PollResult
 from .verdict import (
     APPLIED,
@@ -2427,12 +2427,22 @@ class Engine:
             else server_factory
         )
         self.lock = threading.RLock()
+        # Sérialise les soumissions et leurs lignes sans bloquer les lectures d'état
+        # pendant le fsync ; toujours pris avant `self.lock`.
+        self._ready_lock = threading.Lock()
         # Tenu par toute mesure et toute écriture du premier lancement, sans `self.lock` : deux
         # préflights simultanés se verraient l'un l'autre comme un port occupé, et celui d'un
         # `start` attend ici qu'une installation ait fini, comme `shutdown`.
         self._setup_lock = threading.Lock()
         self._setup_result: PreflightResult | None = None
-        self.state = MatchState(mode=mode)
+        self.state = MatchState(mode=mode, start=StartView(
+            go_poll_s=self.go_timing["go_poll_s"],
+            go_request_timeout_s=self.go_timing["go_request_timeout_s"],
+        ))
+        self._readiness_deadline: float | None = None
+        self._arrival_deadline: float | None = None
+        self._start_wall_origin = 0.0
+        self._start_mono_origin = 0.0
         self.state.reset_steps()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -2516,6 +2526,7 @@ class Engine:
     # -- lecture ---------------------------------------------------------
     def snapshot(self) -> dict:
         with self.lock:
+            self._project_start()
             state = self.state.to_dict()
             # L'invitation survit au lobby, pas l'annonce (AC60).
             if state["phase"] != "lobby":
@@ -2539,6 +2550,111 @@ class Engine:
                 "ports_open": self._ports_held(),
             }
             return state
+
+    # -- préparation et go commun (sous le verrou du moteur) --------------
+    def _open_start(self) -> None:
+        """Ouvre l'intervalle à l'entrée du lobby jouable, jamais au préflight.
+
+        L'identité publique du lobby sert à refuser un résultat devenu ancien ; elle
+        ne remplace pas l'autorisation d'invitation, à vérifier par l'appelant réseau.
+        """
+        self._start_mono_origin = self._monotonic()
+        self._start_wall_origin = self._clock()
+        self._readiness_deadline = self._start_mono_origin + self.go_timing["go_timeout_s"]
+        self._arrival_deadline = None
+        self.state.start = StartView(
+            phase="readiness", lobby_id=uuid.uuid4().hex,
+            go_poll_s=self.go_timing["go_poll_s"],
+            go_request_timeout_s=self.go_timing["go_request_timeout_s"],
+        )
+        self._project_start()
+
+    def _project_start(self) -> None:
+        """Actualise uniquement la projection ; aucune décision ni écriture de journal."""
+        start = self.state.start
+        if start.phase not in ("readiness", "arrival", "complete"):
+            return
+        start.connected = {side: bool(self.state.players.get(side)) for side in SIDES}
+        if start.go is not None and start.phase != "complete":
+            start.phase = "complete" if all(start.connected.values()) else "arrival"
+        deadline = self._arrival_deadline if start.go is not None else self._readiness_deadline
+        if start.phase == "complete" or deadline is None:
+            start.deadline = start.remaining_s = None
+        else:
+            # Le repère UTC est figé à l'ouverture ; un saut mural ne change aucun délai.
+            start.deadline = self._start_wall_origin + deadline - self._start_mono_origin
+            start.remaining_s = max(0.0, deadline - self._monotonic())
+
+    def _require_start_lobby(self, side: str, lobby_id: str) -> None:
+        if not isinstance(side, str) or side not in SIDES:
+            raise ActionRefused("invalid start side")
+        if (
+            self._closing or self._stop.is_set() or self.state.phase != "lobby"
+            or not isinstance(lobby_id, str) or not lobby_id
+            or lobby_id != self.state.start.lobby_id
+            or self.state.start.phase not in ("readiness", "arrival", "complete")
+        ):
+            raise ActionRefused("start lobby unavailable")
+
+    def _start_record(self, transition: str) -> dict:
+        """Fige sous `self.lock` les données sans secrets à journaliser après sa sortie."""
+        data = {"start": transition, "lobby_id": self.state.start.lobby_id}
+        if transition == "go":
+            data["go"] = self.state.start.go
+        return data
+
+    def _maybe_issue_go(self) -> bool:
+        start = self.state.start
+        if (
+            start.go is None and start.phase == "readiness"
+            and not start.timeout_latched and start.pending_decision is None
+            and all(start.effective_ready(side) for side in SIDES)
+        ):
+            start.go = uuid.uuid4().hex
+            start.phase = "arrival"
+            self._arrival_deadline = self._monotonic() + self.go_timing["go_timeout_s"]
+            self._project_start()
+            return True
+        return False
+
+    def submit_ready(self, side: str, lobby_id: str) -> dict:
+        """Préparation explicite idempotente du camp déjà autorisé par l'appelant.
+
+        Ni présence ni processus ne valent préparation. Mutation et éventuel go sont
+        atomiques sous `self.lock`. Les lignes figées s'écrivent ensuite hors de ce
+        verrou ; `_ready_lock` conserve leur ordre entre soumissions concurrentes.
+        """
+        with self._ready_lock:
+            records = []
+            with self.lock:
+                self._require_start_lobby(side, lobby_id)
+                self._project_start()
+                match = self._match
+                if not self.state.start.explicit_ready[side]:
+                    self.state.start.explicit_ready[side] = True
+                    records.append((self._start_record("ready"), side))
+                if self._maybe_issue_go():
+                    records.append((self._start_record("go"), None))
+                status = self._side_start_status(side)
+            if match is not None:
+                for data, record_side in records:
+                    match._record_state(data, record_side)
+            return status
+
+    def start_status(self, side: str, lobby_id: str) -> dict:
+        """Projection réutilisable par le partage, après son contrôle d'invitation."""
+        with self.lock:
+            self._require_start_lobby(side, lobby_id)
+            self._project_start()
+            return self._side_start_status(side)
+
+    def _side_start_status(self, side: str) -> dict:
+        start = self.state.start
+        authorized = bool(
+            start.go and start.phase == "arrival"
+            and not start.timeout_latched and start.pending_decision is None
+        )
+        return start.for_side(side, launch_authorized=authorized)
 
     # -- arrêt sur inactivité (P9F4) -----------------------------------------
     def heartbeat(self) -> None:
@@ -3633,7 +3749,10 @@ class Engine:
         cfg["password"] = password or gen_player_password()
         cfg["host_password"] = host_password or gen_player_password()
         cfg["host_address"] = f"{CLIENT_HOST}:{self.runtime['ports'][HOST_SIDE]['game']}"
-        self.state = MatchState(mode=self.mode, config=cfg)
+        self.state = MatchState(mode=self.mode, config=cfg, start=StartView(
+            go_poll_s=self.go_timing["go_poll_s"],
+            go_request_timeout_s=self.go_timing["go_request_timeout_s"],
+        ))
         self._table = table
         self.state.reset_steps()
         # Dès ici et non dans le fil : un second `start` ne doit pas passer entre les deux.
@@ -3808,7 +3927,10 @@ class Engine:
 
     def _change_state(self, change: Callable[[MatchState], None]) -> None:
         with self.lock:
+            previous_phase = self.state.phase
             change(self.state)
+            if previous_phase != "lobby" and self.state.phase == "lobby":
+                self._open_start()
             left_lobby = self.state.phase not in SHARE_PHASES
         if left_lobby:
             self._close_share()
@@ -3967,6 +4089,7 @@ class Engine:
             self.state.phase = "lobby"
             self.state.set_step("lobby", "running", "en attente de l'adversaire")
             self._open_invite(None)
+            self._open_start()
             self.state.log("lobby ouvert, invitation prête (simulé)")
         # l'hôte rejoint son propre serveur
         if not self._sleep(1.2):
