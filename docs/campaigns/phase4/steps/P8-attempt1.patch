@@ -1,0 +1,779 @@
+diff --git a/service/guest_launcher.py b/service/guest_launcher.py
+index 948eab5..e7928e5 100644
+--- a/service/guest_launcher.py
++++ b/service/guest_launcher.py
+@@ -122,6 +122,8 @@ $ErrorActionPreference = 'Stop'
+ $ClientName = 'ProjectZomboid64.exe'
+ $ModId = 'duelcore'
+ $Damaged = 'This launcher file is damaged. Ask the host for a new one.'
++$BadStart = 'The readiness service could not be reached or returned an invalid response. Reopen this file to retry; if it persists, contact the host.'
++$NewInvitation = 'This invitation is no longer valid. Ask the host for the new file and optional code.'
+ $CodeChars = 16
+ $StartSeconds = 30
+ $SettleSeconds = 5
+@@ -219,6 +221,186 @@ function Read-Join([string[]]$Lines, [int]$Data) {
+     $join
+ }
+ 
++function Test-Number($Value) {
++    ($Value -is [int] -or $Value -is [long] -or $Value -is [double] -or $Value -is [decimal]) -and
++        -not [double]::IsNaN([double]$Value) -and -not [double]::IsInfinity([double]$Value)
++}
++
++# ConvertFrom-Json alone accepts ambiguous duplicate keys, and on some versions comments
++# and trailing commas. Check JSON tokens first, including escaped duplicate property names.
++function Read-StrictJson([string]$Raw) {
++    if (-not $Raw.Trim().StartsWith('{') -or -not $Raw.Trim().EndsWith('}')) { throw $BadStart }
++    $pattern = '"(?:[^"\\\x00-\x1f]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*"|true|false|null|-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?|[{}\[\],:]'
++    $tokens = [regex]::Matches($Raw, $pattern)
++    $stack = New-Object Collections.Stack
++    $position = 0
++    $previous = ''
++    for ($i = 0; $i -lt $tokens.Count; $i++) {
++        $match = $tokens[$i]
++        if ($Raw.Substring($position, $match.Index - $position) -match '\S') { throw $BadStart }
++        $position = $match.Index + $match.Length
++        $token = $match.Value
++        if ($token -eq '{') {
++            $stack.Push([Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase))
++        } elseif ($token -eq '[') {
++            $stack.Push($null)
++        } elseif ($token -eq '}' -or $token -eq ']') {
++            if ($previous -eq ',' -or $stack.Count -eq 0) { throw $BadStart }
++            [void]$stack.Pop()
++        } elseif ($token.StartsWith('"') -and $i + 1 -lt $tokens.Count -and $tokens[$i + 1].Value -eq ':') {
++            if ($stack.Count -eq 0 -or $null -eq $stack.Peek()) { throw $BadStart }
++            $key = (ConvertFrom-Json ('{"key":' + $token + '}')).key
++            if (-not $stack.Peek().Add($key)) { throw $BadStart }
++        }
++        $previous = $token
++    }
++    if ($stack.Count -ne 0 -or $Raw.Substring($position) -match '\S') { throw $BadStart }
++    $value = ConvertFrom-Json $Raw
++    if ($null -eq $value -or $value -isnot [pscustomobject]) { throw $BadStart }
++    $value
++}
++
++function Read-Context([string[]]$Lines, [int]$Data) {
++    try {
++        $encoded = $Lines[$Data + 2].Split(' ')[1]
++        $context = Read-StrictJson ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($encoded)))
++        $keys = @('side', 'lobby_id', 'token', 'ready_url', 'status_url', 'go_timeout_s', 'go_poll_s', 'go_request_timeout_s')
++        if (@($context.PSObject.Properties).Count -ne $keys.Count) { throw $Damaged }
++        foreach ($key in $keys) {
++            if ($context.PSObject.Properties.Name -cnotcontains $key) { throw $Damaged }
++        }
++        if ($context.side -isnot [string] -or $context.side -cnotin @('A', 'B')) { throw $Damaged }
++        foreach ($key in @('lobby_id', 'token')) {
++            if ($context.$key -isnot [string] -or $context.$key -cnotmatch '^[0-9a-f]{32}$') { throw $Damaged }
++        }
++        foreach ($key in @('go_timeout_s', 'go_poll_s', 'go_request_timeout_s')) {
++            if (-not (Test-Number $context.$key) -or $context.$key -le 0) { throw $Damaged }
++        }
++        $origin = $null
++        foreach ($key in @('ready_url', 'status_url')) {
++            if ($context.$key -isnot [string]) { throw $Damaged }
++            $url = [uri]$context.$key
++            $route = if ($key -eq 'ready_url') { 'ready' } else { 'start' }
++            if (-not $url.IsAbsoluteUri -or $url.Scheme -cne 'http' -or $url.UserInfo -or
++                $url.Query -or $url.Fragment -or $url.AbsolutePath -cne ('/' + $context.token + '/' + $route)) {
++                throw $Damaged
++            }
++            if ($origin -and $url.Authority -cne $origin) { throw $Damaged }
++            $origin = $url.Authority
++        }
++        $context
++    } catch {
++        throw $Damaged
++    }
++}
++
++function Read-StartResponse($Context, [string]$Method) {
++    $handler = $null
++    $http = $null
++    $request = $null
++    $response = $null
++    try {
++        $handler = New-Object Net.Http.HttpClientHandler
++        $handler.AllowAutoRedirect = $false
++        $handler.UseProxy = $false
++        $http = New-Object Net.Http.HttpClient($handler)
++        $http.Timeout = [TimeSpan]::FromSeconds($Context.go_request_timeout_s)
++        $url = if ($Method -eq 'POST') { $Context.ready_url } else { $Context.status_url }
++        $request = New-Object Net.Http.HttpRequestMessage([Net.Http.HttpMethod]::new($Method), $url)
++        if ($Method -eq 'POST') {
++            $body = @{side = $Context.side; lobby_id = $Context.lobby_id} | ConvertTo-Json -Compress
++            $request.Content = New-Object Net.Http.StringContent($body, [Text.Encoding]::UTF8, 'application/json')
++        }
++        # ResponseContentRead (the default) keeps the body within this same request timeout.
++        $pending = $http.SendAsync($request)
++        if (-not $pending.Wait($http.Timeout)) { throw $BadStart }
++        $response = $pending.GetAwaiter().GetResult()
++        if ([int]$response.StatusCode -in @(403, 404, 410)) { throw $NewInvitation }
++        if ([int]$response.StatusCode -ne 200 -or $response.Content.Headers.ContentType.MediaType -cne 'application/json') {
++            throw $BadStart
++        }
++        Read-StrictJson ($response.Content.ReadAsStringAsync().GetAwaiter().GetResult())
++    } catch {
++        if ($_.Exception.Message -eq $NewInvitation) { throw $NewInvitation }
++        throw $BadStart
++    } finally {
++        if ($null -ne $response) { $response.Dispose() }
++        if ($null -ne $request) { $request.Dispose() }
++        if ($null -ne $http) { $http.Dispose() }
++        if ($null -ne $handler) { $handler.Dispose() }
++    }
++}
++
++function Assert-StartReason($Reason, [bool]$Pending) {
++    if ($Reason -isnot [pscustomobject] -or $Reason.cause -isnot [string]) { throw $BadStart }
++    if ($Reason.cause -ceq 'legacy_bypass') {
++        if (@($Reason.PSObject.Properties).Count -ne 2 -or $Reason.side -isnot [string] -or
++            $Reason.side -cnotin @('A', 'B')) { throw $BadStart }
++    } else {
++        $expected = if ($Pending) { 'timeout' } else { 'timeout_continuation' }
++        if ($Reason.cause -cne $expected -or @($Reason.PSObject.Properties).Count -ne 3 -or
++            $Reason.phase -isnot [string] -or $Reason.phase -cnotin @('readiness', 'arrival') -or
++            $Reason.missing -isnot [array]) { throw $BadStart }
++        foreach ($side in $Reason.missing) {
++            if ($side -isnot [string] -or $side -cnotin @('A', 'B')) { throw $BadStart }
++        }
++    }
++}
++
++function Assert-StartStatus($Status, $Context) {
++    # Check the service's UTC marker as data only; never compare it with a local clock.
++    $endKey = 'dead' + 'line'
++    $keys = @('side', 'lobby_id', 'phase', 'explicit_ready', 'implicit_ready', 'connected', 'go',
++        $endKey, 'remaining_s', 'timeout_latched', 'timeout_missing', 'pending_decision', 'degraded',
++        'degraded_causes', 'start_eligible', 'go_poll_s', 'go_request_timeout_s', 'launch_authorized')
++    if (@($Status.PSObject.Properties).Count -ne $keys.Count) { throw $BadStart }
++    foreach ($key in $keys) {
++        if ($Status.PSObject.Properties.Name -cnotcontains $key) { throw $BadStart }
++    }
++    foreach ($key in @('side', 'lobby_id', 'phase')) {
++        if ($Status.$key -isnot [string]) { throw $BadStart }
++    }
++    if ($Status.side -cne $Context.side -or $Status.lobby_id -cne $Context.lobby_id -or
++        $Status.phase -ceq 'terminated') { throw $NewInvitation }
++    foreach ($key in @('explicit_ready', 'implicit_ready', 'connected', 'timeout_latched',
++                       'degraded', 'start_eligible', 'launch_authorized')) {
++        if ($Status.$key -isnot [bool]) { throw $BadStart }
++    }
++    foreach ($key in @($endKey, 'remaining_s', 'go_poll_s', 'go_request_timeout_s')) {
++        if (-not (Test-Number $Status.$key) -or $Status.$key -lt 0) { throw $BadStart }
++    }
++    if ($Status.go_poll_s -le 0 -or $Status.go_request_timeout_s -le 0 -or
++        $Status.phase -cnotin @('readiness', 'arrival') -or -not $Status.explicit_ready -or
++        $Status.timeout_missing -isnot [array] -or $Status.degraded_causes -isnot [array] -or
++        ($null -ne $Status.pending_decision -and $Status.pending_decision -isnot [pscustomobject])) { throw $BadStart }
++    foreach ($side in $Status.timeout_missing) {
++        if ($side -isnot [string] -or $side -cnotin @('A', 'B')) { throw $BadStart }
++    }
++    foreach ($reason in $Status.degraded_causes) { Assert-StartReason $reason $false }
++    if ($null -ne $Status.pending_decision) { Assert-StartReason $Status.pending_decision $true }
++    if ($Status.launch_authorized) {
++        if ($Status.phase -cne 'arrival' -or $Status.go -isnot [string] -or
++            $Status.go -cnotmatch '^[0-9a-f]{32}$' -or $Status.timeout_latched -or
++            $null -ne $Status.pending_decision -or $Status.remaining_s -le 0) { throw $BadStart }
++    } elseif ($null -ne $Status.go) { throw $BadStart }
++}
++
++function Wait-Go($Context) {
++    Add-Type -AssemblyName System.Net.Http
++    $status = Read-StartResponse $Context 'POST'
++    while ($true) {
++        Assert-StartStatus $status $Context
++        if ($status.timeout_latched) {
++            throw 'The service wait timed out. Contact the host, then reopen this file after the host continues.'
++        }
++        if ($status.launch_authorized) { return }
++        if ($status.remaining_s -le 0) { throw $BadStart }
++        Write-Host (('{0} seconds remaining (service). Waiting for the host...' -f $status.remaining_s))
++        Start-Sleep -Milliseconds ([Math]::Ceiling($Context.go_poll_s * 1000))
++        $status = Read-StartResponse $Context 'GET'
++    }
++}
++
+ function Write-Mod([string[]]$Lines, [int]$Data, [string]$Root) {
+     $entries = New-Object Collections.ArrayList
+     $entry = $null
+@@ -325,6 +507,7 @@ $code = 1
+ try {
+     $data = [Array]::IndexOf($Lines, '::PZDUEL-DATA')
+     $join = Read-Join $Lines $data
++    $context = Read-Context $Lines $data
+     $client = Find-Client
+     if (-not $client) { $client = Read-Client }
+     if (-not $env:USERPROFILE) { throw 'USERPROFILE is not set.' }
+@@ -344,6 +527,7 @@ try {
+     $waited = $false
+     try {
+         Move-Item -LiteralPath $staged -Destination $target
++        Wait-Go $context
+         Write-Host 'Starting Project Zomboid...'
+         $before = Get-ClientIds
+         Start-Client $client $join
+diff --git a/tests/doubles/launcher_check.py b/tests/doubles/launcher_check.py
+index 7e59f6b..ac3e4e5 100644
+--- a/tests/doubles/launcher_check.py
++++ b/tests/doubles/launcher_check.py
+@@ -6,11 +6,18 @@ Python du contrôle ne prouverait que lui-même.
+ 
+ from __future__ import annotations
+ 
++import base64
++import json
+ import os
+ import re
+ import shutil
+ import subprocess
++import threading
++import time
++from dataclasses import dataclass
++from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+ from pathlib import Path
++from urllib.parse import urlsplit
+ 
+ import pytest
+ 
+@@ -19,13 +26,175 @@ COMMAND = re.compile(rb'-Command "(.*)"\r\n')
+ RUN_TIMEOUT_S = 60
+ 
+ 
++@dataclass
++class DelayedBody:
++    value: object
++
++
++def observable_client(folder, windows_binary=None):
++    """A real executable: append one argument line per launch, remain visible for settling."""
++    game = folder / "no-steam" / "Steam" / "steamapps" / "common" / "ProjectZomboid"
++    game.mkdir(parents=True, exist_ok=True)
++    client = game / "ProjectZomboid64.exe"
++    args = folder / "launches.txt"
++    if os.name == "nt":
++        from doubles.fake_server import plan_windows_client
++
++        shutil.copyfile(windows_binary, client)
++        plan_windows_client(client, args, stay_ms=8000)
++    else:
++        client.write_text(f'#!/bin/sh\necho "$@" >> "{args}"\nsleep 8\n', encoding="utf-8")
++        client.chmod(0o755)
++    return args
++
++
++def compile_observable_client(folder):
++    from doubles.fake_server import CLIENT_SOURCE, CSC, compile_timeout_s
++
++    source = folder / "observable.cs"
++    target = folder / "observable.exe"
++    source.write_text(CLIENT_SOURCE.replace("File.WriteAllText", "File.AppendAllText"))
++    subprocess.run([str(Path(os.environ["WINDIR"]) / CSC), "/nologo",
++                    f"/out:{target}", str(source)], capture_output=True, check=True,
++                   timeout=compile_timeout_s())
++    return target
++
++
++def start_status(**changes):
++    """Independent wire double, including the fields that confer launch authority."""
++    return {
++        "side": "B", "lobby_id": "a" * 32, "phase": "arrival",
++        "explicit_ready": True, "implicit_ready": False, "connected": False,
++        "go": "c" * 32, "deadline": 1000, "remaining_s": 90,
++        "timeout_latched": False, "timeout_missing": [], "pending_decision": None,
++        "degraded": False, "degraded_causes": [], "start_eligible": False,
++        "go_poll_s": 0.25, "go_request_timeout_s": 2,
++        "launch_authorized": True, **changes,
++    }
++
++
++class StartService:
++    """Loopback only. Replies can be JSON, raw bytes, (HTTP status, body), or callbacks.
++
++    Only inert URL data is routed to this listener; the generated script, its hash check,
++    installation, requests, schema validation, sleeps and game launch remain under test.
++    No subprocess request can escape Python's socket guard through a production URL.
++    """
++
++    def __init__(self, *, side="B", lobby_id="a" * 32, token="b" * 32):
++        self.posts = []
++        self.gets = []
++        self.calls = []
++        self.errors = []
++        self.default = start_status(side=side, lobby_id=lobby_id)
++        self.ready = False
++        owner = self
++
++        class Handler(BaseHTTPRequestHandler):
++            def log_message(self, *args):
++                pass
++
++            def do_POST(self):
++                self.respond(owner.posts)
++
++            def do_GET(self):
++                self.respond(owner.gets)
++
++            def respond(self, queue):
++                body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
++                owner.calls.append((self.command, self.path, body, time.monotonic()))
++                try:
++                    route = "ready" if self.command == "POST" else "start"
++                    assert self.path == "/" + token + "/" + route
++                    if self.command == "POST":
++                        assert json.loads(body) == {"side": side, "lobby_id": lobby_id}
++                        assert self.headers.get_content_type() == "application/json"
++                        owner.ready = True
++                    reply = queue.pop(0) if queue else owner.default
++                    if callable(reply):
++                        reply = reply()
++                    parts = reply if isinstance(reply, tuple) else (200, reply)
++                    code, payload = parts[:2]
++                    delayed = isinstance(payload, DelayedBody)
++                    if delayed:
++                        payload = payload.value
++                    raw = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
++                    self.send_response(code)
++                    self.send_header("Content-Type", "application/json")
++                    self.send_header("Content-Length", str(len(raw)))
++                    for key, value in (parts[2] if len(parts) == 3 else {}).items():
++                        self.send_header(key, value)
++                    self.end_headers()
++                    if delayed:
++                        time.sleep(8)
++                    self.wfile.write(raw)
++                except (BrokenPipeError, ConnectionResetError):
++                    pass  # A request deadline deliberately closes the peer.
++                except Exception as exc:
++                    owner.errors.append(exc)
++
++        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
++        self.thread = threading.Thread(target=self.server.serve_forever,
++                                       kwargs={"poll_interval": 0.01}, daemon=True)
++
++    @property
++    def origin(self):
++        return f"http://127.0.0.1:{self.server.server_port}"
++
++    def __enter__(self):
++        self.thread.start()
++        return self
++
++    def __exit__(self, *args):
++        self.server.shutdown()
++        self.server.server_close()
++        self.thread.join(timeout=5)
++        assert not self.thread.is_alive()
++        assert not self.errors, self.errors
++
++    def launcher(self, launcher):
++        """Retain JOIN and all code; substitute only the test listener's origin in WAIT."""
++        lines = launcher.split(b"\r\n")
++        for i, line in enumerate(lines):
++            if not line.startswith(b"::PZDUEL-WAIT "):
++                continue
++            if len(line.split(b" ")) != 2:
++                continue  # Preserve corrupt marker fields for the script's own refusal.
++            try:
++                context = json.loads(base64.b64decode(line.split(b" ")[1], validate=True))
++            except (ValueError, IndexError):
++                continue  # Deliberately damaged fixture: let PowerShell refuse it.
++            for key in ("ready_url", "status_url"):
++                if key in context and isinstance(context[key], str):
++                    context[key] = self.origin + urlsplit(context[key]).path
++            lines[i] = b"::PZDUEL-WAIT " + base64.b64encode(json.dumps(context).encode())
++        return b"\r\n".join(lines)
++
++
+ def run_embedded_check(
+-    launcher: bytes, typed: str, folder: Path
++    launcher: bytes, typed: str, folder: Path, *, service=None, wall_offset_s=0
+ ) -> subprocess.CompletedProcess[bytes]:
+     """Lance le `.bat` comme `cmd` le ferait après `set /p`, sur un poste sans le jeu."""
+-    pwsh = shutil.which("pwsh")
++    pwsh = shutil.which("powershell.exe" if os.name == "nt" else "pwsh")
+     if pwsh is None:
+         pytest.skip("pwsh absent : le contrôle embarqué n'a pas tourné")
++    if os.name == "nt":
++        from service.preflight import steam_from_registry
++
++        assert not steam_from_registry(), "Real Steam present: refusing to risk a real game launch"
++    # Existing installation tests also need a real go, never an external readiness request.
++    if service is None:
++        with StartService() as local:
++            return run_embedded_check(launcher, typed, folder, service=local,
++                                      wall_offset_s=wall_offset_s)
++    from service.guest_launcher import launcher_code
++
++    routed = service.launcher(launcher)
++    if "".join(typed.split()).lower() == launcher_code(launcher):
++        code = launcher_code(routed)
++        characters = iter(code.upper() if typed == typed.upper() else code)
++        typed = "".join(char if char.isspace() else next(characters) for char in typed)
++    launcher = routed
+     bat = folder / "pz-duel-join.bat"
+     bat.write_bytes(launcher)
+     profile = folder / "profile"
+@@ -38,6 +207,11 @@ def run_embedded_check(
+         "ProgramFiles(x86)": str(folder / "no-steam"),
+     }
+     command = COMMAND.search(launcher).group(1).decode("ascii")
++    # Get-Date offsets exercise guest-clock independence without changing the machine clock.
++    # This does not replace any waiting, validation or HTTP function in the generated script.
++    if wall_offset_s:
++        command = (f"function Get-Date {{ ([DateTime]::Now).AddSeconds({wall_offset_s}) }};"
++                   + command)
+     return subprocess.run(
+         [pwsh, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", command],
+         stdin=subprocess.DEVNULL,
+diff --git a/tests/test_guest_launcher.py b/tests/test_guest_launcher.py
+index af0bad7..7803a0e 100644
+--- a/tests/test_guest_launcher.py
++++ b/tests/test_guest_launcher.py
+@@ -17,7 +17,10 @@ from urllib.parse import urlsplit
+ import pytest
+ 
+ from doubles.fake_server import compile_windows_client, plan_windows_client
+-from doubles.launcher_check import CODE_REFUSED, run_embedded_check
++from doubles.launcher_check import (
++    CODE_REFUSED, DelayedBody, StartService, compile_observable_client, observable_client,
++    run_embedded_check, start_status,
++)
+ from doubles.waiting import WAIT_S
+ from service import guest_launcher
+ from service.guest_launcher import (
+@@ -966,8 +969,13 @@ if sys.platform == "win32":
+             answer: bytes = b"",
+             bat: Path | None = None,
+             typed: bytes | None = None,
++            _service=None,
+         ) -> subprocess.CompletedProcess[bytes]:
+             """Saisit le code du fichier lancé, sauf `typed` ; `b""` ne laisse rien à lire."""
++            if _service is None:
++                with StartService() as local:
++                    return self.run(launcher, answer, bat, typed, _service=local)
++            launcher = _service.launcher(launcher)
+             target = bat or self.bat
+             target.write_bytes(launcher)
+             typed = launcher_code(launcher).encode("ascii") if typed is None else typed
+@@ -1263,3 +1271,216 @@ if sys.platform == "win32":
+         assert time.monotonic() - started < RUN_TIMEOUT_S
+         assert b"launcher failed" in done.stdout
+         assert not guest.args_file.exists()
++
++
++# P8: execute the generated gate, including Windows PowerShell 5.1; no wait replacement.
++@pytest.fixture(scope="session")
++def observable_binary(tmp_path_factory):
++    if sys.platform == "win32":
++        return compile_observable_client(tmp_path_factory.mktemp("observable"))
++    return None
++
++
++@pytest.fixture
++def gate_guest(tmp_path, observable_binary):
++    args = observable_client(tmp_path, observable_binary)
++    with StartService() as service:
++        yield service, args
++
++
++def gate_launcher(port, check, **timing):
++    return build_launcher(ADDRESS, port, PASSWORD, MOD_SRC, check=check,
++                          invitation={**INVITATION, **timing})
++
++
++def execute_gate(launcher, folder, service, **options):
++    typed = launcher_code(launcher) if b"Test-Code" in launcher else ""
++    return run_embedded_check(launcher, typed, folder, service=service, **options)
++
++
++def launches(args):
++    return args.read_text(encoding="utf-8").splitlines() if args.exists() else []
++
++
++@pytest.mark.parametrize("check", [False, True], ids=["direct", "checked"])
++@pytest.mark.parametrize("offset", [-300, 0, 300])
++def test_p8_pending_uses_service_remaining_then_launches_once(
++    port, tmp_path, gate_guest, check, offset
++):
++    service, args = gate_guest
++
++    def pending(seconds):
++        def reply():
++            assert launches(args) == []
++            return start_status(phase="readiness", go=None, launch_authorized=False,
++                                remaining_s=seconds)
++        return reply
++
++    service.posts = [pending(90)]
++    service.gets = [pending(89), start_status()]
++    launcher = gate_launcher(port, check, go_timeout_s=12, go_poll_s=0.25,
++                             go_request_timeout_s=2)
++    done = execute_gate(launcher, tmp_path, service, wall_offset_s=offset)
++    assert done.returncode == 0, (done.stdout, done.stderr)
++    assert b"90 seconds remaining" in done.stdout
++    assert b"89 seconds remaining" in done.stdout
++    assert launches(args) == [f"-nosteam +connect {ADDRESS}:{port} +password {PASSWORD}"]
++    assert [call[0] for call in service.calls] == ["POST", "GET", "GET"]
++    intervals = [b[3] - a[3] for a, b in zip(service.calls, service.calls[1:])]
++    assert all(0.20 <= gap < 0.8 for gap in intervals), intervals
++
++
++BAD_STATUSES = [
++    b"not json", b"null", b"[]", b'{"launch_authorized":true}',
++    [start_status()], start_status(side=["B"]), start_status(lobby_id=["a" * 32]),
++    start_status(side="A"), start_status(lobby_id="d" * 32),
++    start_status(launch_authorized="true"), start_status(timeout_latched="false"),
++    start_status(explicit_ready=False), start_status(phase="readiness"),
++    start_status(phase="terminated"), start_status(timeout_latched=True),
++    start_status(phase="complete"), start_status(go=None), start_status(go=""),
++    start_status(launch_authorized=False),
++    start_status(go=42), start_status(go="not-a-go"),
++    start_status(remaining_s=-1), start_status(remaining_s=0),
++    start_status(remaining_s="90"), start_status(remaining_s=float("nan")),
++    start_status(deadline=None), start_status(go_poll_s=0),
++    start_status(degraded_causes=["broken"]), start_status(degraded_causes=[{"cause": None}]),
++    start_status(degraded_causes=[{"cause": "timeout_continuation", "missing": "B", "phase": "arrival"}]),
++    start_status(pending_decision={"cause": "legacy_bypass"}),
++    # Duplicate authority claims and permissive JSON extensions are not well-formed JSON.
++    json.dumps(start_status()).replace('"launch_authorized": true',
++                                      '"launch_authorized": false, "launch_authorized": true').encode(),
++    (json.dumps(start_status())[:-1] + ',}').encode(),
++    (403, {"ok": False, "error": "invitation_mismatch"}),
++    (410, {"ok": False, "error": "invitation_expired"}),
++    (503, {"ok": False, "error": "start_unavailable"}),
++    (408, {"ok": False, "error": "request_timeout"}),
++    (302, start_status(), {"Location": "/redirect"}),
++]
++
++
++@pytest.mark.parametrize("check", [False, True])
++@pytest.mark.parametrize("operation", ["ready", "status"])
++@pytest.mark.parametrize("reply", BAD_STATUSES)
++def test_p8_bad_response_never_launches(port, tmp_path, gate_guest, check, operation, reply):
++    service, args = gate_guest
++    if operation == "ready":
++        service.posts = [reply]
++    else:
++        service.posts = [start_status(phase="readiness", go=None, launch_authorized=False)]
++        service.gets = [reply]
++    mod, before = posix_guest_mod(tmp_path)
++    done = execute_gate(gate_launcher(port, check, go_poll_s=0.01), tmp_path, service)
++    assert done.returncode == 1, (done.stdout, done.stderr)
++    assert launches(args) == []
++    assert b"host" in done.stdout.lower()
++    assert b"new file" in done.stdout.lower() or b"reopen" in done.stdout.lower()
++    assert mod_fingerprint(mod) == before
++
++
++@pytest.mark.parametrize("check", [False, True])
++@pytest.mark.parametrize("operation", ["ready", "status"])
++@pytest.mark.parametrize("part", ["headers", "body"])
++def test_p8_each_request_has_the_configured_bound(port, tmp_path, gate_guest, check, operation, part):
++    service, args = gate_guest
++
++    def stalled():
++        if part == "body":
++            return DelayedBody(start_status())
++        time.sleep(8)
++        return start_status()
++
++    if operation == "ready":
++        service.posts = [stalled]
++    else:
++        service.posts = [start_status(phase="readiness", go=None, launch_authorized=False)]
++        service.gets = [stalled]
++    done = execute_gate(gate_launcher(port, check, go_poll_s=0.25,
++                                      go_request_timeout_s=2), tmp_path, service)
++    assert done.returncode == 1, (done.stdout, done.stderr)
++    # Measure from receipt, excluding interpreter startup on a loaded Windows runner.
++    assert 1.8 <= time.monotonic() - service.calls[-1][3] < 3.5
++    assert launches(args) == []
++    assert b"reopen" in done.stdout.lower() and b"host" in done.stdout.lower()
++
++
++@pytest.mark.parametrize("check", [False, True])
++@pytest.mark.parametrize("operation", ["ready", "status"])
++def test_p8_refused_connection_does_not_launch(port, tmp_path, gate_guest, check, operation):
++    service, args = gate_guest
++
++    def disconnect():
++        service.server.shutdown()
++        service.server.server_close()
++        return start_status(phase="readiness", go=None, launch_authorized=False)
++
++    if operation == "ready":
++        disconnect()
++    else:
++        service.posts = [disconnect]
++    done = execute_gate(gate_launcher(port, check), tmp_path, service)
++    assert done.returncode == 1, (done.stdout, done.stderr)
++    assert launches(args) == []
++    assert b"reopen" in done.stdout.lower() and b"host" in done.stdout.lower()
++
++
++@pytest.mark.parametrize("check", [False, True])
++@pytest.mark.parametrize("failure", ["payload", "installation", "missing-game"])
++def test_p8_local_failure_leaves_readiness_false(port, tmp_path, gate_guest, check, failure):
++    service, args = gate_guest
++    launcher = gate_launcher(port, check)
++    if failure == "payload":
++        launcher = alter_payload(launcher)
++    elif failure == "installation":
++        mods = tmp_path / "profile" / "Zomboid" / "mods"
++        mods.parent.mkdir(parents=True)
++        mods.write_text("a file blocks installation")
++    else:
++        next(tmp_path.rglob("ProjectZomboid64.exe")).unlink()
++    done = execute_gate(launcher, tmp_path, service)
++    assert done.returncode == 1, (done.stdout, done.stderr)
++    assert not service.ready and service.calls == []
++    assert launches(args) == []
++    assert b"ERROR:" in done.stdout
++
++
++def test_p8_wrong_optional_code_precedes_installation_readiness_and_launch(
++    port, tmp_path, gate_guest
++):
++    service, args = gate_guest
++    mod, before = posix_guest_mod(tmp_path)
++    done = run_embedded_check(gate_launcher(port, True), "0" * 16, tmp_path, service=service)
++    assert done.returncode == 1
++    assert CODE_REFUSED in done.stdout
++    assert not service.ready and service.calls == [] and launches(args) == []
++    assert mod_fingerprint(mod) == before and stages_of(tmp_path) == []
++
++
++@pytest.mark.parametrize("check", [False, True])
++def test_p8_timeout_reopen_and_continuation_then_stale_saved_file(
++    port, tmp_path, gate_guest, check
++):
++    service, args = gate_guest
++    launcher = gate_launcher(port, check, go_poll_s=0.01)
++    latched = start_status(phase="readiness", go=None, launch_authorized=False,
++                           remaining_s=0, timeout_latched=True,
++                           timeout_missing=["A"], pending_decision={"cause": "timeout", "phase": "readiness", "missing": ["A"]})
++    service.posts = [start_status(phase="readiness", go=None, launch_authorized=False)]
++    service.default = latched
++    for attempt in range(2):
++        done = execute_gate(launcher, tmp_path, service)
++        assert done.returncode == 1, (done.stdout, done.stderr)
++        assert service.ready and launches(args) == []
++        assert b"contact the host" in done.stdout.lower()
++        assert b"reopen this file" in done.stdout.lower()
++    service.default = start_status(degraded=True,
++                                   degraded_causes=[{"cause": "timeout_continuation", "phase": "readiness", "missing": ["A"]}])
++    done = execute_gate(launcher, tmp_path, service)
++    assert done.returncode == 0, (done.stdout, done.stderr)
++    assert launches(args) == [f"-nosteam +connect {ADDRESS}:{port} +password {PASSWORD}"]
++    assert [call[0] for call in service.calls].count("POST") == 3
++    # The saved current-lobby bytes become invalid on rematch, despite retained credentials.
++    service.default = (410, {"ok": False, "error": "invitation_expired"})
++    done = execute_gate(launcher, tmp_path, service)
++    assert done.returncode == 1
++    assert len(launches(args)) == 1
++    assert b"new file" in done.stdout.lower() and b"optional code" in done.stdout.lower()
+diff --git a/tests/test_phase4.py b/tests/test_phase4.py
+index 5d0f1fc..02cd3ed 100644
+--- a/tests/test_phase4.py
++++ b/tests/test_phase4.py
+@@ -17,6 +17,7 @@ from service.rules import TableError
+ from service.servers import Redactor
+ from service.state import MatchState
+ from test_rules import GO_DEFAULTS, GO_OVERRIDES, INVALID_GO_DURATIONS
++from test_guest_launcher import observable_binary  # noqa: F401
+ 
+ 
+ def initial_start() -> dict:
+@@ -1411,3 +1412,90 @@ def test_p5_delayed_mock_arrival_cannot_apply_to_new_lobby(coordinator, monkeypa
+         assert engine.state.start.to_dict() == fresh
+     assert engine.state.players == {"A": None, "B": None}
+     assert not engine._mock_launched
++
++
++# P8: the generated PowerShell consumes real coordinator responses over loopback.
++@pytest.mark.parametrize("coordinator", [("real", "host"), ("real", "referee")], indirect=True)
++@pytest.mark.parametrize("start_timing", [{}, GO_OVERRIDES], indirect=True)
++@pytest.mark.parametrize("check", [False, True])
++def test_p8_generated_gate_reopens_real_latch_and_rejects_rematch(
++    coordinator, start_timing, check, tmp_path, monkeypatch, observable_binary
++):
++    from doubles.launcher_check import StartService, observable_client, run_embedded_check
++    from service.guest_launcher import build_launcher, launcher_code
++    from service.preflight import MOD_SRC
++    from test_guest_launcher import ADDRESS, INVITATION, PASSWORD, launches
++
++    engine, wall, mono, path = coordinator
++    lobby = open_coordinator(engine)
++    engine._share_token = token = "b" * 32
++    args = observable_client(tmp_path, observable_binary)
++    budget = engine.go_timing["go_timeout_s"]
++    mono.now += 30 if not start_timing else 3
++    with StartService(lobby_id=lobby, token=token) as service:
++        def current():
++            operation = engine.submit_ready if service.calls[-1][0] == "POST" else engine.start_status
++            try:
++                return operation("B", lobby, invitation_token=token)
++            except ActionRefused:
++                return 410, {"ok": False, "error": "invitation_expired"}
++
++        def advance(seconds):
++            def reply():
++                assert launches(args) == []
++                mono.now += seconds
++                return current()
++            return reply
++
++        service.default = current
++        service.gets = [advance(1), advance(budget - (30 if not start_timing else 3) - 1)]
++        launcher = build_launcher(ADDRESS, 17271, PASSWORD, MOD_SRC, check=check,
++                                  invitation={**INVITATION, "lobby_id": lobby,
++                                              **engine.go_timing})
++
++        def run():
++            return run_embedded_check(launcher, launcher_code(launcher) if check else "",
++                                      tmp_path, service=service)
++
++        for attempt in range(2):
++            done = run()
++            assert done.returncode == 1, (done.stdout, done.stderr)
++            assert launches(args) == []
++            assert b"contact the host" in done.stdout.lower()
++            assert b"reopen this file" in done.stdout.lower()
++            assert engine.state.start.explicit_ready == {"A": False, "B": True}
++            assert engine.state.start.timeout_latched and engine.state.start.go is None
++            if attempt == 0:
++                remaining = 90 if not start_timing else 9
++                assert f"{remaining} seconds remaining".encode() in done.stdout
++                assert f"{remaining - 1} seconds remaining".encode() in done.stdout
++                saved = (tmp_path / "pz-duel-join.bat").read_bytes()
++            else:
++                assert (tmp_path / "pz-duel-join.bat").read_bytes() == saved
++        assert sum(r["data"]["start"] == "ready" for r in start_records(path)) == 1
++        engine.submit_ready("A", lobby)  # late explicit readiness cannot clear the timeout
++        assert engine.state.start.timeout_latched and engine.state.start.go is None
++        continued = engine.continue_start(lobby)
++        go = continued["go"]
++        assert continued["explicit_ready"] == {"A": True, "B": True}
++        assert continued["remaining_s"] == budget
++        assert any(c["cause"] == "timeout_continuation" for c in continued["degraded_causes"])
++        done = run()
++        assert done.returncode == 0, (done.stdout, done.stderr)
++        assert (tmp_path / "pz-duel-join.bat").read_bytes() == saved
++        assert launches(args) == [f"-nosteam +connect {ADDRESS}:17271 +password {PASSWORD}"]
++        assert engine.start_status("B", lobby)["go"] == go
++        assert sum(r["data"]["start"] == "go" for r in start_records(path)) == 1
++        mono.now += budget
++        done = run()
++        assert done.returncode == 1 and len(launches(args)) == 1
++        assert b"contact the host" in done.stdout.lower()
++        renewed = engine.continue_start(lobby)
++        assert renewed["go"] == go and renewed["remaining_s"] == budget
++        engine._match.enter_phase("over")
++        fresh = restart_coordinator(engine, monkeypatch, rematch=True)
++        assert fresh != lobby
++        done = run()
++        assert done.returncode == 1 and len(launches(args)) == 1
++        assert b"new file" in done.stdout.lower() and b"optional code" in done.stdout.lower()
++        assert engine.state.start.explicit_ready == {"A": False, "B": False}

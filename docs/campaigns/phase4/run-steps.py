@@ -66,7 +66,7 @@ def step(step_id, title):
     cmd = (f"/usr/bin/python3 {LOOP} --spec {spec} --workdir {ROOT} --feature phase4 "
            f'--dev-cmd "{DEV}" --review-cmd "{REVIEW}" '
            f'--test-cmd "{PY} -m pytest -q -p no:cacheprovider" '
-           f"--timeout 3600 --max-loops 3 --no-arbiter --out {out} "
+           f"--timeout 5400 --max-loops 3 --no-arbiter --out {out} "
            f"> {logfile} 2>&1")
     log(f"{step_id} — démarrage ({title})")
     r = run(cmd)

@@ -42,6 +42,18 @@ Fichiers autorisés (cette liste est la frontière de l'étape) :
 - Python **stdlib uniquement** : aucune dépendance nouvelle, `tests/test_stdlib_only.py` reste vert.
 - Aucun changement de sandbox, d'équilibrage, de packaging, de CI ni de publication Workshop.
 
+## Leçon de la tentative précédente (échec, 30/11/2026)
+
+Un premier passage a expiré en BUILD après 60 min. Le diff qu'il avait produit est conservé dans
+`docs/campaigns/phase4/steps/P8-attempt1.patch` : **base de lecture, pas à appliquer aveuglément** — il
+contient un test qui se bloque (`test_p8_bad_response_never_launches[reply11-ready-True]` attend une
+réponse « ready » sans borne). Donc :
+
+- **aucune attente non bornée** : chaque boucle d'attente (script généré comme double de test) a un
+  délai maximal et un message d'échec ; un double qui reçoit une réponse doit rendre la main ;
+- la suite complète doit passer en moins de 20 minutes ; si un test pend, c'est un défaut de l'étape ;
+- ne touche aucun fichier hors de la liste de périmètre ci-dessous.
+
 ## Risques identifiés
 
 The direct variant is derived from the checked template, so code-removal logic can inadvertently strip the wait; subprocess tests escape Python socket monkeypatches unless their actual requests are confined to loopback; installation success is not permission to launch.
