@@ -90,12 +90,10 @@ ships (`jre64\bin\java.exe`) and uses `StartServer64.bat` when that script is pr
    earlier would let it run alone. As soon as the guest is identified, it becomes `Open the game` and
    joins your own server; once both of you are in, it reads `Starting the duel…`: the duel starts by
    itself.
-   **Whoever arrives first waits frozen.** While a player is missing, PZ Duel holds both worlds
-   (`hold_time`): the player already in cannot move and the clock does not advance. As soon as both
-   players are identified, both worlds are released together (`release_time`), once, just before the
-   countdown, and the drift check starts from that release. If a side's game refuses the hold
-   (`no_hold_api`) or its mod cannot do it, the lobby says *Start not frozen* and the duel still
-   runs, without that lock.
+   **The first arrival's world keeps running.** The player already connected can move and remains
+   exposed to the game's dangers while waiting. Pausing empty servers (`PauseEmpty=true`) does not
+   protect a connected player. The countdown waits until both players are identified and the start
+   checks are complete.
 7. **Leave with `Quit`** in the page. If you just close the browser tab, PZ Duel closes by itself
    once nobody has looked at it for `idle_quit_s` (120 s by default, set in `service/runtime.json`;
    `0` turns it off): closing the tab is enough to start that countdown. It **never** happens during
@@ -176,8 +174,8 @@ inside each player's game, as **floating text above the character** — the one 
 experience gains. It shows in the middle of the action, without opening the chat. Each server has
 a single player: what is said there is read by that player only.
 
-- **While waiting for the opponent**: "waiting for your opponent. World frozen until then, as
-  expected", said again every 45 s.
+- **While waiting for the opponent**: "PZ Duel: waiting for your opponent. Your world is running.",
+  said again every 45 s.
 - **At the start**: the opponent, the length, and the basic rule when it is a simple one ("Duel
   against naylo: 25 min. 1 kill = 10 zombies on them.").
 - **When zombies are sent to you**: "naylo sends you 30 zombies! You 12 - 9. 18 min left".
@@ -235,8 +233,9 @@ In referee mode:
   on A is shown on its own line and leaves B's mappings in place;
 - **side A's server password goes into A's invitation.** In the default mode it is the host's own
   access and never leaves the machine; in referee mode it is a player's access, like B's;
-- the freeze is unchanged: both worlds stay frozen until **both** players are in, so neither guest
-  can play before the other.
+- the first guest's world keeps running while they wait for the other: they can move and remain
+  exposed to the game's dangers. The countdown waits for both players and the completion of the
+  start checks.
 
 ### Playing over the Internet
 

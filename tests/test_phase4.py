@@ -2060,3 +2060,81 @@ def test_p9_action_polling_and_continuation_journal_are_idempotent(local_host, t
     finally:
         engine._match = None
         match.close()
+
+
+# P11: the shipped client is a display/acknowledgement surface, including during waiting.
+
+
+def test_p11_client_executable_source_has_no_player_or_world_controls():
+    from doubles.mini_lua import _Parser
+    from test_phase3_p9f22 import CLIENT
+
+    def nodes(tree):
+        if isinstance(tree, (tuple, list)):
+            if isinstance(tree, tuple):
+                yield tree
+            for child in tree:
+                yield from nodes(child)
+
+    parsed = list(nodes(_Parser(CLIENT.read_text(encoding="utf-8")).block()))
+    # Inspect function bodies too: a renamed helper must not smuggle in game setters,
+    # movement callbacks, a timer, or a different channel. No player methods are needed.
+    assert not [node for node in parsed if node and node[0] == "method"]
+    invokes = [node[1] for node in parsed if node and node[0] == "invoke"]
+    assert set(invokes) <= {
+        ("name", "pcall"), ("name", "type"), ("name", "show"), ("name", "reply"),
+        ("name", "sendClientCommand"),
+        ("index", ("name", "HaloTextHelper"), ("const", "addText")),
+        ("index", ("index", ("name", "Events"), ("const", "OnServerCommand")),
+         ("const", "Add")),
+    }
+    strings = {
+        node[1] for node in parsed
+        if node and node[0] == "const" and isinstance(node[1], str)
+    }
+    names = {node[1] for node in parsed if node and node[0] == "name"}
+    for token in (
+        "hold", "hold_time", "release_time", "OnPlayerUpdate", "OnTick", "getTimestampMs",
+        "setInvulnerable", "setGodMod", "setZombiesDontAttack", "setInvisible",
+        "setIgnoreMovement", "setBlockMovement", "stopMoving", "getStats", "getBodyDamage",
+        "setHealth", "setOverallBodyHealth", "RestoreToFullHealth", "getGameTime",
+        "setTimeOfDay", "setMultiplier", "setTimeSpeedMultiplier", "setShowPausedMessage",
+    ):
+        assert token not in strings | names, token
+
+
+@pytest.mark.parametrize("lang", ["en", "fr"])
+def test_p11_truthful_waiting_traverses_server_client_and_acknowledgement(lang):
+    from service.announce import DEFAULTS, TEXTS, MatchAnnouncer
+    from service.protocol import dump_line
+    from test_match import FreezablePlayer
+    from test_phase3_p9f22 import HudServer, Screen, Wired
+
+    wired, server, screen = Wired(), HudServer(), Screen()
+    screen.player = FreezablePlayer("waiting")
+    server.online.append(screen.player)
+    wired.sender.on_caps("A", server.lines("caps")[0]["data"])
+    announcer = MatchAnnouncer(wired.sender, {**DEFAULTS, "lang": lang})
+    announcer.waiting(0, {"A": "waiting", "B": None})
+    [command] = wired.commands("A")
+    assert command["tone"] == "wait"
+    assert wired.commands("B") == [] and wired.chat.said == []
+    server.commands += dump_line(command)
+    server.paused_pass()
+    server.paused_pass()  # A repeated command is not relayed twice.
+    [(_, module, kind, args)] = server.relayed
+    screen.receive(text=args["text"], tone=args["tone"], seq=args["seq"], module=module, command=kind)
+    assert screen.shown == [(screen.player, TEXTS[lang]["waiting"], "[br/]", 200, 200, 200)]
+    [(_, _, _, reply)] = screen.replies
+    server.client_says(reply["seq"], reply["shown"])
+    [result] = server.results()
+    assert result == {"seq": command["seq"], "status": "applied", "announce": True}
+    wired.sender.on_result("A", result)
+    assert wired.sender.channels()["A"]["channel"] == "hud"
+    assert wired.sender.delivered and not wired.sender.pending()
+    assert list(screen.hooks.items) == ["OnServerCommand"]
+    assert screen.player.calls == []
+    assert not any((
+        screen.player.blocked, screen.player.shielded,
+        screen.player.invulnerable, screen.player.invisible,
+    ))

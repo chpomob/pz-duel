@@ -1022,7 +1022,7 @@ class RealMatch:
         self._poll_acks()
         refusal = None if self._reading_behind() else self._advance(now_ms)
         self._publish(now_ms)
-        self._announce(lambda announcer: announcer.waiting(now_ms, dict(self.players), []))
+        self._announce(lambda announcer: announcer.waiting(now_ms, dict(self.players)))
         if refusal is None:
             return None
         self._on_state(lambda state: state.set_step(refusal.step, STATUS_ERROR, refusal.message))

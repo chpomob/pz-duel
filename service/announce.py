@@ -94,8 +94,7 @@ LANGS = ("fr", "en")
 # sur la page et dans le journal du match, pas à l'écran.
 TEXTS: Mapping[str, Mapping[str, str]] = {
     "fr": {
-        "waiting_frozen": "PZ Duel : attente de ton adversaire. Monde fige d'ici la, c'est normal.",
-        "waiting": "PZ Duel : attente de ton adversaire. Depart des son arrivee.",
+        "waiting": "PZ Duel : attente de ton adversaire. Ton monde continue de tourner.",
         "start": "Duel contre {foe} : {minutes} min.",
         "start_rule": " 1 kill = {n} zombie{s} chez lui.",
         "wave": "{foe} t'envoie {n} zombie{s} ! Toi {mine} - {theirs}. Reste {left}.",
@@ -117,8 +116,7 @@ TEXTS: Mapping[str, Mapping[str, str]] = {
         "foe": "ton adversaire",
     },
     "en": {
-        "waiting_frozen": "PZ Duel: waiting for your opponent. World frozen until then, as expected.",
-        "waiting": "PZ Duel: waiting for your opponent. The duel starts when they join.",
+        "waiting": "PZ Duel: waiting for your opponent. Your world is running.",
         "start": "Duel against {foe}: {minutes} min.",
         "start_rule": " 1 kill = {n} zombie{s} on them.",
         "wave": "{foe} sends you {n} zombie{s}! You {mine} - {theirs}. {left} left.",
@@ -255,8 +253,8 @@ class MatchAnnouncer:
         self._marks_left: list[int] = []
         self._ended = False
 
-    def waiting(self, now_ms: int, players: Mapping[str, str | None], held: Sequence[str]) -> None:
-        """Au lobby : dit au joueur déjà là qu'il attend, et pourquoi il est figé."""
+    def waiting(self, now_ms: int, players: Mapping[str, str | None]) -> None:
+        """Au lobby : dit au joueur déjà là qu'il attend ; son monde continue de tourner."""
         for side in SIDES:
             if players.get(side) is None or players.get(_opponent(side)) is not None:
                 self._waiting_said_ms.pop(side, None)
@@ -267,8 +265,7 @@ class MatchAnnouncer:
             ):
                 continue
             self._waiting_said_ms[side] = now_ms
-            key = "waiting_frozen" if side in held else "waiting"
-            self._sender.say(side, self._phrases.say(key), TONE_WAIT)
+            self._sender.say(side, self._phrases.say("waiting"), TONE_WAIT)
 
     def started(
         self, players: Mapping[str, str | None], duration_s: float, table: Mapping[str, Any]

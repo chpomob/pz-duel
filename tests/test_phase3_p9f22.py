@@ -263,7 +263,6 @@ def longest_lines(lang: str) -> list[str]:
     score = {"foe": foe, "mine": 9999, "theirs": 9999}
     closing = phrases.say("closing")
     lines = [
-        phrases.say("waiting_frozen"),
         phrases.say("waiting"),
         phrases.say("start", foe=foe, minutes=999) + phrases.say("start_rule", n=99, s="s"),
         phrases.say("wave", n=999, s="s", left=phrases.left(59 * 60), **score),
@@ -327,7 +326,7 @@ def test_each_announcement_carries_its_nature():
     say = MatchAnnouncer(wired.sender, {**DEFAULTS, "lang": "en", "wave_gap_s": 0})
     names = {"A": "durand", "B": "naylo"}
 
-    say.waiting(0, {"A": "durand", "B": None}, ["A"])
+    say.waiting(0, {"A": "durand", "B": None})
     say.started(names, 700, {})
     say.tick(1_000, [wave("A", 3)], names, {"A": 0, "B": 1}, 650)
     say.tick(2_000, [wave("A", 1, "supply_drop")], names, {"A": 0, "B": 1}, 640)

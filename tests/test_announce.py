@@ -134,32 +134,68 @@ def test_disabled_announcements_build_nothing():
 # -- ce que le joueur lit ----------------------------------------------------------------------
 
 
-def test_first_player_in_is_told_why_nothing_moves():
-    """Mutation : retirer l'appel `waiting` du lobby — le premier arrivé reste figé sans un mot."""
-    say, recorder = announcer(waiting_repeat_s=45)
+@pytest.mark.parametrize("lang", ["en", "fr"])
+@pytest.mark.parametrize("side,foe", [("A", "B"), ("B", "A")])
+def test_first_player_in_is_told_they_are_waiting(lang, side, foe):
+    """The lone arrival hears truthful waiting copy, privately and at the existing cadence."""
+    say, recorder = announcer(lang=lang, waiting_repeat_s=45)
+    empty = {"A": None, "B": None}
+    alone = {**empty, side: 'Zoé "Z"'}
 
-    say.waiting(0, {"A": None, "B": None}, [])
+    say.waiting(0, empty)
     assert recorder.said == []
 
-    say.waiting(1_000, {"A": None, "B": "naylo"}, ["B"])
-    say.waiting(1_250, {"A": None, "B": "naylo"}, ["B"])
-    assert recorder.to("B") == [TEXTS["en"]["waiting_frozen"]]
-    assert recorder.to("A") == []
+    say.waiting(1_000, alone)
+    say.waiting(1_250, alone)
+    say.waiting(45_999, alone)
+    assert recorder.to(side) == [TEXTS[lang]["waiting"]]
+    assert recorder.to(foe) == []
 
-    say.waiting(46_000, {"A": None, "B": "naylo"}, ["B"])
-    assert len(recorder.to("B")) == 2
+    say.waiting(46_000, alone)
+    assert recorder.to(side) == [TEXTS[lang]["waiting"]] * 2
 
-    say.waiting(47_000, {"A": "durand", "B": "naylo"}, ["A", "B"])
+    say.waiting(47_000, {"A": "durand", "B": "naylo"})
+    say.waiting(100_000, {"A": "durand", "B": "naylo"})
     assert len(recorder.said) == 2
 
+    # A departure makes the remaining player wait again, without the previous repeat budget.
+    say.waiting(100_001, {**empty, foe: "remaining"})
+    assert recorder.to(foe) == [TEXTS[lang]["waiting"]]
+    say.waiting(100_002, empty)
+    say.waiting(100_003, alone)
+    assert recorder.to(side) == [TEXTS[lang]["waiting"]] * 3
 
-def test_waiting_does_not_claim_a_freeze_the_game_refused():
-    say, recorder = announcer()
 
-    say.waiting(0, {"A": "durand", "B": None}, [])
+@pytest.mark.parametrize("lang,expected", [
+    ("en", "PZ Duel: waiting for your opponent. Your world is running."),
+    ("fr", "PZ Duel : attente de ton adversaire. Ton monde continue de tourner."),
+])
+def test_waiting_does_not_claim_a_freeze_the_game_refused(lang, expected):
+    say, recorder = announcer(lang=lang)
 
-    assert recorder.to("A") == [TEXTS["en"]["waiting"]]
-    assert "frozen" not in recorder.to("A")[0]
+    say.waiting(0, {"A": "durand", "B": None})
+
+    assert recorder.to("A") == [expected] == [TEXTS[lang]["waiting"]]
+    assert "waiting_frozen" not in TEXTS[lang]
+    # Every shipped phrase must remain truthful in both languages.
+    for key, phrase in TEXTS[lang].items():
+        text = phrase.lower()
+        for claim in ("frozen", "freeze", "protected", "invulnerable", "invisible",
+                      "fige", "gele", "protege", "invulner", "des son arrivee",
+                      "starts when they join"):
+            assert claim not in text, (lang, key, text)
+
+
+@pytest.mark.parametrize("lang", ["en", "fr"])
+def test_waiting_repeat_disabled_speaks_once_until_presence_changes(lang):
+    say, recorder = announcer(lang=lang, waiting_repeat_s=0)
+    alone = {"A": "durand", "B": None}
+    say.waiting(0, alone)
+    say.waiting(1_000_000, alone)
+    assert recorder.said == [("A", TEXTS[lang]["waiting"])]
+    say.waiting(1_000_001, {"A": None, "B": None})
+    say.waiting(1_000_002, alone)
+    assert recorder.said == [("A", TEXTS[lang]["waiting"])] * 2
 
 
 def test_start_names_the_opponent_the_length_and_the_rule():

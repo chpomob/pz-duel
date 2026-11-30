@@ -95,12 +95,10 @@ sert de `StartServer64.bat` quand ce script existe.
    le vôtre plus tôt le ferait tourner seul. Dès que l'invité est identifié, il devient
    `Open the game` et vous connecte à votre propre serveur ; quand vous êtes tous les deux là, il
    indique `Starting the duel…` : le duel part tout seul.
-   **Le premier arrivé attend figé.** Tant qu'un joueur manque, PZ Duel tient les deux mondes
-   (`hold_time`) : le joueur déjà connecté ne peut plus bouger et l'heure n'avance pas. Dès que les
-   deux joueurs sont identifiés, les deux mondes sont relâchés ensemble (`release_time`), une seule
-   fois, juste avant le décompte, et la mesure de dérive part de ce relâchement. Si le jeu d'un camp
-   refuse la tenue (`no_hold_api`) ou que son mod ne la connaît pas, le lobby écrit *Start not
-   frozen* et le duel part quand même, sans ce verrou.
+   **Le monde du premier arrivé continue de tourner.** Le joueur déjà connecté peut bouger et
+   reste exposé aux dangers du jeu pendant l'attente. La pause des serveurs vides (`PauseEmpty=true`)
+   ne protège pas un joueur connecté. Le décompte attend que les deux joueurs soient identifiés
+   et que les vérifications de départ soient terminées.
 7. **Partez par `Quit`** dans la page. Si vous fermez simplement l'onglet du navigateur, PZ Duel se
    ferme seul quand plus personne ne l'a regardé depuis `idle_quit_s` (120 s par défaut, réglé dans
    `service/runtime.json` ; `0` le désactive) : fermer l'onglet suffit à déclencher ce compte à
@@ -186,8 +184,8 @@ l'essentiel dans la partie de chaque joueur, en **texte flottant au-dessus du pe
 des gains d'expérience. Il se voit en plein jeu, sans ouvrir le chat. Chaque serveur n'a qu'un
 joueur : ce qu'on lui dit n'est lu que par lui.
 
-- **En attendant l'adversaire** : « attente de ton adversaire. Monde fige d'ici la, c'est
-  normal », redit toutes les 45 s.
+- **En attendant l'adversaire** : « PZ Duel : attente de ton adversaire. Ton monde continue de
+  tourner. », redit toutes les 45 s.
 - **Au départ** : l'adversaire, la durée, et la règle de base quand elle est simple (« Duel contre
   naylo : 25 min. 1 kill = 10 zombies chez lui. »).
 - **Quand on t'envoie des zombies** : « naylo t'envoie 30 zombies ! Toi 12 - 9. Reste 18 min ».
@@ -248,8 +246,9 @@ En mode arbitre :
 - **le mot de passe serveur du camp A part dans l'invitation de A.** En mode hôte, c'est l'accès de
   l'hôte, qui ne sort jamais de la machine ; en mode arbitre, c'est l'accès d'un joueur, comme
   celui de B ;
-- la tenue ne change pas : les deux mondes restent figés tant que **les deux** joueurs ne sont pas
-  là, si bien qu'aucun invité ne peut jouer avant l'autre.
+- le monde du premier invité connecté continue de tourner pendant qu'il attend l'autre : il peut
+  bouger et reste exposé aux dangers du jeu. Le décompte attend les deux joueurs et la fin des
+  vérifications de départ.
 
 ### Jouer par Internet
 

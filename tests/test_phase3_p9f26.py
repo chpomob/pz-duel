@@ -1,4 +1,4 @@
-"""P10: no server movement controls; client and formatting migration follows in P11/P13."""
+"""P11: no client or server movement controls; legacy formatting migrates in P13."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ import pytest
 import test_lua_attribution as lua_mod
 from doubles.mini_lua import Lua, LuaError, Table
 from test_match import FreezablePlayer
-from test_phase3_p9f22 import HudServer
+from test_phase3_p9f22 import HudServer, Screen
 
 from service.engine import held_player
 
@@ -90,73 +90,53 @@ class Client:
         self.hooks.get("OnPlayerUpdate").fire(self.player)
 
 
-def test_client_ignores_movement_on_hold_and_gives_it_back_on_release():
-    """`hold` reçu : `setIgnoreMovement(true)` aussitôt, puis à chaque `OnPlayerUpdate` avec
-    `stopMoving()`. `held = false` : `setIgnoreMovement(false)`, et rien d'autre ; les passes
-    suivantes ne touchent plus au joueur. Mutations : ne pas poser le verrou à la réception, ou
-    ne pas s'inscrire à `OnPlayerUpdate`, laisse le joueur marcher ; ne pas rendre `false` à la
-    libération le laisse paralysé."""
+@pytest.mark.parametrize("held", [True, False, None, 1, "true"])
+def test_legacy_hold_messages_never_touch_movement_or_install_callbacks(held):
     client = Client()
     pad = client.player
-    assert "OnPlayerUpdate" not in client.hooks.items
-
-    client.hold(True)
-    assert pad.calls == [("setIgnoreMovement", True), ("stopMoving", None)]
+    assert list(client.hooks.items) == ["OnServerCommand"]
     for _ in range(3):
+        client.hold(held)
+    client.hold(False)
+    assert pad.calls == [] and not pad.ignoring
+    assert list(client.hooks.items) == ["OnServerCommand"]
+    client.update()
+    assert client.hooks.get("OnPlayerUpdate").handlers == []
+    assert pad.calls == []
+
+
+@pytest.mark.parametrize("clock", [False, True])
+def test_legacy_hold_has_no_stale_timer_or_delayed_release(clock):
+    client = Client(clock=clock)
+    client.hold(True)
+    for elapsed in (29_000, 30_000, 1, 300_000):
+        client.now += elapsed
         client.update()
-    assert pad.calls[2:] == [("setIgnoreMovement", True), ("stopMoving", None)] * 3
-    client.hold(True)
-    assert len(client.hooks.get("OnPlayerUpdate").handlers) == 1
-
-    pad.calls.clear()
+        client.hold(True)
     client.hold(False)
-    assert pad.calls == [("setIgnoreMovement", False)]
-    assert not pad.ignoring
-    client.update()
-    client.hold(False)
-    assert pad.calls == [("setIgnoreMovement", False)]
+    assert client.player.calls == [] and not client.player.ignoring
+    assert client.hooks.get("OnPlayerUpdate").handlers == []
 
 
-def test_client_lets_go_by_itself_after_thirty_seconds_without_news():
-    """Sans nouvelle depuis plus de 30 s, la tenue se relâche côté client ; une nouvelle la
-    prolonge. Sans horloge lisible, le client se rabat sur « libre ». Mutation : ôter le délai
-    de `stillHeld` laisse un joueur paralysé par une session coupée."""
-    client = Client()
-    pad = client.player
-    client.hold(True)
-    client.now += 29_000
-    client.update()
-    assert pad.ignoring
-    client.hold(True)
-    client.now += 30_000
-    client.update()
-    assert pad.ignoring
-    client.now += 1
-    pad.calls.clear()
-    client.update()
-    assert pad.calls == [("setIgnoreMovement", False)]
-    client.update()
-    assert pad.calls == [("setIgnoreMovement", False)]
-
-    blind = Client(clock=False)
-    blind.hold(True)
-    blind.update()
-    assert not blind.player.ignoring
-
-
-def test_client_without_the_movement_api_breaks_nothing():
-    """Un joueur sans `setIgnoreMovement` ni `stopMoving` : rien ne sort du gestionnaire, et les
-    annonces passent toujours. Mutation : ôter les `pcall` de `lockMovement` casse le HUD."""
-
+def test_client_without_movement_apis_still_announces_after_legacy_hold():
     class Bare(lua_mod.Player):
         def stopMoving(self) -> None:
             raise LuaError("absent")
 
-    client = Client(Bare("nu"))
-    client.hold(True)
-    client.update()
-    client.hold(False)
-    client.update()
+    screen = Screen()
+    screen.player = Bare("nu")
+    for held in (True, True, False):
+        args = Table()
+        args.set("held", held)
+        screen.hooks.get("OnServerCommand").fire("duelcore", "hold", args)
+    assert list(screen.hooks.items) == ["OnServerCommand"]
+    assert screen.calls == []
+
+    screen.receive(seq=17, text="Waiting for your opponent.", tone="wait")
+    assert screen.shown == [(screen.player, "Waiting for your opponent.", "[br/]", 200, 200, 200)]
+    assert screen.replies == [
+        (screen.player, "duelcore", "announce_result", {"seq": 17, "shown": True})
+    ]
 
 
 def test_the_hold_call_list_is_defined_once_and_the_lobby_sentence_agrees():
