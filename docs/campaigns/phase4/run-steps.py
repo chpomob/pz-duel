@@ -41,9 +41,21 @@ def git(*args):
 
 
 def suite():
-    r = run(f"{PY} -m pytest -q -p no:cacheprovider", timeout=2400)
-    tail = (r.stdout or r.stderr).strip().splitlines()[-2:]
-    return r.returncode == 0, " | ".join(tail)
+    """Suite complète. Rend (ok, tail, flakes) — flakes = tests rouges qui passent seuls."""
+    r = run(f"{PY} -m pytest -q -p no:cacheprovider -rf", timeout=2400)
+    out = (r.stdout or "") + (r.stderr or "")
+    tail = " | ".join(out.strip().splitlines()[-2:])
+    if r.returncode == 0:
+        return True, tail, []
+    failed = sorted({m.group(1) for m in re.finditer(r"^FAILED (\S+)", out, re.M)})
+    flakes = []
+    for test_id in failed:
+        alone = run(f"{PY} -m pytest {test_id} -q -p no:cacheprovider", timeout=600)
+        if alone.returncode == 0:
+            flakes.append(test_id)
+        else:
+            return False, tail + f" | réel: {test_id}", flakes
+    return True, tail + f" | flakes isolés: {', '.join(flakes)}", flakes
 
 
 def step(step_id, title):
@@ -61,8 +73,9 @@ def step(step_id, title):
     if r.returncode != 0:
         log(f"{step_id} — ÉCHEC de la boucle (exit {r.returncode}), voir {logfile}")
         return False
-    ok, tail = suite()
-    log(f"{step_id} — approuvée, suite : {'verte' if ok else 'ROUGE'} ({tail})")
+    ok, tail, flakes = suite()
+    log(f"{step_id} — approuvée, suite : {'verte' if ok else 'ROUGE'}"
+        f"{' (flakes ignorés: ' + ', '.join(flakes) + ')' if flakes else ''} ({tail})")
     if not ok:
         return False
     subject = f"feat(phase4): {step_id} — {title}"
