@@ -1,0 +1,94 @@
+#!/usr/bin/env python3
+"""Enchaîne les étapes d'une campagne phase4, une boucle adversariale par étape.
+
+Codex DEV, Claude/Opus REVIEW, gate = suite complète du dépôt. Après chaque APPROVE :
+la boucle a déjà squash-mergé sur master ; on rejoue la suite, on réécrit le message en
+Conventional Commit et on pousse. S'arrête au premier échec — jamais de merge en aveugle.
+
+Usage : python3 run-steps.py [P2 P3 ...]   (défaut : toutes les étapes du plan)
+"""
+import datetime
+import os
+import re
+import subprocess
+import sys
+
+ROOT = "/home/chpo/pz-duel"
+CAMP = os.path.join(ROOT, "docs/campaigns/phase4")
+LOOP = "/home/chpo/.hermes/skills/adversarial-code-loop/scripts/adversarial_loop.py"
+PY = os.path.join(ROOT, ".venv/bin/python")
+DEV = ("codex exec --dangerously-bypass-approvals-and-sandbox "
+       "--sandbox danger-full-access --skip-git-repo-check")
+REVIEW = ("python3 /home/chpo/claude-tmux-wrapper/claude-tmux.py "
+          "--timeout 900 --hard-timeout 2400")
+LOG = os.path.join(CAMP, "campaign.log")
+
+
+def log(msg):
+    line = f"[{datetime.datetime.now().strftime('%m-%d %H:%M:%S')}] {msg}"
+    print(line, flush=True)
+    with open(LOG, "a") as fh:
+        fh.write(line + "\n")
+
+
+def run(cmd, timeout=None):
+    return subprocess.run(cmd, cwd=ROOT, shell=True, capture_output=True,
+                          text=True, timeout=timeout)
+
+
+def git(*args):
+    return run("git " + " ".join(args))
+
+
+def suite():
+    r = run(f"{PY} -m pytest -q -p no:cacheprovider", timeout=2400)
+    tail = (r.stdout or r.stderr).strip().splitlines()[-2:]
+    return r.returncode == 0, " | ".join(tail)
+
+
+def step(step_id, title):
+    spec = os.path.join(CAMP, "steps", f"{step_id}-spec.md")
+    out = os.path.join(CAMP, "loop-out", step_id)
+    os.makedirs(out, exist_ok=True)
+    logfile = os.path.join(CAMP, "loop-out", f"{step_id}.log")
+    cmd = (f"/usr/bin/python3 {LOOP} --spec {spec} --workdir {ROOT} --feature phase4 "
+           f'--dev-cmd "{DEV}" --review-cmd "{REVIEW}" '
+           f'--test-cmd "{PY} -m pytest -q -p no:cacheprovider" '
+           f"--timeout 3600 --max-loops 3 --no-arbiter --out {out} "
+           f"> {logfile} 2>&1")
+    log(f"{step_id} — démarrage ({title})")
+    r = run(cmd)
+    if r.returncode != 0:
+        log(f"{step_id} — ÉCHEC de la boucle (exit {r.returncode}), voir {logfile}")
+        return False
+    ok, tail = suite()
+    log(f"{step_id} — approuvée, suite : {'verte' if ok else 'ROUGE'} ({tail})")
+    if not ok:
+        return False
+    subject = f"feat(phase4): {step_id} — {title}"
+    git("commit", "--amend", "-q", "-m", f'"{subject}"')
+    log(f"{step_id} — commit réécrit : {subject}")
+    p = git("push", "-q", "origin", "master")
+    log(f"{step_id} — push {'ok' if p.returncode == 0 else 'ÉCHEC: ' + p.stderr.strip()[:140]}")
+    return True
+
+
+def main(steps):
+    for step_id, title in steps:
+        if not os.path.exists(os.path.join(CAMP, "steps", f"{step_id}-spec.md")):
+            log(f"{step_id} — spec absente, arrêt")
+            return 1
+        if not step(step_id, title):
+            return 1
+    log("campagne terminée pour la liste demandée")
+    return 0
+
+
+if __name__ == "__main__":
+    plan = open(os.path.join(CAMP, "plan.md")).read()
+    steps = [(m.group(1), m.group(2).strip())
+             for m in re.finditer(r"^### (P\d+): (.+?) \([^)]*\)\s*$", plan, re.M)]
+    only = sys.argv[1:]
+    if only:
+        steps = [s for s in steps if s[0] in only]
+    sys.exit(main(steps))
