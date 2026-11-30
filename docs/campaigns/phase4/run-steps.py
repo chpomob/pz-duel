@@ -46,20 +46,23 @@ def quota_reset_seconds(text):
 
 
 def codex_ready(max_cycles=6):
-    """Sonde Codex avant une étape ; si le quota est épuisé, attend le reset annoncé."""
+    """Sonde Codex. Rend (état, secondes_attendues) :
+    "ok" (disponible tout de suite), "waited" (a attendu un reset) ou "gave_up"."""
     probe = "codex exec --skip-git-repo-check 'Reply with exactly: CODEX_OK'"
+    waited = 0
     for cycle in range(1, max_cycles + 1):
         r = run(probe, timeout=180)
         out = (r.stdout or "") + (r.stderr or "")
         if r.returncode == 0 and "usage limit" not in out.lower():
-            return True
+            return ("waited" if waited else "ok"), waited
         wait = quota_reset_seconds(out)
         if wait is None:
-            log(f"sonde Codex : échec inattendu, on tente quand même ({out.strip()[-160:]})")
-            return True
+            log(f"sonde Codex : échec inattendu ({out.strip()[-160:]})")
+            return "ok", waited
         log(f"quota Codex épuisé — attente {wait // 60} min (cycle {cycle}/{max_cycles})")
         time.sleep(wait)
-    return False
+        waited += wait
+    return "gave_up", waited
 
 
 def evidence(out_dir, logfile):
@@ -124,7 +127,8 @@ def step(step_id, title):
            f'--test-cmd "{PY} -m pytest -q -p no:cacheprovider" '
            f"--timeout 5400 --max-loops 3 --no-arbiter --out {out} "
            f"> {logfile} 2>&1")
-    if not codex_ready():
+    state, _waited = codex_ready()
+    if state == "gave_up":
         log(f"{step_id} — abandon : quota Codex toujours épuisé après attentes")
         return False
     log(f"{step_id} — démarrage ({title})")
@@ -132,13 +136,12 @@ def step(step_id, title):
         r = run(cmd)
         if r.returncode == 0:
             break
-        wait = quota_reset_seconds(evidence(out, logfile))
-        if wait is None or attempt == 3:
-            log(f"{step_id} — ÉCHEC de la boucle (exit {r.returncode}), voir {logfile}")
+        log(f"{step_id} — échec de la boucle (exit {r.returncode}), tentative {attempt}/3")
+        state, _waited = codex_ready()
+        if state == "ok" or attempt == 3:
+            log(f"{step_id} — ÉCHEC réel (Codex répond), voir {logfile}")
             return False
-        log(f"{step_id} — quota Codex épuisé, attente {wait // 60} min jusqu'au reset (tentative {attempt}/3)")
-        time.sleep(wait)
-        log(f"{step_id} — reprise après reset (tentative {attempt + 1}/3)")
+        log(f"{step_id} — quota rétabli, nouvelle tentative")
     else:
         return False
     ok, tail, flakes = suite()
