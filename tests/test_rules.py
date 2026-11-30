@@ -29,6 +29,67 @@ GAP = {"when_gt": 30, "attacker": 0.6, "defender_bonus": CARE}
 SERIES = "atom(build).count(3).within(120s).then(atom(zombie_kill), within=30s)"
 
 
+GO_DEFAULTS = {"go_timeout_s": 120, "go_poll_s": 1, "go_request_timeout_s": 5}
+GO_OVERRIDES = {"go_timeout_s": 12, "go_poll_s": 0.25, "go_request_timeout_s": 2}
+INVALID_GO_DURATIONS = [
+    pytest.param(0, id="zero"),
+    pytest.param(-1, id="negative"),
+    pytest.param(float("nan"), id="nan"),
+    pytest.param(float("inf"), id="positive-infinity"),
+    pytest.param(float("-inf"), id="negative-infinity"),
+    pytest.param(True, id="true"),
+    pytest.param(False, id="false"),
+    pytest.param("1", id="numeric-string"),
+    pytest.param("", id="empty-string"),
+    pytest.param(None, id="null"),
+    pytest.param(10**400, id="overflow-integer"),
+    pytest.param(10**5000, id="integer-beyond-repr-limit"),
+]
+
+
+def test_go_timing_defaults_and_overrides(runtime):
+    assert {key: runtime[key] for key in GO_DEFAULTS} == GO_DEFAULTS
+    assert rules.go_timing_seconds(runtime) == GO_DEFAULTS
+    for key in GO_DEFAULTS:
+        runtime.pop(key)
+    assert rules.go_timing_seconds(runtime) == GO_DEFAULTS
+    runtime.update(GO_OVERRIDES)
+    assert rules.go_timing_seconds(runtime) == GO_OVERRIDES
+    assert runtime["upnp"]["request_timeout_s"] == 3
+    assert runtime["managed_ini"]["PauseEmpty"] == "true"
+
+
+@pytest.mark.parametrize("key", GO_DEFAULTS)
+@pytest.mark.parametrize("value", INVALID_GO_DURATIONS)
+def test_go_timing_rejects_invalid_values(key, value):
+    with pytest.raises(rules.TableError, match=key):
+        rules.go_timing_seconds({key: value})
+
+
+@pytest.mark.parametrize("key", GO_DEFAULTS)
+@pytest.mark.parametrize("value", INVALID_GO_DURATIONS[:-1])
+def test_load_runtime_validates_go_timing(tmp_path, monkeypatch, runtime, key, value):
+    runtime[key] = value
+    path = tmp_path / "runtime.json"
+    path.write_text(json.dumps(runtime), encoding="utf-8")
+    monkeypatch.setattr(rules, "RUNTIME_PATH", path)
+    with pytest.raises(rules.TableError, match=key):
+        rules.load_runtime()
+
+
+@pytest.mark.parametrize("values", [{}, GO_OVERRIDES], ids=["defaults", "overrides"])
+def test_load_runtime_accepts_go_timing(tmp_path, monkeypatch, runtime, values):
+    for key in GO_DEFAULTS:
+        runtime.pop(key)
+    runtime.update(values)
+    path = tmp_path / "runtime.json"
+    path.write_text(json.dumps(runtime), encoding="utf-8")
+    monkeypatch.setattr(rules, "RUNTIME_PATH", path)
+    loaded = rules.load_runtime()
+    assert rules.go_timing_seconds(loaded) == (values or GO_DEFAULTS)
+    assert loaded["upnp"]["request_timeout_s"] == 3
+
+
 def make_table(*rule_list: dict, modifiers: dict | None = None) -> dict:
     raw = {
         "id": "essai",

@@ -32,6 +32,7 @@ from doubles.fake_server import (
     windows_pid_alive,
 )
 from doubles.waiting import WAIT_S
+from test_phase4 import initial_start
 from test_snapshots import PLAYER_PASSWORD, engine_rig, make_world  # noqa: F401
 from service.engine import STOP_INCOMPLETE, Engine
 from service.platforms import TERMINATED_EXIT_CODE, WINDOWS, current
@@ -561,6 +562,15 @@ def pid_after(server: ServerProcess, prefix: str) -> int:
 
     until(found)
     return int(lines[0].removeprefix(prefix))
+
+
+def test_server_fixture_keeps_match_state_construction(tmp_path, runtime):
+    harness = Harness(tmp_path, runtime)
+    assert harness.state.to_dict()["start"] == initial_start()
+    assert harness.state.servers == {"A": "down", "B": "down"}
+    assert [step["id"] for step in harness.state.steps] == [
+        "preflight", "serverA", "serverB", "contract", "lobby"
+    ]
 
 
 class Harness:

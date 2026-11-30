@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass, field, asdict
+from typing import Literal
 
 from .build_info import build_id
 
@@ -68,6 +69,42 @@ class Step:
 
 
 @dataclass
+class StartView:
+    """Projection publique commune aux deux camps, sans autorité ni identifiants secrets.
+
+    `idle` : aucun départ ouvert ; `readiness` : attente de préparation ; `arrival` :
+    go commun émis, attente des connexions ; `complete` : arrivée terminée ; `terminated` :
+    départ invalidé. Ces phases sont distinctes des phases du match et n'autorisent à elles
+    seules ni lancement ni décompte. Une connexion n'est pas une préparation explicite.
+
+    `deadline` désigne l'échéance de la phase active en secondes Unix (UTC), ou `None`
+    sans échéance active ; aucune valeur monotone interne n'est publiée. Les clients
+    utilisent `remaining_s`, calculé par le service, pour afficher le temps restant
+    sans dépendre de leur horloge locale. Un timeout reste verrouillé jusqu'à la décision
+    de l'hôte, avec ses camps manquants. Les causes dégradées publiques portent un motif
+    et, si applicable, un camp ; jetons d'invitation, mots de passe et autorité restent
+    dans le moteur.
+    """
+
+    phase: Literal["idle", "readiness", "arrival", "complete", "terminated"] = "idle"
+    explicit_ready: dict = field(default_factory=lambda: {"A": False, "B": False})
+    implicit_ready: dict = field(default_factory=lambda: {"A": False, "B": False})
+    connected: dict = field(default_factory=lambda: {"A": False, "B": False})
+    go: str | None = None
+    deadline: float | None = None
+    remaining_s: float | None = None
+    timeout_latched: bool = False
+    timeout_missing: list = field(default_factory=list)
+    pending_decision: dict | None = None
+    degraded: bool = False
+    degraded_causes: list = field(default_factory=list)
+
+    def to_dict(self) -> dict:
+        # Seulement les champs déclarés de la vue, détachés de l'état mutable du moteur.
+        return asdict(self)
+
+
+@dataclass
 class MatchState:
     phase: str = "idle"
     mode: str = "mock"
@@ -89,6 +126,7 @@ class MatchState:
     result: dict | None = None
     # P9F31 : l'identité du binaire, lue une fois ; `dev` depuis les sources.
     build: dict = field(default_factory=build_id)
+    start: StartView = field(default_factory=StartView)
 
     # --- helpers ---------------------------------------------------------
     def log(self, msg: str, level: str = "info") -> None:
@@ -143,4 +181,5 @@ class MatchState:
             "capabilities": self.capabilities,
             "result": self.result,
             "build": dict(self.build),
+            "start": self.start.to_dict(),
         }

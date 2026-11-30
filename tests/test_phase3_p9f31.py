@@ -309,7 +309,10 @@ def test_state_carries_the_build_of_the_binary(monkeypatch, tmp_path):
     """L'état d'un binaire figé porte son empreinte. Mutation : retirer `"build"` de `to_dict`."""
     frozen_with(monkeypatch, tmp_path, STAMP)
 
-    assert MatchState().to_dict()["build"] == STAMP
+    state = MatchState()
+    assert state.to_dict()["build"] == STAMP
+    assert state.to_dict()["start"]["go"] is None
+    assert state.to_dict()["start"]["explicit_ready"] == {"A": False, "B": False}
 
 
 def test_api_state_publishes_build(runtime):

@@ -66,6 +66,7 @@ from .rules import (
     RESTARTING,
     MatchCore,
     TableError,
+    go_timing_seconds,
     idle_quit_seconds,
     load_effects,
     load_runtime,
@@ -2399,6 +2400,8 @@ class Engine:
         self.zomboid_dir = Path.home() / "Zomboid" if zomboid_dir is None else Path(zomboid_dir)
         self.pz_dir = pz_dir
         self.runtime = load_runtime() if runtime is None else runtime
+        # Valider aussi les mappings injectés, avant toute préparation du duel.
+        self.go_timing = go_timing_seconds(self.runtime)
         self.effects = load_effects() if effects is None else effects
         self.matches_dir = MATCHES_DIR if matches_dir is None else Path(matches_dir)
         self._proofs = HookProofs(

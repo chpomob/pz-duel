@@ -205,7 +205,38 @@ class _RunningEffect:
 
 def load_runtime() -> dict:
     with open(RUNTIME_PATH, encoding="utf-8") as fh:
-        return json.load(fh)
+        runtime = json.load(fh)
+    go_timing_seconds(runtime)
+    return runtime
+
+
+GO_TIMING_DEFAULTS = {"go_timeout_s": 120, "go_poll_s": 1, "go_request_timeout_s": 5}
+
+
+def go_timing_seconds(runtime: Mapping[str, Any]) -> dict[str, float]:
+    """Durées de départ finies, strictement positives ; ne modifie pas le runtime.
+
+    Même validation de durée que `idle_quit_seconds`, sauf que zéro est refusé.
+    Les valeurs absentes prennent les défauts livrés, y compris pour un runtime injecté.
+    Aucun réglage UPnP n'est lu ni changé ici.
+    """
+    timings = {}
+    for key, default in GO_TIMING_DEFAULTS.items():
+        value = runtime.get(key, default)
+        if type(value) is not int and type(value) is not float:
+            _fail("runtime.json", key, "nombre attendu")
+        try:
+            finite = math.isfinite(value)
+        except OverflowError:
+            finite = False
+        if not finite:
+            # Ne pas convertir en texte un entier arbitrairement grand : même son repr
+            # peut échouer, et masquerait alors la clé fautive.
+            _fail("runtime.json", key, "nombre fini attendu")
+        if value <= 0:
+            _fail("runtime.json", key, "nombre strictement positif attendu")
+        timings[key] = float(value)
+    return timings
 
 
 # Arrêt sur inactivité (P9F4) : la valeur livrée quand `runtime.json` ne la donne pas.

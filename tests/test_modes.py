@@ -18,6 +18,7 @@ import pytest
 from doubles.fake_server import compile_windows_client, plan_windows_client, write_script
 from doubles.fake_mod import FakeMod
 from doubles.waiting import WAIT_S, wait_until
+from test_phase4 import initial_start
 from test_preflight import free_ports, make_install, zomboid_home  # noqa: F401
 from test_snapshots import engine_rig  # noqa: F401
 
@@ -50,7 +51,7 @@ STATE_KEYS = {
     "error",
     "logs",
 }
-NEW_STATE_KEYS = {"match_id", "capabilities", "result", "ports_opening", "idle_quit", "build"}
+NEW_STATE_KEYS = {"match_id", "capabilities", "result", "ports_opening", "idle_quit", "build", "start"}
 PRESET_KEYS = {"id", "label", "tagline", "summary", "duration_s", "day_length"}
 JSON_HEADERS = {"Content-Type": "application/json"}
 
@@ -797,6 +798,7 @@ def test_api_backward_compatible(mode, zomboid_home, runtime):
         assert state["match_id"] is None
         assert state["capabilities"] == {}
         assert state["result"] is None
+        assert state["start"] == initial_start()
 
         _, presets = call(f"{base}/presets")
         assert presets["presets"]
