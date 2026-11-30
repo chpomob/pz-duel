@@ -17,7 +17,6 @@ from types import SimpleNamespace
 
 import pytest
 from doubles.fake_server import compile_windows_client, plan_windows_client, write_script
-from doubles.fake_mod import FakeMod
 from doubles.waiting import WAIT_S, wait_until
 from test_phase4 import CoordinatorMatch, initial_start
 from test_preflight import free_ports, make_install, zomboid_home  # noqa: F401
@@ -101,11 +100,7 @@ def forbidden_factory(*args, **kwargs):
 
 
 def wait_phase(engine: Engine, *phases: str) -> dict:
-    """Attend une phase ; les fixtures qui finissent un mock jouent aussi sa readiness hôte.
-
-    Jusqu'à P9, l'action locale ne la soumet pas : les consommateurs de ce helper
-    demandant la fin du scénario pilotent directement le coordinateur.
-    """
+    """Attend une phase ; les scénarios mock utilisent l'action hôte protégée."""
     deadline = time.monotonic() + WAIT_S
     while time.monotonic() < deadline:
         state = engine.snapshot()
@@ -114,7 +109,7 @@ def wait_phase(engine: Engine, *phases: str) -> dict:
         if ("over" in phases and not engine.real and state["phase"] == "lobby"
                 and state["config"].get("mode") != "referee"
                 and not state["start"]["explicit_ready"]["A"]):
-            engine.submit_ready("A", state["start"]["lobby_id"])
+            assert engine.action("ready")[0]
         time.sleep(0.01)
     raise AssertionError(f"phase {phases} non atteinte : {engine.snapshot()['phase']}")
 
@@ -157,7 +152,7 @@ def test_mock_never_claims_real(runtime):
         assert state["mode"] == "mock"
         assert state["players"] == {"A": None, "B": None}
         assert state["start"]["go"] is None
-        engine.submit_ready("A", state["start"]["lobby_id"])
+        assert engine.action("ready")[0]
 
         for step_id in CHECK_STEPS:
             assert SIMULATED in step(state, step_id)["detail"]
@@ -414,23 +409,17 @@ def client_install(root: Path) -> tuple[Path, Path]:
 HOST_CONFIG = {"host_password": "marqueur-hote", "host_address": "127.0.0.1:17261"}
 
 
-GUEST = "invite"
-
-
 def client_lobby(rig, monkeypatch, launcher=None) -> tuple[Engine, Path, dict]:
     """Vrai moteur mené au lobby sur le double de serveur, le client de l'hôte installé.
 
     Rend le moteur, le client et `config` tel que le lobby le publie (adresse et mot de passe
     tirés par le moteur). `launcher` remplace le lanceur du client, et lui seul : les serveurs
-    partent par leur propre chemin. Personne n'est encore connecté : voir `guest_joins`.
+    partent par leur propre chemin. Personne n'est encore connecté.
     """
-    if launcher is not None:
-        monkeypatch.setattr(
-            engine_module,
-            "launch_client",
-            lambda script, args, platform=None, *, cwd: launcher(script, args, cwd=cwd),
-        )
     engine = rig.build()
+    if launcher is not None:
+        engine._client_launcher = launcher
+        engine._managed_client_dispatch = False
     host = current()
     client = host.client_file(rig.pz_dir)
     client.parent.mkdir(parents=True, exist_ok=True)
@@ -444,21 +433,11 @@ def client_lobby(rig, monkeypatch, launcher=None) -> tuple[Engine, Path, dict]:
     return engine, client, state["config"]
 
 
-def guest_joins(rig, player: str = GUEST) -> None:
-    """P9F30 : l'invité entre comme en vrai, par le heartbeat du mod B, et le test attend que
-    le moteur l'ait lu. Écrire `state.players` simulait une sortie, et le moteur la réécrit."""
-    FakeMod.resuming(rig.zomboid / "Lua", "B").join(player)
-    wait_until(
-        lambda: rig.engine.snapshot()["players"]["B"] == player,
-        what=f"le joueur {player} vu par le moteur sur le camp B",
-        observe=lambda: rig.engine.snapshot()["players"],
-    )
-
-
 def client_engine(rig, monkeypatch, launcher) -> tuple[Engine, Path, dict]:
-    """Le lobby de `client_lobby`, invité connecté : l'état où `open_game` lance le client."""
+    """B prêt mais déconnecté : l'action hôte pourra donner le go commun."""
     lobby = client_lobby(rig, monkeypatch, launcher)
-    guest_joins(rig)
+    engine = lobby[0]
+    engine.submit_ready("B", engine.state.start.lobby_id)
     return lobby
 
 
@@ -608,43 +587,34 @@ def test_open_game_is_refused_outside_the_lobby(zomboid_home, tmp_path, runtime,
     assert launcher.calls == []
 
 
-def test_open_game_waits_for_the_guest(engine_rig, monkeypatch):
-    """P9F5 (C2) : sans invité identifié, le client ne part pas, et le message dit pourquoi.
-
-    `PauseEmpty=true` fige le monde A tant que l'hôte n'y est pas : l'y connecter avant
-    l'invité le ferait tourner seul. Dès que B est identifié, le même appel passe.
-    Mutation : retirer le test de `players.B` de `_open_game` lance le client tout de suite.
-    P9F30 : lobby réel, et l'invité entre par le heartbeat du mod B.
-    """
+def test_open_game_readies_host_with_zero_guests(engine_rig, monkeypatch):
     launcher = Launcher()
     engine, _, _ = client_lobby(engine_rig, monkeypatch, launcher)
-
-    ok, message = engine.action("open_game")
-
-    assert ok is False
-    assert "l'adversaire n'est pas encore connecté" in message
+    assert engine.action("open_game")[0]
+    start = engine.snapshot()["start"]
+    assert start["explicit_ready"] == {"A": True, "B": False}
+    assert start["go"] is None
     assert launcher.calls == []
+    assert engine.action("ready")[0]
+    engine.submit_ready("B", start["lobby_id"])
+    wait_until(lambda: len(launcher.calls) == 1, what="local launch after common go")
+    assert engine.snapshot()["players"] == {"A": None, "B": None}
+    assert not engine.snapshot()["start"]["start_eligible"]
 
-    guest_joins(engine_rig, "dupont")
-    assert engine.action("open_game")[0] is True
-    assert len(launcher.calls) == 1
 
-
-def test_open_game_waits_for_the_guest_in_mock_too(runtime):
-    """Mock : refusé au lobby vide, ouvert après `simulate_join`, sans autre manipulation.
-
-    Lobby posé sans le fil du moteur : il passerait au décompte dès l'invité entré."""
+def test_open_game_readiness_and_go_in_mock_too(runtime):
     engine = Engine("mock", runtime=runtime, clock=FastClock())
     engine.state.phase = "lobby"
     with engine.lock:
         engine._open_start()
-
-    ok, message = engine.action("open_game")
-    assert ok is False and "l'adversaire n'est pas encore connecté" in message
-
-    engine.submit_ready("A", engine.state.start.lobby_id)
+    assert engine.action("open_game")[0]
+    assert engine.snapshot()["start"]["explicit_ready"] == {"A": True, "B": False}
+    assert engine._mock_launched == set()
     assert engine.action("simulate_join")[0]
-    assert engine.action("open_game")[0] is True
+    assert engine.snapshot()["start"]["go"]
+    assert engine._mock_launched == {"A", "B"}
+    assert not engine.action("open_game")[0]
+    assert len([x for x in engine.state.logs if "après go (simulé)" in x["msg"]]) == 2
 
 
 def test_world_waits_while_nobody_plays_it(runtime):
@@ -687,6 +657,7 @@ def test_second_open_game_is_refused_while_the_first_is_starting(engine_rig, mon
 
 
 def test_open_game_waits_for_the_client_to_exit_before_relaunching(engine_rig, monkeypatch):
+    """Identifiant historique : P9 interdit aussi un second lancement après la sortie."""
     launcher = Launcher()
     engine, _, _ = client_engine(engine_rig, monkeypatch, launcher)
 
@@ -696,19 +667,20 @@ def test_open_game_waits_for_the_client_to_exit_before_relaunching(engine_rig, m
 
     launcher.client.exit()
 
-    assert engine.action("open_game")[0] is True
-    assert len(launcher.calls) == 2
+    assert engine.action("open_game")[0] is False
+    assert len(launcher.calls) == 1
 
 
 def test_failed_open_game_leaves_the_next_attempt_free(engine_rig, monkeypatch):
+    """Identifiant historique : l'échec garde le go et demande une reprise manuelle."""
     launcher = Launcher("options refusées")
     engine, _, _ = client_engine(engine_rig, monkeypatch, launcher)
 
     assert engine.action("open_game")[0] is False
     launcher.failure = None
 
-    assert engine.action("open_game")[0] is True
-    assert len(launcher.calls) == 2
+    assert engine.action("open_game")[0] is False
+    assert len(launcher.calls) == 1
 
 
 @pytest.fixture(scope="session")
@@ -819,8 +791,8 @@ def test_api_backward_compatible(mode, zomboid_home, runtime):
         assert presets["presets"]
         assert all(PRESET_KEYS <= set(preset) for preset in presets["presets"])
 
-        assert ACTIONS == {"start", "cancel", "rematch", "simulate_join", "open_game"}
-        for action in ("start", "simulate_join", "open_game", "cancel", "rematch"):
+        assert {"start", "cancel", "rematch", "simulate_join", "open_game", "ready", "continue_start"} <= ACTIONS
+        for action in ("start", "simulate_join", "ready", "continue_start", "open_game", "cancel", "rematch"):
             status, reply = call(f"{base}/action", {"action": action, "preset": "demo"})
             assert status in (200, 409)
             assert isinstance(reply["ok"], bool)
@@ -1073,7 +1045,7 @@ def test_a_stop_engaged_in_the_mock_lobby_never_opens_a_duel(runtime):
     assert engine.action("start", {"preset": "demo"})[0]
     try:
         state = wait_phase(engine, "lobby")
-        engine.submit_ready("A", state["start"]["lobby_id"])
+        assert engine.action("ready")[0]
         assert engine.action("simulate_join")[0]
         state = settle(engine)
     finally:
@@ -1115,7 +1087,7 @@ def test_p4_mock_go_precedes_authorization_launch_and_observed_arrivals(runtime,
         lobby = state["start"]["lobby_id"]
         assert state["players"] == {"A": None, "B": None}
         if play_mode == "host":
-            engine.submit_ready("A", lobby)
+            assert engine.action("ready")[0]
         else:
             assert engine.action("simulate_join")[0]
         one = engine.snapshot()["start"]
@@ -1149,7 +1121,7 @@ def test_p4_mock_early_arrival_offers_decision_and_cancel_prevents_countdown(run
         state = wait_phase(engine, "lobby")
         lobby = state["start"]["lobby_id"]
         observation.observe(A="manual (sim)")
-        engine.submit_ready("A", lobby)
+        assert engine.action("ready")[0]
         assert engine.action("simulate_join")[0]
         state = engine.snapshot()
         assert state["start"]["pending_decision"] == {"cause": "legacy_bypass", "side": "A"}
@@ -1195,3 +1167,110 @@ def test_watchdog_leaves_when_the_service_stops_otherwise():
     spy, stops = IdleSpy([True]), []
     assert main_module.watch_idle(spy, lambda: stops.append(1), lambda timeout_s: True) is False
     assert stops == [] and spy.asked == 0
+
+
+@pytest.mark.parametrize("first", ["ready", "simulate_join"])
+def test_p9_mock_host_actions_support_both_orders_and_concurrent_duplicates(runtime, first):
+    from concurrent.futures import ThreadPoolExecutor
+
+    engine = Engine("mock", runtime=runtime, client_launcher=forbidden_factory,
+                    server_factory=forbidden_factory)
+    engine._change_state(lambda current: setattr(current, "config", {"mode": "host", "pseudo": "host"}))
+    engine._change_state(lambda current: setattr(current, "phase", "lobby"))
+    assert engine.action(first)[0]
+    one = engine.snapshot()["start"]
+    assert one["go"] is None and engine._mock_launched == set()
+    assert one["explicit_ready"] == {"A": first == "ready", "B": first == "simulate_join"}
+    second = "simulate_join" if first == "ready" else "ready"
+    with ThreadPoolExecutor(8) as pool:
+        list(pool.map(lambda _: engine.action(second), range(16)))
+    go = engine.snapshot()["start"]["go"]
+    assert go and engine._mock_launched == {"A", "B"}
+    for _ in range(5):
+        engine.snapshot()
+        engine.action("ready")
+    assert engine.state.start.go == go
+    assert len([entry for entry in engine.state.logs if "après go (simulé)" in entry["msg"]]) == 2
+    engine.shutdown()
+
+
+def test_p9_mock_start_status_poll_uses_configured_cadence(runtime, monkeypatch):
+    runtime["go_poll_s"] = 0.25
+    engine = Engine("mock", runtime=runtime)
+    engine._change_state(lambda current: setattr(current, "config", {
+        "mode": "host", "password": "simulated-password", "code": "TEST",
+    }))
+    waits = []
+    monkeypatch.setattr(engine, "_sleep", lambda seconds: waits.append(seconds) or False)
+    engine._phase_lobby()
+    assert waits == [0.25]
+    assert engine.snapshot()["phase"] == "idle"
+
+
+@pytest.mark.parametrize("manual_sides", [("A",), ("A", "B")])
+def test_p9_mock_manual_connections_are_preserved_without_simulated_relaunch(runtime, tmp_path, manual_sides):
+    engine = Engine("mock", runtime=runtime, client_launcher=forbidden_factory,
+                    server_factory=forbidden_factory)
+    engine._change_state(lambda current: current.config.update(mode="host"))
+    engine._change_state(lambda current: setattr(current, "phase", "lobby"))
+    observation = CoordinatorMatch(engine, tmp_path / "manual-observation", SimpleNamespace(now=0))
+    players = {side: f"manual {side}" for side in manual_sides}
+    try:
+        observation.observe(**players)
+        assert engine.action("ready")[0]
+        assert engine.action("simulate_join")[0]
+        for _ in manual_sides:
+            assert engine.action("continue_start")[0]
+        start = engine.snapshot()["start"]
+        assert start["go"] and start["connected"] == {"A": True, "B": True}
+        for side in manual_sides:
+            assert engine.state.players[side] == players[side]
+            assert side not in engine._mock_launched
+            assert not any(f"lancement du client {side} après go" in entry["msg"]
+                           for entry in engine.state.logs)
+        assert engine._mock_launched == set(("A", "B")) - set(manual_sides)
+    finally:
+        engine.shutdown()
+        observation.close()
+
+
+@pytest.mark.parametrize("play_mode", ["host", "referee"])
+def test_p9_mock_protected_continuations_keep_go_and_launch_each_side_once(runtime, play_mode):
+    runtime.update(go_timeout_s=12, go_poll_s=0.25, go_request_timeout_s=2)
+    mono = ManualClock()
+    engine = Engine("mock", runtime=runtime, monotonic=mono,
+                    client_launcher=forbidden_factory, server_factory=forbidden_factory)
+    engine._change_state(lambda current: setattr(current, "config", {"mode": play_mode}))
+    engine._change_state(lambda current: setattr(current, "phase", "lobby"))
+    if play_mode == "host":
+        assert engine.action("ready")[0]
+    else:
+        assert not engine.action("ready")[0]
+    mono.now += 12
+    assert engine.snapshot()["start"]["timeout_latched"]
+    assert not engine._mock_launched
+    assert engine.action("continue_start")[0]
+    go = engine.state.start.go
+    assert go
+    if play_mode == "referee":
+        assert not engine._mock_launched
+        assert engine._local_launch_go is None
+        assert engine.action("simulate_join")[0]
+    assert engine._mock_launched == {"A"}
+    mono.now += 12
+    start = engine.snapshot()["start"]
+    assert start["timeout_latched"] and start["timeout_missing"] == ["B"]
+    assert engine.action("simulate_join")[0]
+    assert engine._mock_launched == {"A"}
+    assert engine.snapshot()["start"]["timeout_latched"]
+    assert engine.action("continue_start")[0]
+    start = engine.snapshot()["start"]
+    assert start["go"] == go and not start["timeout_latched"]
+    assert start["connected"] == {"A": True, "B": True}
+    assert engine._mock_launched == {"A", "B"}
+    for _ in range(3):
+        assert not engine.action("continue_start")[0]
+        engine.snapshot()
+    assert len([entry for entry in engine.state.logs if "après go (simulé)" in entry["msg"]]) == 2
+    assert start["degraded"]
+    engine.shutdown()

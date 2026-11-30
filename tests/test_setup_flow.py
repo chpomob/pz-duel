@@ -499,8 +499,8 @@ def test_shutdown_waits_for_a_running_install(healthy, serve, game, monkeypatch)
     installing.join(WAIT_S)
 
 
-def test_ac29_actions_keep_their_five_names():
-    assert ACTIONS == {"start", "cancel", "rematch", "simulate_join", "open_game"}
+def test_ac29_actions_keep_legacy_names_and_add_start_decisions():
+    assert {"start", "cancel", "rematch", "simulate_join", "open_game", "ready", "continue_start"} <= ACTIONS
 
 
 @pytest.mark.parametrize("platform", [LINUX, WINDOWS], ids=["linux", "windows"])

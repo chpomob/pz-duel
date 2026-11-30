@@ -1542,3 +1542,47 @@ def test_invitation_start_routes_have_no_cors_grant_or_secret_echo(share, method
         conn.close()
     assert engine.touched == (["ready"] if method == "POST" else [])
     assert SHARE_TOKEN not in caplog.text and secret not in caplog.text
+
+
+@pytest.mark.parametrize("action", ["ready", "open_game", "continue_start"])
+@pytest.mark.parametrize("header", ["Host", "Origin"])
+def test_p9_local_start_decisions_reject_foreign_authority(api, action, header):
+    engine, port = api
+    headers = {"Host": f"127.0.0.1:{port}", "Content-Type": JSON_TYPE,
+               header: "http://evil.example" if header == "Origin" else "evil.example"}
+    body = json.dumps({"action": action}).encode()
+    status, raw = send(port, "/api/action", headers, body)
+    assert status == 403
+    assert engine.actions == []
+    assert SECRET.encode() not in raw
+
+
+def test_p9_protected_host_api_records_ready_and_dispatches_mock_after_go(runtime):
+    engine = Engine("mock", runtime=runtime)
+    engine._change_state(lambda current: setattr(current, "config", {"mode": "host"}))
+    engine._change_state(lambda current: setattr(current, "phase", "lobby"))
+    server = make_server(engine)
+    thread = threading.Thread(target=server.serve_forever, args=(POLL_S,), daemon=True)
+    thread.start()
+    port = server.server_address[1]
+    headers = {"Host": f"127.0.0.1:{port}", "Origin": f"http://127.0.0.1:{port}",
+               "Content-Type": JSON_TYPE}
+    try:
+        status, raw = send(port, "/api/action", headers, b'{"action":"ready"}')
+        assert status == 200
+        start = json.loads(raw)["state"]["start"]
+        assert start["explicit_ready"] == {"A": True, "B": False}
+        assert start["go"] is None and not engine._mock_launched
+        assert engine.action("simulate_join")[0]
+        go = engine.state.start.go
+        for _ in range(3):
+            status, raw = send(port, "/api/action", headers, b'{"action":"open_game"}')
+            assert status == 409
+            assert json.loads(raw)["state"]["start"]["go"] == go
+        assert engine._mock_launched == {"A", "B"}
+        assert len([line for line in engine.state.logs if "après go (simulé)" in line["msg"]]) == 2
+    finally:
+        engine.shutdown()
+        server.shutdown()
+        server.server_close()
+        thread.join(WAIT_S)

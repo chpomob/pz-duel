@@ -51,6 +51,7 @@ from .platforms import Platform, current
 from .preflight import (
     ABSENT,
     MOD_SRC,
+    MOD_ID,
     PRESENT,
     PreflightResult,
     ModRestoreError,
@@ -130,7 +131,7 @@ from .verdict import (
 PRESETS_DIR = str(paths.resource_root() / "service" / "presets")
 MATCHES_DIR = paths.matches_dir()
 
-ACTIONS = {"start", "cancel", "rematch", "simulate_join", "open_game"}
+ACTIONS = {"start", "cancel", "rematch", "simulate_join", "open_game", "ready", "continue_start"}
 # Le champ objet des réglages (P9F15) : `api.OBJECT_FIELDS` le classe à la frontière.
 SETTINGS_FIELD = "settings"
 DEFAULT_PRESET = "duel_rapide"
@@ -247,12 +248,6 @@ SHARE_UNAVAILABLE_TEXT = (
 # l'autorisent. De `preflight` à la fin du `lobby`, un lancement attend sans onglet ouvert (le
 # premier duel réel a été coupé en `preflight`) ; pendant un duel, l'hôte regarde le jeu.
 IDLE_QUIT_PHASES = ("idle", "over", "error")
-# `open_game` attend l'invité (P9F5) : le monde de l'hôte reste figé jusqu'à son arrivée.
-GUEST_SIDE = "B"
-GUEST_NOT_HERE = (
-    "impossible d'ouvrir le jeu : l'adversaire n'est pas encore connecté. Le jeu s'ouvre dès "
-    "que l'invité est identifié, pour que ton monde ne tourne pas seul en l'attendant."
-)
 # Qui joue (P9F14), choisi au `start` et gardé par la revanche : `host`, le défaut, est le duel
 # d'avant (l'hôte joue A depuis cette machine) ; `referee` : la machine héberge et arbitre, deux
 # invités jouent A et B depuis chez eux. Une décision de session, jamais un réglage de preset.
@@ -445,7 +440,8 @@ def _spawn_detached(command: Sequence[str], cwd: Path, platform: Platform) -> su
 
 
 def launch_client(
-    script: Path, args: Sequence[str], platform: Platform | None = None, *, cwd: Path
+    script: Path, args: Sequence[str], platform: Platform | None = None, *, cwd: Path,
+    dispatch: Callable[[Callable[[], subprocess.Popen]], subprocess.Popen] | None = None,
 ) -> subprocess.Popen:
     """Lance le client, détaché du service, et rend son processus démarré.
 
@@ -453,12 +449,14 @@ def launch_client(
     du dossier du service, celui du téléchargement pour un binaire double-cliqué. Ce n'est pas
     toujours le parent de `script` : sous Linux, le client est un cran au-dessus.
 
+    `dispatch` sérialise le spawn avec l'autorité du lobby, sans inclure l'observation lente.
     Le script Linux garde le client au premier plan et finit toujours par `exit 0` : le code
     ne prouve rien, seul compte qu'il tourne encore au bout de `CLIENT_START_GRACE_S`.
     """
     platform = current() if platform is None else platform
     try:
-        process = _spawn_detached([str(script), *args], cwd, platform)
+        spawn = partial(_spawn_detached, [str(script), *args], cwd, platform)
+        process = spawn() if dispatch is None else dispatch(spawn)
     except OSError as exc:
         raise ClientLaunchError(f"{script.name} ne démarre pas ({exc.strerror})") from exc
     try:
@@ -2434,8 +2432,13 @@ class Engine:
             if client_launcher is None
             else client_launcher
         )
+        self._managed_client_dispatch = client_launcher is None
         self._client: subprocess.Popen | None = None
-        self._client_starting = False
+        self._local_prepared: tuple[str, tuple[Path, Path] | None] | None = None
+        self._local_preparing: str | None = None
+        self._local_launch_go: str | None = None
+        self._local_dispatching: str | None = None
+        self._local_waiter: str | None = None
         self._server_factory = (
             partial(ServerProcess, platform=self._platform)
             if server_factory is None
@@ -2586,6 +2589,9 @@ class Engine:
         self._go_delivered.clear()
         self._mock_participants.clear()
         self._mock_launched.clear()
+        self._local_prepared = None
+        self._local_preparing = self._local_launch_go = self._local_waiter = None
+        self._local_dispatching = None
 
     def _invalidate_start(self, cause: str) -> None:
         """Révoque sous `self.lock`, avant nettoyage lent ou remplacement du lobby.
@@ -2710,7 +2716,7 @@ class Engine:
             or lobby_id != self.state.start.lobby_id
             or self.state.start.phase not in ("readiness", "arrival", "complete")
         ):
-            raise ActionRefused("start lobby unavailable")
+            raise ActionRefused("lobby de démarrage indisponible")
 
     def _start_record(self, transition: str) -> dict:
         """Fige sous `self.lock` les données sans secrets à journaliser après sa sortie."""
@@ -2828,7 +2834,6 @@ class Engine:
         La décision est appliquée puis journalisée hors verrou avant la réponse.
         Si le lobby est invalidé pendant cette écriture, l'appel lève `ActionRefused`
         sans annuler la décision déjà enregistrée dans le journal du lobby d'origine.
-        Le branchement à l'action locale protégée et au lancement relève de P9.
         """
         with self._ready_lock:
             try:
@@ -3078,8 +3083,10 @@ class Engine:
         payload = payload or {}
         if not isinstance(name, str) or name not in ACTIONS:
             return False, f"action inconnue: {name}"
-        if name == "open_game":
+        if name in ("ready", "open_game"):
             return self._open_game()
+        if name == "continue_start":
+            return self._continue_start_action()
         if name == "simulate_join":
             return self._simulate_join()
         with self.lock:
@@ -3151,7 +3158,8 @@ class Engine:
         with self.lock:
             self._require_start_lobby(HOST_SIDE, lobby)
             participants = set(self._mock_participants)
-            if not self._referee():
+            if (not self._referee() and self._local_prepared is not None
+                    and not self.state.start.connected[HOST_SIDE]):
                 participants.add(HOST_SIDE)
         arrivals = {}
         for side in SIDES:
@@ -3160,8 +3168,13 @@ class Engine:
             status = self.start_status(side, lobby)
             with self.lock:
                 self._require_start_lobby(side, lobby)
-                if not status["launch_authorized"] or side in self._mock_launched:
+                self._reconcile_start()
+                if (not status["launch_authorized"] or not self._side_start_status(side)["launch_authorized"]
+                        or side in self._mock_launched or self.state.start.connected[side]
+                        or self.state.start.phase == "complete"):
                     continue
+                if side == HOST_SIDE and not self._referee():
+                    self._local_launch_go = self.state.start.go
                 self._mock_launched.add(side)
                 self.state.log(f"lancement du client {side} après go (simulé)")
                 arrivals[side] = (
@@ -3207,67 +3220,223 @@ class Engine:
         self._release_ports()
         return stopped and not self._stop_incomplete
 
-    def _open_game(self) -> tuple[bool, str]:
-        """Ouvre le client depuis le lobby, l'invité identifié : ailleurs, A est arrêté ou la
-        partie déjà jouée ; avant l'invité, le monde de l'hôte tournerait seul.
+    def _already_launched(self) -> tuple[bool, str]:
+        address = self.state.config.get("host_address", "")
+        return False, f"client PZ déjà lancé : rejoignez {address} depuis celui-ci"
 
-        Le verrou reste libre pendant que `launch_client` regarde le démarrage :
-        `_client_starting` retient donc le second appel, jusqu'à ce que `_client` prenne le relais.
-        """
+    def _prepare_local_client(self) -> tuple[Path, Path] | None:
+        """Contrôles locaux uniquement, hors verrou ; aucun port ni appel HTTP."""
+        if not self.real:
+            return None
+        found = self._client_install()
+        if found is None:
+            raise ClientLaunchError(f"client PZ introuvable ({self._platform.client_program} absent)")
+        try:
+            expected = mod_fingerprint(MOD_SRC)
+            installed = mod_fingerprint(self.zomboid_dir / "mods" / MOD_ID)
+        except OSError as exc:
+            raise ClientLaunchError("mod local illisible : réinstallez le mod avant Ready") from exc
+        if installed != expected:
+            raise ClientLaunchError("mod local absent ou différent : réinstallez le mod avant Ready")
+        return found
+
+    def _prepare_local(self, lobby: str) -> None:
         with self.lock:
-            # P9F14 : en mode arbitre, personne ne joue ici. Refus sans journal ni client.
+            self._require_start_lobby(HOST_SIDE, lobby)
+            if self._local_prepared is not None and self._local_prepared[0] == lobby:
+                return
+            if self._local_preparing == lobby:
+                raise ActionRefused("préparation du client PZ en cours")
+            self._local_preparing = lobby
+        try:
+            prepared = self._prepare_local_client()
+            with self.lock:
+                self._require_start_lobby(HOST_SIDE, lobby)
+                self._local_prepared = (lobby, prepared)
+        finally:
+            with self.lock:
+                if self._local_preparing == lobby:
+                    self._local_preparing = None
+
+    def _local_client_error(self, error: Exception, lobby: str) -> tuple[bool, str]:
+        with self.lock:
+            if self.state.start.lobby_id != lobby:
+                return False, "lobby de démarrage indisponible"
+            # Même un lanceur injecté ne peut faire sortir ses arguments dans une erreur.
+            message = str(error)
+            for key in ("host_password", "password"):
+                secret = self.state.config.get(key)
+                if secret:
+                    message = message.replace(secret, "[redacted]")
+            address = self.state.config.get("host_address", "")
+            message += f" : lancez PZ à la main avec {NO_STEAM_FLAG}, puis rejoignez {address}"
+            self.state.log(message, "warn")
+            return False, message
+
+    def _open_game(self) -> tuple[bool, str]:
+        """Compatibilité : Ready prépare A, puis attend le go commun avant tout client."""
+        with self.lock:
             if self._referee():
                 return False, NO_LOCAL_PLAYER_TEXT
             phase = self.state.phase
             if phase != "lobby":
                 return False, f"impossible d'ouvrir le jeu en phase {phase} : il s'ouvre au lobby"
-            # P9F5 (C2) : `PauseEmpty=true` fige le monde A tant que l'hôte n'y est pas ; s'y
-            # connecter avant l'invité le ferait tourner seul. L'UI lit la même condition.
-            if not self.state.players.get(GUEST_SIDE):
-                return False, GUEST_NOT_HERE
-            if not self.real:
-                self.state.log("lancement du client PZ demandé (simulé)")
-                return True, "client PZ lancé (simulé)"
-            password = self.state.config["host_password"]
-            address = self.state.config["host_address"]
-            if self._client_starting or self._client_alive():
-                return False, f"client PZ déjà lancé : rejoignez {address} depuis celui-ci"
-            self._client_starting = True
+            lobby = self.state.start.lobby_id
+            if self._local_launch_go is not None or self._local_dispatching is not None:
+                return self._already_launched()
         try:
-            return self._open_game_real(password, address)
+            self._prepare_local(lobby)
+            self.submit_ready(HOST_SIDE, lobby)
+            return self._start_local_after_go(lobby)
+        except ActionRefused as exc:
+            return False, str(exc)
+        except (ClientLaunchError, OSError) as exc:
+            return self._local_client_error(exc, lobby)
+
+    def _continue_start_action(self) -> tuple[bool, str]:
+        with self.lock:
+            lobby = self.state.start.lobby_id
+        try:
+            self.continue_start(lobby)
+            with self.lock:
+                self._require_start_lobby(HOST_SIDE, lobby)
+                referee = self._referee()
+                launched = self._local_launch_go is not None or self._local_dispatching is not None
+                connected = self.state.start.connected[HOST_SIDE]
+            if referee:
+                if not self.real:
+                    self._advance_mock_start(lobby)
+                return True, "poursuite en mode dégradé approuvée"
+            if launched or connected:
+                if not self.real:
+                    self._advance_mock_start(lobby)
+                if connected:
+                    return True, "poursuite en mode dégradé approuvée ; camp A déjà connecté"
+                return True, "poursuite en mode dégradé approuvée ; même autorisation de lancement conservée"
+            # Continue ne change jamais la readiness explicite de A.
+            self._prepare_local(lobby)
+            return self._start_local_after_go(lobby)
+        except ActionRefused as exc:
+            return False, str(exc)
+        except (ClientLaunchError, OSError) as exc:
+            return self._local_client_error(exc, lobby)
+
+    def _start_local_after_go(self, lobby: str) -> tuple[bool, str]:
+        if not self.real:
+            self._advance_mock_start(lobby)
+            return True, "préparation enregistrée, lancement après go (simulé)"
+        result = self._dispatch_local_client(lobby)
+        if result is not None:
+            return result
+        with self.lock:
+            self._require_start_lobby(HOST_SIDE, lobby)
+            if self._local_waiter != lobby:
+                self._local_waiter = lobby
+                threading.Thread(target=self._wait_local_start, args=(lobby,),
+                                 name="duel-local-start", daemon=True).start()
+        return True, "préparation enregistrée ; en attente de l'adversaire ou d'une décision de l'hôte"
+
+    def _wait_local_start(self, lobby: str) -> None:
+        try:
+            while not self._stop.wait(self.go_timing["go_poll_s"]):
+                # Opération directe : pas de requête HTTP artificielle ni de délai réseau.
+                self.start_status(HOST_SIDE, lobby)
+                if self._dispatch_local_client(lobby) is not None:
+                    return
+        except ActionRefused:
+            pass
+        except (ClientLaunchError, OSError) as exc:
+            self._local_client_error(exc, lobby)
         finally:
             with self.lock:
-                self._client_starting = False
+                if self._local_waiter == lobby:
+                    self._local_waiter = None
 
-    def _client_alive(self) -> bool:
-        return self._client is not None and self._client.poll() is None
+    def _require_local_go(self, lobby: str, go: str) -> None:
+        self._require_start_lobby(HOST_SIDE, lobby)
+        self._reconcile_start()
+        start = self.state.start
+        if start.connected[HOST_SIDE] or start.phase == "complete":
+            raise ActionRefused("client PZ déjà connecté ou démarrage terminé")
+        if (self._referee() or start.go != go or not go or start.timeout_latched
+                or start.pending_decision is not None):
+            raise ActionRefused("lancement local en attente d'une autorisation valide ou d'une décision de l'hôte")
 
-    def _open_game_real(self, password: str, address: str) -> tuple[bool, str]:
-        """Lance le client de l'hôte vers le serveur A. La commande n'est jamais journalisée.
-
-        Les serveurs tournent sans Steam, le client aussi, et par son seul programme : Steam ne
-        rendrait aucun constat du lancement. Un succès dit que le client tourne, pas qu'il
-        est connecté.
-        """
-        args = [NO_STEAM_FLAG, "+connect", address, "+password", password]
-        found = self._client_install()
-        try:
-            if found is None:
-                program = self._platform.client_program
-                raise ClientLaunchError(f"client PZ introuvable ({program} absent)")
-            script, folder = found
-            client = self._client_launcher(script, args, cwd=folder)
-        except ClientLaunchError as exc:
-            manual = f"lancez PZ à la main avec {NO_STEAM_FLAG}, puis rejoignez {address}"
-            message = f"{exc} : {manual}"
-            with self.lock:
+    def _dispatch_local_client(self, lobby: str) -> tuple[bool, str] | None:
+        # Observer un processus peut être lent. Aucune autorisation prise avant cette
+        # observation ne vaut décision de lancement : tout est revérifié ensuite.
+        alive = self._client_alive()
+        with self.lock:
+            self._require_start_lobby(HOST_SIDE, lobby)
+            self._reconcile_start()
+            start = self.state.start
+            if start.connected[HOST_SIDE]:
+                return True, "camp A déjà connecté ; connexion existante conservée"
+            if start.phase == "complete":
+                return True, "démarrage déjà terminé"
+            if self._local_launch_go is not None or self._local_dispatching is not None:
+                return self._already_launched()
+            if not start.go or start.timeout_latched or start.pending_decision is not None:
+                return None
+            go = start.go
+            self._require_local_go(lobby, go)
+            if self._local_prepared is None or self._local_prepared[0] != lobby:
+                return None
+            found = self._local_prepared[1]
+            if alive:
+                self._local_launch_go = go
+                self._go_delivered.add(HOST_SIDE)
+                message = self._already_launched()[1]
                 self.state.log(message, "warn")
-            return False, message
+                return True, message
+            # Réserve le travail concurrent ; le spawn natif ne consomme le lancement
+            # qu'après création du processus. Un échec avant spawn permet un nouvel essai.
+            self._local_dispatching = go
+            password = self.state.config["host_password"]
+            address = self.state.config["host_address"]
+        try:
+            script, folder = found
+            args = [NO_STEAM_FLAG, "+connect", address, "+password", password]
+            if self._managed_client_dispatch:
+                # Le spawn réel et la dernière validation sont atomiques face à cancel.
+                # L'observation du processus dans launch_client reste hors verrou.
+                def dispatch(spawn):
+                    with self.lock:
+                        self._require_local_go(lobby, go)
+                        if self._local_dispatching != go or self._local_launch_go is not None:
+                            raise ActionRefused("lancement local déjà effectué")
+                        client = spawn()
+                        self._local_launch_go = go
+                        self._go_delivered.add(HOST_SIDE)
+                        return client
+                client = self._client_launcher(script, args, cwd=folder, dispatch=dispatch)
+            else:
+                # Le lanceur injecté représente l'opération de dispatch complète.
+                with self.lock:
+                    self._require_local_go(lobby, go)
+                    self._local_launch_go = go
+                    self._go_delivered.add(HOST_SIDE)
+                client = self._client_launcher(script, args, cwd=folder)
+        except (ClientLaunchError, OSError) as exc:
+            return self._local_client_error(exc, lobby)
+        finally:
+            with self.lock:
+                if self.state.start.lobby_id == lobby and self._local_dispatching == go:
+                    self._local_dispatching = None
         message = f"client PZ lancé sans Steam : vérifiez en jeu la connexion à {address}"
         with self.lock:
             self._client = client
-            self.state.log(message)
+            if self.state.start.lobby_id == lobby:
+                self.state.log(message)
         return True, message
+
+    @property
+    def _client_starting(self) -> bool:
+        """Vue historique du lancement en cours, dérivée de sa réservation unique."""
+        return self._local_dispatching is not None
+
+    def _client_alive(self) -> bool:
+        return self._client is not None and self._client.poll() is None
 
     def _client_install(self) -> tuple[Path, Path] | None:
         """Rend le programme client et le dossier de jeu détecté, ou `None` sans client."""
@@ -4415,7 +4584,7 @@ class Engine:
             lobby = self.state.start.lobby_id
         # Readiness, go et arrivées utilisent le même coordinateur que le mode réel.
         while True:
-            if not self._sleep(0.3):
+            if not self._sleep(self.go_timing["go_poll_s"]):
                 return self._cancel_state()
             try:
                 self._advance_mock_start(lobby)

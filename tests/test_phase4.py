@@ -1032,7 +1032,7 @@ def test_p4_refused_simulated_join_releases_its_slot(coordinator, monkeypatch):
 
     with monkeypatch.context() as patch:
         patch.setattr(engine, "submit_ready", cancelled_ready)
-        assert engine.action("simulate_join") == (False, "start lobby unavailable")
+        assert engine.action("simulate_join") == (False, "lobby de démarrage indisponible")
     assert engine._mock_participants == set()
     assert engine.snapshot()["start"]["explicit_ready"] == {"A": False, "B": False}
     engine._stop.clear()
@@ -1056,7 +1056,7 @@ def test_p4_refused_old_simulated_join_preserves_new_lobby_slot(coordinator, mon
         return submit_ready(side, lobby_id)
 
     monkeypatch.setattr(engine, "submit_ready", replaced_lobby_ready)
-    assert engine.action("simulate_join") == (False, "start lobby unavailable")
+    assert engine.action("simulate_join") == (False, "lobby de démarrage indisponible")
     assert engine.snapshot()["start"]["lobby_id"] != old_lobby
     side = "A" if engine._referee() else "B"
     assert engine._mock_participants == {side}
@@ -1499,3 +1499,406 @@ def test_p8_generated_gate_reopens_real_latch_and_rejects_rematch(
         assert done.returncode == 1 and len(launches(args)) == 1
         assert b"new file" in done.stdout.lower() and b"optional code" in done.stdout.lower()
         assert engine.state.start.explicit_ready == {"A": False, "B": False}
+
+
+# P9: protected host actions and the service-managed client dispatch.
+@pytest.fixture
+def local_host(runtime, tmp_path, monkeypatch):
+    import shutil
+    from service.preflight import MOD_SRC
+
+    runtime.update(go_timeout_s=12, go_poll_s=0.25, go_request_timeout_s=2)
+    mono = SimpleNamespace(now=10.0)
+    calls = []
+    process = SimpleNamespace(poll=lambda: None)
+    engine = Engine("real", runtime=runtime, zomboid_dir=tmp_path / "Zomboid",
+                    monotonic=lambda: mono.now,
+                    client_launcher=lambda *args, **kw: calls.append((args, kw)) or process)
+    shutil.copytree(MOD_SRC, engine.zomboid_dir / "mods" / "duelcore")
+    monkeypatch.setattr(engine, "_client_install", lambda: (tmp_path / "client", tmp_path))
+    engine._change_state(lambda current: setattr(current, "config", {
+        "mode": "host", "host_address": "127.0.0.1:17261",
+        "host_password": "secret-A", "password": "secret-B",
+    }))
+    engine._change_state(lambda current: setattr(current, "phase", "lobby"))
+    yield engine, mono, calls, process
+    engine.shutdown()
+
+
+@pytest.fixture
+def local_observation(local_host, tmp_path):
+    engine, mono, _, _ = local_host
+    match = CoordinatorMatch(engine, tmp_path / "local-observation", mono)
+    yield match
+    match.close()
+
+
+@pytest.mark.parametrize("order", [("A", "B"), ("B", "A")])
+@pytest.mark.parametrize("action", ["ready", "open_game"])
+def test_p9_local_readiness_orders_without_presence(local_host, order, action):
+    from doubles.waiting import wait_until
+
+    engine, mono, calls, process = local_host
+    lobby = engine.state.start.lobby_id
+    for index, side in enumerate(order):
+        if side == "A":
+            assert engine.action(action)[0]
+        else:
+            engine.submit_ready("B", lobby)
+        start = engine.snapshot()["start"]
+        assert start["explicit_ready"][side]
+        assert start["connected"] == {"A": False, "B": False}
+        if index == 0:
+            assert start["go"] is None and not calls
+    wait_until(lambda: len(calls) == 1, what="single local dispatch")
+    go = engine.state.start.go
+    for _ in range(5):
+        engine.snapshot()
+        engine.start_status("B", lobby)
+        engine.action(action)
+    assert engine.state.start.go == go
+    assert not engine.snapshot()["start"]["start_eligible"]
+    assert len(calls) == 1
+    process.poll = lambda: 0
+    engine.action(action)
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("failure", ["mod", "client"])
+def test_p9_failed_preparation_does_not_record_readiness_and_is_retryable(local_host, monkeypatch, failure):
+    from service.preflight import MOD_SRC
+
+    engine, mono, calls, process = local_host
+    if failure == "mod":
+        installed = engine.zomboid_dir / "mods" / "duelcore" / "broken"
+        installed.write_text("drift")
+    else:
+        monkeypatch.setattr(engine, "_client_install", lambda: None)
+    ok, message = engine.action("ready")
+    assert not ok and "secret-A" not in message
+    assert not engine.state.start.explicit_ready["A"]
+    assert engine.state.start.go is None and not calls
+    if failure == "mod":
+        installed.unlink()
+    else:
+        monkeypatch.setattr(engine, "_client_install", lambda: (MOD_SRC / "client", MOD_SRC))
+    assert engine.action("ready")[0]
+    assert engine.state.start.explicit_ready["A"]
+
+
+@pytest.mark.parametrize("barrier", ["preparation", "process", "dispatch"])
+@pytest.mark.parametrize("invalidation", ["cancel", "replacement", "timeout"])
+def test_p9_delayed_local_work_rechecks_authority(local_host, monkeypatch, barrier, invalidation):
+    engine, mono, calls, process = local_host
+    lobby = engine.state.start.lobby_id
+    engine.submit_ready("B", lobby)
+    entered, resume = Event(), Event()
+    name = {"preparation": "_prepare_local_client", "process": "_client_alive",
+            "dispatch": "_dispatch_local_client"}[barrier]
+    original = getattr(engine, name)
+
+    def delayed(*args, **kwargs):
+        entered.set()
+        assert resume.wait(5)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(engine, name, delayed)
+    with ThreadPoolExecutor(1) as pool:
+        result = pool.submit(engine.action, "ready")
+        assert entered.wait(5)
+        # These operations must remain responsive while file/process work waits.
+        assert engine.snapshot()["phase"] == "lobby"
+        if invalidation == "cancel":
+            assert engine.action("cancel")[0]
+        elif invalidation == "replacement":
+            with engine.lock:
+                engine._open_start()
+        else:
+            mono.now += 12
+            assert engine.snapshot()["start"]["timeout_latched"]
+        resume.set()
+        result.result(5)
+    assert calls == []
+    if invalidation != "timeout":
+        assert engine.state.start.go is None
+    if barrier == "preparation" and invalidation != "timeout":
+        assert not engine.state.start.explicit_ready["A"]
+
+
+def test_p9_timeout_continuation_renews_same_go_without_relaunch(local_host):
+    from doubles.waiting import wait_until
+
+    engine, mono, calls, process = local_host
+    assert engine.action("ready")[0]
+    mono.now += 12
+    assert engine.snapshot()["start"]["timeout_latched"]
+    assert calls == []
+    # Late explicit readiness cannot authorize a launch.
+    engine.submit_ready("B", engine.state.start.lobby_id)
+    assert engine.state.start.go is None
+    assert engine.action("continue_start")[0]
+    wait_until(lambda: len(calls) == 1, what="degraded go dispatch")
+    go = engine.state.start.go
+    for _ in range(2):
+        mono.now += 12
+        assert engine.snapshot()["start"]["timeout_latched"]
+        assert not engine.start_status("B", engine.state.start.lobby_id)["launch_authorized"]
+        assert engine.action("continue_start")[0]
+        start = engine.snapshot()["start"]
+        assert not start["timeout_latched"] and start["remaining_s"] == 12
+        assert start["go"] == go and not start["start_eligible"]
+        assert len(calls) == 1
+    assert engine.state.start.explicit_ready == {"A": True, "B": True}
+    assert {"cause": "timeout_continuation", "phase": "readiness", "missing": ["B"]} in engine.state.start.degraded_causes
+
+
+def test_p9_referee_has_no_local_readiness_or_launch(local_host):
+    engine, mono, calls, process = local_host
+    engine._change_state(lambda current: current.config.update(mode="referee"))
+    for action in ("ready", "open_game"):
+        assert engine.action(action) == (False, "refused, reason: no_local_player")
+    assert engine.state.start.explicit_ready == {"A": False, "B": False}
+    mono.now += 12
+    assert engine.action("continue_start")[0]
+    assert engine.state.start.go
+    assert not calls and not engine.state.start.explicit_ready["A"]
+
+
+def test_p9_concurrent_local_actions_dispatch_once(local_host):
+    engine, mono, calls, process = local_host
+    engine.submit_ready("B", engine.state.start.lobby_id)
+    with ThreadPoolExecutor(8) as pool:
+        list(pool.map(lambda _: engine.action("ready"), range(16)))
+    assert engine.state.start.explicit_ready == {"A": True, "B": True}
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("decision", ["cancel", "timeout", "replacement", "connected", "complete"])
+def test_p9_native_spawn_has_final_atomic_authority_check(local_host, local_observation, monkeypatch, decision):
+    from service import engine as engine_module
+
+    engine, mono, calls, process = local_host
+    engine._managed_client_dispatch = True
+    engine._client_launcher = engine_module.launch_client
+    engine.submit_ready("B", engine.state.start.lobby_id)
+    before, resume = Event(), Event()
+    real_launch = engine_module.launch_client
+
+    def delayed_launch(*args, **kwargs):
+        before.set()
+        assert resume.wait(5)
+        return real_launch(*args, **kwargs)
+
+    engine._client_launcher = delayed_launch
+    monkeypatch.setattr(engine_module, "_spawn_detached", lambda *args: calls.append(args) or process)
+    process.wait = lambda timeout: (_ for _ in ()).throw(engine_module.subprocess.TimeoutExpired("client", timeout))
+    with ThreadPoolExecutor(1) as pool:
+        answer = pool.submit(engine.action, "ready")
+        assert before.wait(5)
+        if decision == "cancel":
+            assert engine.action("cancel")[0]
+        elif decision == "replacement":
+            with engine.lock:
+                engine._open_start()
+        elif decision in ("connected", "complete"):
+            players = {"A": "manual A"}
+            if decision == "complete":
+                players["B"] = "manual B"
+            local_observation.observe(**players)
+        else:
+            mono.now += 12
+            assert engine.snapshot()["start"]["timeout_latched"]
+        resume.set()
+        assert not answer.result(5)[0]
+    assert not calls
+    if decision == "timeout":
+        go = engine.state.start.go
+        assert engine.action("continue_start")[0]
+        assert engine.state.start.go == go and len(calls) == 1
+
+
+@pytest.mark.parametrize("waiter", [False, True])
+def test_p9_manual_host_connection_prevents_duplicate_local_launch(local_host, local_observation, waiter):
+    from doubles.waiting import wait_until
+
+    engine, mono, calls, process = local_host
+    lobby = engine.state.start.lobby_id
+    if waiter:
+        assert engine.action("ready")[0]
+    local_observation.observe(A="manual A")
+    assert engine.state.start.pending_decision == {"cause": "legacy_bypass", "side": "A"}
+    if not waiter:
+        assert engine.action("ready")[0]
+    engine.submit_ready("B", lobby)
+    if waiter:
+        engine.continue_start(lobby)
+        wait_until(lambda: engine._local_waiter is None, what="connected host stops local waiter")
+    else:
+        assert engine.action("continue_start")[0]
+    assert engine.state.start.go and engine.state.start.implicit_ready["A"]
+    assert engine.state.players["A"] == "manual A"
+    assert engine.action("ready")[0]
+    assert calls == [] and engine._local_launch_go is None
+
+
+def test_p9_completed_start_never_launches_a_replacement_client(local_host, local_observation):
+    engine, mono, calls, process = local_host
+    lobby = engine.state.start.lobby_id
+    # Ready without local dispatch, then accept manually observed connections.
+    engine.submit_ready("A", lobby)
+    engine.submit_ready("B", lobby)
+    local_observation.observe(A="manual A", B="manual B")
+    assert engine.state.start.phase == "complete"
+    local_observation.observe(A=None)
+    assert engine.action("ready") == (True, "démarrage déjà terminé")
+    assert calls == []
+
+
+@pytest.mark.parametrize("waiter", [False, True])
+def test_p9_existing_service_client_receives_go_and_visible_guidance(local_host, local_observation, waiter):
+    from doubles.waiting import wait_until
+
+    engine, mono, calls, process = local_host
+    # The process survives from the previous lobby, unlike its delivery markers.
+    engine._client = process
+    with engine.lock:
+        engine._open_start()
+    lobby = engine.state.start.lobby_id
+    if waiter:
+        assert engine.action("ready")[0]
+        engine.submit_ready("B", lobby)
+        wait_until(lambda: engine._local_launch_go is not None, what="existing client receives go")
+        wait_until(lambda: engine._local_waiter is None, what="existing client stops local waiter")
+    else:
+        engine.submit_ready("B", lobby)
+        ok, message = engine.action("ready")
+        assert ok and "client PZ déjà lancé" in message
+    assert engine._local_launch_go == engine.state.start.go
+    assert "A" in engine._go_delivered
+    assert any("rejoignez 127.0.0.1:17261 depuis celui-ci" in row["msg"]
+               for row in engine.snapshot()["logs"])
+    local_observation.observe(A="existing client A")
+    assert engine.state.start.degraded_causes == []
+    assert calls == []
+
+
+@pytest.mark.parametrize("retry", ["ready", "continue_start"])
+def test_p9_native_spawn_oserror_leaves_same_go_retryable(local_host, monkeypatch, retry):
+    from service import engine as engine_module
+
+    engine, mono, calls, process = local_host
+    engine._managed_client_dispatch = True
+    engine._client_launcher = engine_module.launch_client
+    process.wait = lambda timeout: (_ for _ in ()).throw(engine_module.subprocess.TimeoutExpired("client", timeout))
+
+    def spawn(*args):
+        calls.append(args)
+        if len(calls) == 1:
+            raise OSError(11, "Resource temporarily unavailable")
+        return process
+
+    monkeypatch.setattr(engine_module, "_spawn_detached", spawn)
+    engine.submit_ready("B", engine.state.start.lobby_id)
+    ok, message = engine.action("ready")
+    assert not ok and "ne démarre pas" in message
+    assert engine._client is None and engine._local_launch_go is None
+    assert not engine._client_starting
+    assert engine.state.start.explicit_ready == {"A": True, "B": True}
+    go = engine.state.start.go
+    if retry == "continue_start":
+        mono.now += 12
+        assert engine.snapshot()["start"]["timeout_latched"]
+    assert engine.action(retry)[0]
+    assert engine._client is process and engine._local_launch_go == go
+    assert engine.state.start.go == go and len(calls) == 2
+    assert not engine.action("ready")[0]
+    assert len(calls) == 2
+
+
+def test_p9_local_poll_uses_configured_cadence_without_http(local_host, monkeypatch):
+    engine, mono, calls, process = local_host
+    lobby = engine.state.start.lobby_id
+    waits = []
+
+    def wait(seconds):
+        waits.append(seconds)
+        if len(waits) == 2:
+            return True
+        return False
+
+    monkeypatch.setattr(engine._stop, "wait", wait)
+    engine._wait_local_start(lobby)
+    assert waits == [0.25, 0.25]
+    assert calls == []
+    assert engine.snapshot()["start"]["go_request_timeout_s"] == 2
+
+
+def test_p9_local_launch_error_redacts_and_keeps_readiness_and_go(local_host):
+    from service.engine import ClientLaunchError
+
+    engine, mono, calls, process = local_host
+    def refused(*args, **kwargs):
+        calls.append(1)
+        raise ClientLaunchError("refused secret-A secret-B")
+    engine._client_launcher = refused
+    engine.submit_ready("B", engine.state.start.lobby_id)
+    ok, message = engine.action("ready")
+    assert not ok
+    assert "secret-A" not in message and "secret-B" not in message
+    assert "à la main" in message
+    assert engine.state.start.explicit_ready == {"A": True, "B": True}
+    go = engine.state.start.go
+    for _ in range(3):
+        engine.action("ready")
+        engine.snapshot()
+    assert len(calls) == 1 and engine.state.start.go == go
+
+
+def test_p9_local_bypass_needs_protected_continuation(local_host, tmp_path):
+    engine, mono, calls, process = local_host
+    observation = CoordinatorMatch(engine, tmp_path / "bypass", SimpleNamespace(now=0))
+    try:
+        observation.observe(B="manual B")
+    finally:
+        observation.close()
+    assert engine.action("ready")[0]
+    engine.submit_ready("B", engine.state.start.lobby_id)
+    before = engine.snapshot()["start"]
+    assert before["explicit_ready"] == {"A": True, "B": True}
+    assert before["pending_decision"] == {"cause": "legacy_bypass", "side": "B"}
+    assert before["go"] is None and calls == []
+    assert engine.action("continue_start")[0]
+    start = engine.snapshot()["start"]
+    assert start["go"] and start["implicit_ready"]["B"]
+    assert start["degraded_causes"] == [{"cause": "legacy_bypass", "side": "B"}]
+    assert not start["start_eligible"] and len(calls) == 1
+    assert not engine.action("continue_start")[0]
+    assert len(calls) == 1
+
+
+def test_p9_action_polling_and_continuation_journal_are_idempotent(local_host, tmp_path):
+    engine, mono, calls, process = local_host
+    match = CoordinatorMatch(engine, tmp_path / "action-journal", SimpleNamespace(now=0))
+    engine._match = match
+    try:
+        assert engine.action("ready")[0]
+        for _ in range(3):
+            assert engine.action("ready")[0]
+            engine.snapshot()
+        mono.now += 12
+        for _ in range(3):
+            assert engine.snapshot()["start"]["timeout_latched"]
+        assert engine.action("continue_start")[0]
+        for _ in range(3):
+            engine.action("open_game")
+            engine.snapshot()
+        records = start_records(match._journal.path)
+        assert [(r["data"]["start"], r.get("side")) for r in records] == [
+            ("ready", "A"), ("timeout", None), ("continue", None), ("go", None)
+        ]
+        assert len(calls) == 1
+        assert "secret-A" not in match._journal.path.read_text()
+        assert "secret-B" not in match._journal.path.read_text()
+    finally:
+        engine._match = None
+        match.close()
