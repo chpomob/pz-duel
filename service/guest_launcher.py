@@ -122,6 +122,8 @@ $ErrorActionPreference = 'Stop'
 $ClientName = 'ProjectZomboid64.exe'
 $ModId = 'duelcore'
 $Damaged = 'This launcher file is damaged. Ask the host for a new one.'
+$BadStart = 'The readiness service could not be reached or returned an invalid response. Reopen this file to retry; if it persists, contact the host.'
+$NewInvitation = 'This invitation is no longer valid. Ask the host for the new file and optional code.'
 $CodeChars = 16
 $StartSeconds = 30
 $SettleSeconds = 5
@@ -217,6 +219,207 @@ function Read-Join([string[]]$Lines, [int]$Data) {
     $wait = $Lines[$Data + 2].Split(' ')
     if ($wait.Count -ne 2 -or $wait[0] -cne '::PZDUEL-WAIT' -or -not $wait[1]) { throw $Damaged }
     $join
+}
+
+function Test-Number($Value) {
+    ($Value -is [int] -or $Value -is [long] -or $Value -is [double] -or $Value -is [decimal]) -and
+        -not [double]::IsNaN([double]$Value) -and -not [double]::IsInfinity([double]$Value)
+}
+
+# ConvertFrom-Json alone accepts ambiguous duplicate keys, and on some versions comments
+# and trailing commas. Check JSON tokens first, including escaped duplicate property names.
+function Read-StrictJson([string]$Raw) {
+    if (-not $Raw.Trim().StartsWith('{') -or -not $Raw.Trim().EndsWith('}')) { throw $BadStart }
+    $pattern = '"(?:[^"\\\x00-\x1f]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*"|true|false|null|-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?|[{}\[\],:]'
+    $tokens = [regex]::Matches($Raw, $pattern)
+    $stack = New-Object Collections.Stack
+    $position = 0
+    $previous = ''
+    for ($i = 0; $i -lt $tokens.Count; $i++) {
+        $match = $tokens[$i]
+        if ($Raw.Substring($position, $match.Index - $position) -match '[^\x20\t\r\n]') { throw $BadStart }
+        $position = $match.Index + $match.Length
+        $token = $match.Value
+        # JSON numbers cannot be adjacent tokens (010 is accepted as octal by .NET).
+        if ($token -match '^-?[0-9]' -and $position -lt $Raw.Length -and
+            $Raw.Substring($position, 1) -cnotmatch '[\x20\t\r\n,}\]]') { throw $BadStart }
+        if ($token -eq '{') {
+            $stack.Push([Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase))
+        } elseif ($token -eq '[') {
+            $stack.Push($null)
+        } elseif ($token -eq '}' -or $token -eq ']') {
+            if ($previous -eq ',' -or $stack.Count -eq 0) { throw $BadStart }
+            [void]$stack.Pop()
+        } elseif ($token.StartsWith('"') -and $i + 1 -lt $tokens.Count -and $tokens[$i + 1].Value -eq ':') {
+            if ($stack.Count -eq 0 -or $null -eq $stack.Peek()) { throw $BadStart }
+            $key = (ConvertFrom-Json ('{"key":' + $token + '}')).key
+            if (-not $stack.Peek().Add($key)) { throw $BadStart }
+        }
+        $previous = $token
+    }
+    if ($stack.Count -ne 0 -or $Raw.Substring($position) -match '[^\x20\t\r\n]') { throw $BadStart }
+    $value = ConvertFrom-Json $Raw
+    if ($null -eq $value -or $value -isnot [pscustomobject]) { throw $BadStart }
+    $value
+}
+
+function Read-Context([string[]]$Lines, [int]$Data) {
+    try {
+        $encoded = $Lines[$Data + 2].Split(' ')[1]
+        $context = Read-StrictJson ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($encoded)))
+        $keys = @('side', 'lobby_id', 'token', 'ready_url', 'status_url', 'go_timeout_s', 'go_poll_s', 'go_request_timeout_s')
+        if (@($context.PSObject.Properties).Count -ne $keys.Count) { throw $Damaged }
+        foreach ($key in $keys) {
+            if ($context.PSObject.Properties.Name -cnotcontains $key) { throw $Damaged }
+        }
+        if ($context.side -isnot [string] -or $context.side -cnotin @('A', 'B')) { throw $Damaged }
+        foreach ($key in @('lobby_id', 'token')) {
+            if ($context.$key -isnot [string] -or $context.$key -cnotmatch '^[0-9a-f]{32}$') { throw $Damaged }
+        }
+        foreach ($key in @('go_timeout_s', 'go_poll_s', 'go_request_timeout_s')) {
+            if (-not (Test-Number $context.$key) -or $context.$key -le 0) { throw $Damaged }
+        }
+        $origin = $null
+        foreach ($key in @('ready_url', 'status_url')) {
+            if ($context.$key -isnot [string]) { throw $Damaged }
+            $url = [uri]$context.$key
+            $route = if ($key -eq 'ready_url') { 'ready' } else { 'start' }
+            if (-not $url.IsAbsoluteUri -or $url.Scheme -cne 'http' -or $url.UserInfo -or
+                $url.Query -or $url.Fragment -or $url.AbsolutePath -cne ('/' + $context.token + '/' + $route)) {
+                throw $Damaged
+            }
+            if ($origin -and $url.Authority -cne $origin) { throw $Damaged }
+            $origin = $url.Authority
+        }
+        $context
+    } catch {
+        throw $Damaged
+    }
+}
+
+function Read-StartResponse($Context, [string]$Method, [double]$RequestSeconds) {
+    $handler = $null
+    $http = $null
+    $request = $null
+    $response = $null
+    try {
+        $handler = New-Object Net.Http.HttpClientHandler
+        $handler.AllowAutoRedirect = $false
+        $handler.UseProxy = $false
+        $http = New-Object Net.Http.HttpClient($handler)
+        $http.Timeout = [TimeSpan]::FromSeconds($RequestSeconds)
+        $http.MaxResponseContentBufferSize = 65536
+        $url = if ($Method -eq 'POST') { $Context.ready_url } else { $Context.status_url }
+        $request = New-Object Net.Http.HttpRequestMessage([Net.Http.HttpMethod]::new($Method), $url)
+        if ($Method -eq 'POST') {
+            $body = @{side = $Context.side; lobby_id = $Context.lobby_id} | ConvertTo-Json -Compress
+            $request.Content = New-Object Net.Http.StringContent($body, [Text.Encoding]::UTF8, 'application/json')
+        }
+        # ResponseContentRead (the default) keeps the body within this same request timeout.
+        $pending = $http.SendAsync($request)
+        if (-not $pending.Wait($http.Timeout)) { throw $BadStart }
+        $response = $pending.GetAwaiter().GetResult()
+        if ([int]$response.StatusCode -in @(403, 404, 410)) { throw $NewInvitation }
+        if ([int]$response.StatusCode -ne 200 -or $response.Content.Headers.ContentType.MediaType -cne 'application/json') {
+            throw $BadStart
+        }
+        Read-StrictJson ($response.Content.ReadAsStringAsync().GetAwaiter().GetResult())
+    } catch {
+        if ($_.Exception.Message -eq $NewInvitation) { throw $NewInvitation }
+        throw $BadStart
+    } finally {
+        if ($null -ne $response) { $response.Dispose() }
+        if ($null -ne $request) { $request.Dispose() }
+        if ($null -ne $http) { $http.Dispose() }
+        if ($null -ne $handler) { $handler.Dispose() }
+    }
+}
+
+function Assert-StartReason($Reason, [bool]$Pending) {
+    if ($Reason -isnot [pscustomobject] -or $Reason.cause -isnot [string]) { throw $BadStart }
+    if ($Reason.cause -ceq 'legacy_bypass') {
+        if (@($Reason.PSObject.Properties).Count -ne 2 -or $Reason.side -isnot [string] -or
+            $Reason.side -cnotin @('A', 'B')) { throw $BadStart }
+    } else {
+        $expected = if ($Pending) { 'timeout' } else { 'timeout_continuation' }
+        if ($Reason.cause -cne $expected -or @($Reason.PSObject.Properties).Count -ne 3 -or
+            $Reason.phase -isnot [string] -or $Reason.phase -cnotin @('readiness', 'arrival') -or
+            $Reason.missing -isnot [array]) { throw $BadStart }
+        foreach ($side in $Reason.missing) {
+            if ($side -isnot [string] -or $side -cnotin @('A', 'B')) { throw $BadStart }
+        }
+    }
+}
+
+function Assert-StartStatus($Status, $Context) {
+    # Check the service's UTC marker as data only; never compare it with a local clock.
+    $endKey = 'dead' + 'line'
+    $keys = @('side', 'lobby_id', 'phase', 'explicit_ready', 'implicit_ready', 'connected', 'go',
+        $endKey, 'remaining_s', 'timeout_latched', 'timeout_missing', 'pending_decision', 'degraded',
+        'degraded_causes', 'start_eligible', 'go_poll_s', 'go_request_timeout_s', 'launch_authorized')
+    if (@($Status.PSObject.Properties).Count -ne $keys.Count) { throw $BadStart }
+    foreach ($key in $keys) {
+        if ($Status.PSObject.Properties.Name -cnotcontains $key) { throw $BadStart }
+    }
+    foreach ($key in @('side', 'lobby_id', 'phase')) {
+        if ($Status.$key -isnot [string]) { throw $BadStart }
+    }
+    if ($Status.side -cne $Context.side -or $Status.lobby_id -cne $Context.lobby_id -or
+        $Status.phase -ceq 'terminated') { throw $NewInvitation }
+    foreach ($key in @('explicit_ready', 'implicit_ready', 'connected', 'timeout_latched',
+                       'degraded', 'start_eligible', 'launch_authorized')) {
+        if ($Status.$key -isnot [bool]) { throw $BadStart }
+    }
+    foreach ($key in @($endKey, 'remaining_s', 'go_poll_s', 'go_request_timeout_s')) {
+        if (-not (Test-Number $Status.$key) -or $Status.$key -lt 0) { throw $BadStart }
+    }
+    if ($Status.go_poll_s -le 0 -or $Status.go_request_timeout_s -le 0 -or
+        $Status.phase -cnotin @('readiness', 'arrival') -or -not $Status.explicit_ready -or
+        $Status.timeout_missing -isnot [array] -or $Status.degraded_causes -isnot [array] -or
+        ($null -ne $Status.pending_decision -and $Status.pending_decision -isnot [pscustomobject])) { throw $BadStart }
+    foreach ($side in $Status.timeout_missing) {
+        if ($side -isnot [string] -or $side -cnotin @('A', 'B')) { throw $BadStart }
+    }
+    foreach ($reason in $Status.degraded_causes) { Assert-StartReason $reason $false }
+    if ($null -ne $Status.pending_decision) { Assert-StartReason $Status.pending_decision $true }
+    if ($Status.degraded -ne ($Status.degraded_causes.Count -gt 0) -or
+        (-not $Status.timeout_latched -and $Status.timeout_missing.Count -gt 0)) { throw $BadStart }
+    if ($Status.launch_authorized) {
+        if ($Status.phase -cne 'arrival' -or $Status.go -isnot [string] -or
+            $Status.go -cnotmatch '^[0-9a-f]{32}$' -or $Status.timeout_latched -or
+            $null -ne $Status.pending_decision -or $Status.remaining_s -le 0) { throw $BadStart }
+    } elseif ($null -ne $Status.go) { throw $BadStart }
+}
+
+function Wait-Go($Context) {
+    Add-Type -AssemblyName System.Net.Http
+    $status = Read-StartResponse $Context 'POST' $Context.go_request_timeout_s
+    Assert-StartStatus $status $Context
+    # Bound a broken service that keeps returning pending, without inventing an expiry
+    # or consulting the guest wall clock. Only the service can declare timeout or go.
+    $maxPolls = [Math]::Min(1000000, [Math]::Ceiling($Context.go_timeout_s / $Context.go_poll_s) + 1)
+    for ($poll = 0; $poll -le $maxPolls; $poll++) {
+        Assert-StartStatus $status $Context
+        if ($status.timeout_latched) {
+            throw 'The service wait timed out. Contact the host, then reopen this file after the host continues.'
+        }
+        if ($status.launch_authorized) { return }
+        if ($status.remaining_s -le 0 -or $poll -eq $maxPolls) { throw $BadStart }
+        $remaining = [Math]::Ceiling($status.remaining_s).ToString('0', [Globalization.CultureInfo]::InvariantCulture)
+        Write-Host ($remaining + ' seconds remaining (service). Waiting for the host...')
+        # Current service timing may shorten a wait, but cannot enlarge the saved
+        # bounds or overflow Start-Sleep's Int32 millisecond argument.
+        $pollSeconds = [Math]::Min([double]$status.go_poll_s, [double]$Context.go_poll_s)
+        $pollSeconds = [Math]::Min($pollSeconds, [double]$status.remaining_s)
+        $pollSeconds = [Math]::Min($pollSeconds, [double]$Context.go_timeout_s)
+        $pollMs = [Math]::Min([double][int]::MaxValue, [Math]::Ceiling($pollSeconds * 1000))
+        Start-Sleep -Milliseconds $pollMs
+        $requestSeconds = [Math]::Min([double]$status.go_request_timeout_s, [double]$Context.go_request_timeout_s)
+        $requestSeconds = [Math]::Min($requestSeconds, [double]$status.remaining_s)
+        $requestSeconds = [Math]::Min($requestSeconds, [double]$Context.go_timeout_s)
+        $status = Read-StartResponse $Context 'GET' $requestSeconds
+    }
+    throw $BadStart
 }
 
 function Write-Mod([string[]]$Lines, [int]$Data, [string]$Root) {
@@ -325,6 +528,7 @@ $code = 1
 try {
     $data = [Array]::IndexOf($Lines, '::PZDUEL-DATA')
     $join = Read-Join $Lines $data
+    $context = Read-Context $Lines $data
     $client = Find-Client
     if (-not $client) { $client = Read-Client }
     if (-not $env:USERPROFILE) { throw 'USERPROFILE is not set.' }
@@ -339,6 +543,9 @@ try {
     Write-Host 'Checking the duel mod...'
     Write-Mod $Lines $data $staged
     [void][IO.Directory]::CreateDirectory($mods)
+    # Ctrl+C skips catch blocks. Keep the installed mod in place throughout the
+    # service wait, so finally can safely remove the disposable staged files.
+    Wait-Go $context
     $replacing = Test-Path -LiteralPath $target
     if ($replacing) { Move-Item -LiteralPath $target -Destination $previous }
     $waited = $false

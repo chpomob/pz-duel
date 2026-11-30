@@ -6,11 +6,19 @@ Python du contrôle ne prouverait que lui-même.
 
 from __future__ import annotations
 
+import base64
+import json
 import os
 import re
 import shutil
 import subprocess
+import threading
+import time
+import traceback
+from dataclasses import dataclass
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import pytest
 
@@ -19,13 +27,227 @@ COMMAND = re.compile(rb'-Command "(.*)"\r\n')
 RUN_TIMEOUT_S = 60
 
 
+def offset_wall_clock(command, seconds):
+    """Instrument wall-clock reads at evaluation, leaving the served/hash-checked bytes intact.
+
+    Instrument .NET member reads as well as Get-Date. The probes use the same AST
+    transformation as the launcher, making a no-op clock override observable in tests.
+    No HTTP, sleep, validation or readiness function is replaced.
+    """
+    bootstrap = r"""
+function Set-TestWallClock([string]$Source) {
+    $tokens = $null; $errors = $null
+    $ast = [Management.Automation.Language.Parser]::ParseInput($Source, [ref]$tokens, [ref]$errors)
+    $reads = $ast.FindAll({ param($node)
+        $node -is [Management.Automation.Language.MemberExpressionAst] -and $node.Static -and
+        $node.Expression -is [Management.Automation.Language.TypeExpressionAst] -and
+        $node.Expression.TypeName.FullName -imatch '^(System\.)?DateTime(Offset)?$' -and
+        $node.Member.Value -iin @('Now', 'UtcNow', 'Today')
+    }, $true) | Sort-Object { $_.Extent.StartOffset } -Descending
+    foreach ($read in $reads) {
+        $extent = $read.Extent
+        $Source = $Source.Remove($extent.StartOffset, $extent.EndOffset - $extent.StartOffset).Insert(
+            $extent.StartOffset, '(' + $extent.Text + ').AddSeconds(OFFSET)')
+    }
+    $Source
+}
+function Get-Date { ([System.DateTime]::Now).AddSeconds(OFFSET) }
+$probe = @'
+Write-Host ('TEST-CLOCK: ' + ([DateTimeOffset]([DateTime]::UtcNow)).ToUnixTimeSeconds())
+Write-Host ('TEST-CLOCK: ' + ([DateTimeOffset]([System.DateTime]::Now)).ToUnixTimeSeconds())
+Write-Host ('TEST-CLOCK: ' + [DateTimeOffset]::UtcNow.ToUnixTimeSeconds())
+Write-Host ('TEST-CLOCK: ' + [System.DateTimeOffset]::Now.ToUnixTimeSeconds())
+Write-Host ('TEST-CLOCK: ' + ([DateTimeOffset](Get-Date)).ToUnixTimeSeconds())
+'@
+& ([ScriptBlock]::Create((Set-TestWallClock $probe)))
+""".replace("OFFSET", str(seconds))
+    source = "$l[($b+1)..($e-1)] -join [Environment]::NewLine"
+    assert command.count(source) == 1
+    return bootstrap + command.replace(source, f"(Set-TestWallClock ({source}))")
+
+
+@dataclass
+class DelayedBody:
+    value: object
+
+
+def observable_client(folder, windows_binary=None):
+    """A real executable: append one argument line per launch, remain visible for settling."""
+    game = folder / "no-steam" / "Steam" / "steamapps" / "common" / "ProjectZomboid"
+    game.mkdir(parents=True, exist_ok=True)
+    client = game / "ProjectZomboid64.exe"
+    args = folder / "launches.txt"
+    if os.name == "nt":
+        from doubles.fake_server import plan_windows_client
+
+        shutil.copyfile(windows_binary, client)
+        plan_windows_client(client, args, stay_ms=8000)
+    else:
+        client.write_text(f'#!/bin/sh\necho "$@" >> "{args}"\nsleep 8\n', encoding="utf-8")
+        client.chmod(0o755)
+    return args
+
+
+def compile_observable_client(folder):
+    from doubles.fake_server import CLIENT_SOURCE, CSC, compile_timeout_s
+
+    source = folder / "observable.cs"
+    target = folder / "observable.exe"
+    source.write_text(CLIENT_SOURCE.replace("File.WriteAllText", "File.AppendAllText"))
+    subprocess.run([str(Path(os.environ["WINDIR"]) / CSC), "/nologo",
+                    f"/out:{target}", str(source)], capture_output=True, check=True,
+                   timeout=compile_timeout_s())
+    return target
+
+
+def start_status(**changes):
+    """Independent wire double, including the fields that confer launch authority."""
+    return {
+        "side": "B", "lobby_id": "a" * 32, "phase": "arrival",
+        "explicit_ready": True, "implicit_ready": False, "connected": False,
+        "go": "c" * 32, "deadline": 1000, "remaining_s": 90,
+        "timeout_latched": False, "timeout_missing": [], "pending_decision": None,
+        "degraded": False, "degraded_causes": [], "start_eligible": False,
+        "go_poll_s": 0.25, "go_request_timeout_s": 2,
+        "launch_authorized": True, **changes,
+    }
+
+
+class StartService:
+    """Loopback only. Replies can be JSON, raw bytes, (HTTP status, body), or callbacks.
+
+    Only inert URL data is routed to this listener; the generated script, its hash check,
+    installation, requests, schema validation, sleeps and game launch remain under test.
+    Subprocess requests stay on loopback even outside Python socket monkeypatches.
+    """
+
+    def __init__(self, *, side="B", lobby_id="a" * 32, token="b" * 32):
+        self.posts = []
+        self.gets = []
+        self.calls = []
+        self.errors = []
+        self.workers = []
+        self.default = start_status(side=side, lobby_id=lobby_id)
+        self.ready = False
+        self.stopping = threading.Event()
+        owner = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                self.respond(owner.posts)
+
+            def do_GET(self):
+                self.respond(owner.gets)
+
+            def respond(self, queue):
+                owner.workers.append(threading.current_thread())
+                self.connection.settimeout(3)
+                body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                owner.calls.append((self.command, self.path, body, time.monotonic()))
+                try:
+                    route = "ready" if self.command == "POST" else "start"
+                    assert self.path == "/" + token + "/" + route
+                    if self.command == "POST":
+                        assert json.loads(body) == {"side": side, "lobby_id": lobby_id}
+                        assert self.headers.get_content_type() == "application/json"
+                        owner.ready = True
+                    assert len(owner.calls) <= 32, "launcher exceeded the double request budget"
+                    reply = queue.pop(0) if queue else owner.default
+                    if callable(reply):
+                        reply = reply()
+                    parts = reply if isinstance(reply, tuple) else (200, reply)
+                    code, payload = parts[:2]
+                    delayed = isinstance(payload, DelayedBody)
+                    if delayed:
+                        payload = payload.value
+                    raw = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
+                    self.send_response(code)
+                    self.send_header("Content-Length", str(len(raw)))
+                    headers = {"Content-Type": "application/json"}
+                    headers.update(parts[2] if len(parts) == 3 else {})
+                    for key, value in headers.items():
+                        self.send_header(key, value)
+                    self.end_headers()
+                    if delayed:
+                        owner.stopping.wait(8)
+                    self.wfile.write(raw)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass  # A request deadline deliberately closes the peer.
+                except Exception:
+                    owner.errors.append(traceback.format_exc())
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.thread = threading.Thread(target=self.server.serve_forever,
+                                       kwargs={"poll_interval": 0.01}, daemon=True)
+
+    @property
+    def origin(self):
+        return f"http://127.0.0.1:{self.server.server_port}"
+
+    def __enter__(self):
+        self.thread.start()
+        return self
+
+    def __exit__(self, *args):
+        self.stopping.set()
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=5)
+        assert not self.thread.is_alive()
+        end = time.monotonic() + 5
+        for worker in self.workers:
+            worker.join(timeout=max(0, end - time.monotonic()))
+            assert not worker.is_alive(), "loopback response handler did not finish"
+        assert not self.errors, self.errors
+
+    def launcher(self, launcher):
+        """Retain JOIN and all code; substitute only the test listener's origin in WAIT."""
+        lines = launcher.split(b"\r\n")
+        for i, line in enumerate(lines):
+            if not line.startswith(b"::PZDUEL-WAIT "):
+                continue
+            if len(line.split(b" ")) != 2:
+                continue  # Preserve corrupt marker fields for the script's own refusal.
+            try:
+                context = json.loads(base64.b64decode(line.split(b" ")[1], validate=True))
+            except (ValueError, IndexError):
+                continue  # Deliberately damaged fixture: let PowerShell refuse it.
+            for key in ("ready_url", "status_url"):
+                if key in context and isinstance(context[key], str):
+                    context[key] = self.origin + urlsplit(context[key]).path
+            lines[i] = b"::PZDUEL-WAIT " + base64.b64encode(json.dumps(context).encode())
+        return b"\r\n".join(lines)
+
+
 def run_embedded_check(
-    launcher: bytes, typed: str, folder: Path
+    launcher: bytes, typed: str, folder: Path, *, service=None, wall_offset_s=None,
+    culture=None, timeout_s=RUN_TIMEOUT_S, interrupt_wait=False
 ) -> subprocess.CompletedProcess[bytes]:
     """Lance le `.bat` comme `cmd` le ferait après `set /p`, sur un poste sans le jeu."""
-    pwsh = shutil.which("pwsh")
+    pwsh = shutil.which("powershell.exe" if os.name == "nt" else "pwsh")
     if pwsh is None:
-        pytest.skip("pwsh absent : le contrôle embarqué n'a pas tourné")
+        pytest.skip("PowerShell absent : le flux embarqué n'a pas été exécuté")
+    if os.name == "nt":
+        from service.preflight import steam_from_registry
+
+        assert not steam_from_registry(), "Real Steam present: refusing to risk a real game launch"
+    # Existing installation tests also need a real go, never an external readiness request.
+    if service is None:
+        with StartService() as local:
+            return run_embedded_check(launcher, typed, folder, service=local,
+                                      wall_offset_s=wall_offset_s, culture=culture, timeout_s=timeout_s,
+                                      interrupt_wait=interrupt_wait)
+    from service.guest_launcher import launcher_code
+
+    routed = service.launcher(launcher)
+    if "".join(typed.split()).lower() == launcher_code(launcher):
+        code = launcher_code(routed)
+        characters = iter(code.upper() if typed == typed.upper() else code)
+        typed = "".join(char if char.isspace() else next(characters) for char in typed)
+    launcher = routed
     bat = folder / "pz-duel-join.bat"
     bat.write_bytes(launcher)
     profile = folder / "profile"
@@ -38,11 +260,40 @@ def run_embedded_check(
         "ProgramFiles(x86)": str(folder / "no-steam"),
     }
     command = COMMAND.search(launcher).group(1).decode("ascii")
+    if wall_offset_s is not None:
+        command = offset_wall_clock(command, wall_offset_s)
+    if culture is not None:
+        assert culture in ("en-US", "fr-FR")
+        command = f"[Threading.Thread]::CurrentThread.CurrentCulture='{culture}';" + command
+    if interrupt_wait:
+        # Stop the real launcher pipeline as Ctrl+C does: catch is skipped, finally runs.
+        # A separate runspace lets this work with Windows PowerShell 5.1 and POSIX pwsh.
+        script = command.replace("'", "''")
+        command = """
+$pipeline = [PowerShell]::Create()
+try {
+    [void]$pipeline.AddScript('SCRIPT')
+    $pending = $pipeline.BeginInvoke()
+    while (-not $pending.IsCompleted) {
+        $waiting = @($pipeline.Streams.Information | Where-Object {
+            $_.ToString().Contains('Waiting for the host...')
+        })
+        if ($waiting.Count -gt 0) {
+            $pipeline.Stop()
+            Write-Host 'TEST-PIPELINE-STOPPED'
+            break
+        }
+        Start-Sleep -Milliseconds 10
+    }
+} finally {
+    $pipeline.Dispose()
+}
+""".replace("SCRIPT", script)
     return subprocess.run(
         [pwsh, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", command],
         stdin=subprocess.DEVNULL,
         capture_output=True,
         cwd=folder,
         env=env,
-        timeout=RUN_TIMEOUT_S,
+        timeout=timeout_s,
     )

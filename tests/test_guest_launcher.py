@@ -7,6 +7,7 @@ import difflib
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -17,7 +18,10 @@ from urllib.parse import urlsplit
 import pytest
 
 from doubles.fake_server import compile_windows_client, plan_windows_client
-from doubles.launcher_check import CODE_REFUSED, run_embedded_check
+from doubles.launcher_check import (
+    CODE_REFUSED, DelayedBody, StartService, compile_observable_client, observable_client,
+    run_embedded_check, start_status,
+)
 from doubles.waiting import WAIT_S
 from service import guest_launcher
 from service.guest_launcher import (
@@ -966,8 +970,13 @@ if sys.platform == "win32":
             answer: bytes = b"",
             bat: Path | None = None,
             typed: bytes | None = None,
+            _service=None,
         ) -> subprocess.CompletedProcess[bytes]:
             """Saisit le code du fichier lancé, sauf `typed` ; `b""` ne laisse rien à lire."""
+            if _service is None:
+                with StartService() as local:
+                    return self.run(launcher, answer, bat, typed, _service=local)
+            launcher = _service.launcher(launcher)
             target = bat or self.bat
             target.write_bytes(launcher)
             typed = launcher_code(launcher).encode("ascii") if typed is None else typed
@@ -1263,3 +1272,392 @@ if sys.platform == "win32":
         assert time.monotonic() - started < RUN_TIMEOUT_S
         assert b"launcher failed" in done.stdout
         assert not guest.args_file.exists()
+
+
+# P8: execute the generated gate, including Windows PowerShell 5.1; no wait replacement.
+@pytest.fixture(scope="session")
+def observable_binary(tmp_path_factory):
+    if sys.platform == "win32":
+        return compile_observable_client(tmp_path_factory.mktemp("observable"))
+    return None
+
+
+@pytest.fixture
+def gate_guest(tmp_path, observable_binary):
+    args = observable_client(tmp_path, observable_binary)
+    with StartService() as service:
+        yield service, args
+
+
+def gate_launcher(port, check, **timing):
+    return build_launcher(ADDRESS, port, PASSWORD, MOD_SRC, check=check,
+                          invitation={**INVITATION, **timing})
+
+
+def execute_gate(launcher, folder, service, **options):
+    typed = launcher_code(launcher) if b"Test-Code" in launcher else ""
+    return run_embedded_check(launcher, typed, folder, service=service, timeout_s=20, **options)
+
+
+def launches(args):
+    return args.read_text(encoding="utf-8").splitlines() if args.exists() else []
+
+
+@pytest.mark.parametrize("check", [False, True], ids=["direct", "checked"])
+@pytest.mark.parametrize("offset", [-300, 0, 300])
+def test_p8_pending_uses_service_remaining_then_launches_once(
+    port, tmp_path, gate_guest, check, offset
+):
+    service, args = gate_guest
+    mod, before = posix_guest_mod(tmp_path)
+
+    def pending(seconds):
+        def reply():
+            assert launches(args) == []
+            assert mod_fingerprint(mod) == before
+            return start_status(phase="readiness", go=None, launch_authorized=False,
+                                remaining_s=seconds)
+        return reply
+
+    service.posts = [pending(89.4)]
+    service.gets = [pending(88.4), start_status()]
+    # Service values deliberately differ from the saved file: use current timing.
+    launcher = gate_launcher(port, check, go_poll_s=1, go_request_timeout_s=5)
+    started = time.time()
+    done = execute_gate(launcher, tmp_path, service, wall_offset_s=offset, culture="fr-FR")
+    clock_samples = [int(sample) for sample in re.findall(rb'TEST-CLOCK: (\d+)', done.stdout)]
+    assert len(clock_samples) == 5, (done.stdout, done.stderr)
+    assert all(started + offset - 2 <= sample <= time.time() + offset + 2
+               for sample in clock_samples), clock_samples
+    assert done.returncode == 0, (done.stdout, done.stderr)
+    assert b"90 seconds remaining" in done.stdout
+    assert b"89 seconds remaining" in done.stdout
+    assert launches(args) == [f"-nosteam +connect {ADDRESS}:{port} +password {PASSWORD}"]
+    assert [call[0] for call in service.calls] == ["POST", "GET", "GET"]
+    intervals = [b[3] - a[3] for a, b in zip(service.calls, service.calls[1:])]
+    assert all(0.20 <= gap < 0.8 for gap in intervals), intervals
+    assert mod_fingerprint(mod) == mod_fingerprint(MOD_SRC)
+
+
+@pytest.mark.parametrize("check", [False, True])
+@pytest.mark.parametrize("installed", [False, True])
+def test_p8_interrupted_wait_preserves_installed_mod(
+    port, tmp_path, gate_guest, check, installed
+):
+    service, args = gate_guest
+    service.default = start_status(phase="readiness", go=None, launch_authorized=False,
+                                   go_poll_s=10)
+    mod = tmp_path / "profile" / "Zomboid" / "mods" / MOD_ID
+    before = posix_guest_mod(tmp_path)[1] if installed else None
+    backup = mod.parent.parent / f"{MOD_ID}{PREVIOUS_SUFFIX}"
+    backup.mkdir(parents=True)
+    (backup / "earlier.txt").write_text("earlier", encoding="utf-8")
+    backup_before = mod_fingerprint(backup)
+
+    done = execute_gate(gate_launcher(port, check, go_poll_s=10), tmp_path, service,
+                        interrupt_wait=True)
+
+    assert b"TEST-PIPELINE-STOPPED" in done.stdout, (done.stdout, done.stderr)
+    if installed:
+        assert mod_fingerprint(mod) == before
+    else:
+        assert not mod.exists()
+    assert mod_fingerprint(backup) == backup_before
+    assert stages_of(tmp_path) == []
+    assert service.ready and len(service.calls) == 1
+    assert launches(args) == []
+
+
+@pytest.mark.parametrize("offset", [-300, 300])
+def test_p8_clock_offset_exposes_a_wall_clock_countdown_regression(
+    port, tmp_path, gate_guest, offset
+):
+    """Counterfactual: the same harness must expose expiry arithmetic using .NET UTC.
+
+    Change only the display expression, keep the real requests/wait/schema gate.
+    With a no-op clock shim this prints 90 and this test fails.
+    """
+    service, args = gate_guest
+    service.posts = [lambda: start_status(
+        phase="readiness", go=None, launch_authorized=False,
+        remaining_s=89.4, deadline=time.time() + 89.4)]
+    service.default = 503, {"error": "end counterfactual attempt"}
+    launcher = gate_launcher(port, True)
+    original = b"$remaining = [Math]::Ceiling($status.remaining_s)"
+    assert launcher.count(original) == 1
+    mutated = launcher.replace(original, b"$remaining = [Math]::Ceiling("
+        b"$status.deadline - [DateTimeOffset]::UtcNow.ToUnixTimeSeconds())")
+    done = execute_gate(mutated, tmp_path, service, wall_offset_s=offset)
+    assert done.returncode == 1, (done.stdout, done.stderr)
+    displayed = int(re.search(rb'(-?\d+) seconds remaining', done.stdout).group(1))
+    assert 70 - offset <= displayed <= 100 - offset, done.stdout
+    assert len(service.calls) == 2 and launches(args) == []
+
+
+BAD_STATUSES = [
+    b"not json", b"null", b"[]", b'{"launch_authorized":true}',
+    [start_status()], start_status(side=["B"]), start_status(lobby_id=["a" * 32]),
+    start_status(side="A"), start_status(lobby_id="d" * 32),
+    start_status(launch_authorized="true"), start_status(timeout_latched="false"),
+    start_status(explicit_ready=False), start_status(phase="readiness"),
+    start_status(phase="terminated"), start_status(timeout_latched=True),
+    start_status(phase="complete"), start_status(go=None), start_status(go=""),
+    start_status(launch_authorized=False),
+    start_status(go=42), start_status(go="not-a-go"),
+    start_status(remaining_s=-1), start_status(remaining_s=0),
+    start_status(remaining_s="90"), start_status(remaining_s=float("nan")),
+    start_status(deadline=None), start_status(go_poll_s=0),
+    start_status(remaining_s=True), start_status(remaining_s=float("inf")),
+    start_status(go_request_timeout_s=0), start_status(go_poll_s=True),
+    start_status(degraded=True), start_status(timeout_missing=["A"]),
+    {key: value for key, value in start_status().items() if key != "launch_authorized"},
+    start_status(unexpected=True),
+    (200, start_status(), {"Content-Type": "text/plain"}),
+    start_status(degraded_causes=["broken"]), start_status(degraded_causes=[{"cause": None}]),
+    start_status(degraded_causes=[{"cause": "timeout_continuation", "missing": "B", "phase": "arrival"}]),
+    start_status(pending_decision={"cause": "legacy_bypass"}),
+    # Duplicate authority claims and permissive JSON extensions are not well-formed JSON.
+    json.dumps(start_status()).replace('"launch_authorized": true',
+                                      '"launch_authorized": false, "launch_authorized": true').encode(),
+    (json.dumps(start_status())[:-1] + ',}').encode(),
+    (403, {"ok": False, "error": "invitation_mismatch"}),
+    (410, {"ok": False, "error": "invitation_expired"}),
+    (503, {"ok": False, "error": "start_unavailable"}),
+    (408, {"ok": False, "error": "request_timeout"}),
+    (302, start_status(), {"Location": "/redirect"}),
+    json.dumps(start_status()).replace('"remaining_s": 90', '"remaining_s": 010').encode(),
+    json.dumps(start_status()).replace('"remaining_s": 90', '"remaining_s": \u00a090').encode(),
+    b" " * 65537,
+    json.dumps(start_status()).replace('"go":', '"\\u0067o": null, "go":').encode(),
+]
+
+
+@pytest.mark.parametrize("check", [False, True])
+@pytest.mark.parametrize("operation", ["ready", "status"])
+@pytest.mark.parametrize("reply", BAD_STATUSES)
+def test_p8_bad_response_never_launches(port, tmp_path, gate_guest, check, operation, reply):
+    service, args = gate_guest
+    service.default = (503, {"error": "unexpected extra request"})
+    if operation == "ready":
+        service.posts = [reply]
+    else:
+        service.posts = [start_status(phase="readiness", go=None, launch_authorized=False)]
+        service.gets = [reply]
+    mod, before = posix_guest_mod(tmp_path)
+    done = execute_gate(gate_launcher(port, check, go_poll_s=0.01), tmp_path, service)
+    assert done.returncode == 1, (done.stdout, done.stderr)
+    assert launches(args) == []
+    assert b"host" in done.stdout.lower()
+    assert b"new file" in done.stdout.lower() or b"reopen" in done.stdout.lower()
+    assert mod_fingerprint(mod) == before
+    assert len(service.calls) == (1 if operation == "ready" else 2)
+
+
+@pytest.mark.parametrize("check", [False, True])
+@pytest.mark.parametrize("operation", ["ready", "status"])
+@pytest.mark.parametrize("part", ["headers", "body"])
+def test_p8_each_request_has_the_configured_bound(port, tmp_path, gate_guest, check, operation, part):
+    service, args = gate_guest
+
+    def stalled():
+        if part == "body":
+            return DelayedBody(start_status())
+        service.stopping.wait(8)
+        return start_status()
+
+    if operation == "ready":
+        service.posts = [stalled]
+    else:
+        service.posts = [start_status(phase="readiness", go=None, launch_authorized=False)]
+        service.gets = [stalled]
+    done = execute_gate(gate_launcher(port, check, go_poll_s=0.25,
+                                      go_request_timeout_s=2 if operation == "ready" else 5),
+                        tmp_path, service)
+    assert done.returncode == 1, (done.stdout, done.stderr)
+    # Measure from receipt, excluding interpreter startup on a loaded Windows runner.
+    assert 1.8 <= time.monotonic() - service.calls[-1][3] < 3.5
+    assert launches(args) == []
+    assert b"reopen" in done.stdout.lower() and b"host" in done.stdout.lower()
+
+
+@pytest.mark.parametrize("check", [False, True])
+@pytest.mark.parametrize("operation", ["ready", "status"])
+def test_p8_refused_connection_does_not_launch(port, tmp_path, gate_guest, check, operation):
+    service, args = gate_guest
+
+    def disconnect():
+        service.server.shutdown()
+        service.server.server_close()
+        return start_status(phase="readiness", go=None, launch_authorized=False)
+
+    if operation == "ready":
+        disconnect()
+    else:
+        service.posts = [disconnect]
+    done = execute_gate(gate_launcher(port, check), tmp_path, service)
+    assert done.returncode == 1, (done.stdout, done.stderr)
+    assert launches(args) == []
+    assert b"reopen" in done.stdout.lower() and b"host" in done.stdout.lower()
+
+
+@pytest.mark.parametrize("check", [False, True])
+@pytest.mark.parametrize("failure", ["payload", "installation", "missing-game"])
+def test_p8_local_failure_leaves_readiness_false(port, tmp_path, gate_guest, check, failure):
+    service, args = gate_guest
+    launcher = gate_launcher(port, check)
+    if failure == "payload":
+        launcher = alter_payload(launcher)
+    elif failure == "installation":
+        mods = tmp_path / "profile" / "Zomboid" / "mods"
+        mods.parent.mkdir(parents=True)
+        mods.write_text("a file blocks installation")
+    else:
+        next(tmp_path.rglob("ProjectZomboid64.exe")).unlink()
+    done = execute_gate(launcher, tmp_path, service)
+    assert done.returncode == 1, (done.stdout, done.stderr)
+    assert not service.ready and service.calls == []
+    assert launches(args) == []
+    assert b"ERROR:" in done.stdout
+
+
+def test_p8_wrong_optional_code_precedes_installation_readiness_and_launch(
+    port, tmp_path, gate_guest
+):
+    service, args = gate_guest
+    mod, before = posix_guest_mod(tmp_path)
+    done = run_embedded_check(gate_launcher(port, True), "0" * 16, tmp_path, service=service)
+    assert done.returncode == 1
+    assert CODE_REFUSED in done.stdout
+    assert not service.ready and service.calls == [] and launches(args) == []
+    assert mod_fingerprint(mod) == before and stages_of(tmp_path) == []
+
+
+@pytest.mark.parametrize("check", [False, True])
+def test_p8_side_a_can_retrieve_its_current_go(port, tmp_path, gate_guest, check):
+    _, args = gate_guest
+    with StartService(side="A") as service:
+        done = execute_gate(gate_launcher(port, check, side="A"), tmp_path, service)
+        assert done.returncode == 0, (done.stdout, done.stderr)
+        assert launches(args) == [f"-nosteam +connect {ADDRESS}:{port} +password {PASSWORD}"]
+        assert [call[0] for call in service.calls] == ["POST"]
+
+
+@pytest.mark.parametrize("check", [False, True])
+def test_p8_timeout_reopen_and_continuation_then_stale_saved_file(
+    port, tmp_path, gate_guest, check
+):
+    service, args = gate_guest
+    launcher = gate_launcher(port, check, go_poll_s=0.01)
+    latched = start_status(phase="readiness", go=None, launch_authorized=False,
+                           remaining_s=0, timeout_latched=True,
+                           timeout_missing=["A"], pending_decision={"cause": "timeout", "phase": "readiness", "missing": ["A"]})
+    service.posts = [start_status(phase="readiness", go=None, launch_authorized=False)]
+    service.default = latched
+    for attempt in range(2):
+        done = execute_gate(launcher, tmp_path, service)
+        assert done.returncode == 1, (done.stdout, done.stderr)
+        assert service.ready and launches(args) == []
+        assert b"contact the host" in done.stdout.lower()
+        assert b"reopen this file" in done.stdout.lower()
+    service.default = start_status(degraded=True,
+                                   degraded_causes=[{"cause": "timeout_continuation", "phase": "readiness", "missing": ["A"]}])
+    done = execute_gate(launcher, tmp_path, service)
+    assert done.returncode == 0, (done.stdout, done.stderr)
+    assert launches(args) == [f"-nosteam +connect {ADDRESS}:{port} +password {PASSWORD}"]
+    assert [call[0] for call in service.calls].count("POST") == 3
+    # The saved current-lobby bytes become invalid on rematch, despite retained credentials.
+    service.default = (410, {"ok": False, "error": "invitation_expired"})
+    done = execute_gate(launcher, tmp_path, service)
+    assert done.returncode == 1
+    assert len(launches(args)) == 1
+    assert b"new file" in done.stdout.lower() and b"optional code" in done.stdout.lower()
+
+
+@pytest.mark.parametrize("check", [False, True])
+def test_p8_nonprogressing_service_has_a_bounded_attempt(port, tmp_path, gate_guest, check):
+    service, args = gate_guest
+    service.default = start_status(phase="readiness", go=None, launch_authorized=False,
+                                  go_poll_s=0.02)
+    done = execute_gate(gate_launcher(port, check, go_timeout_s=0.05, go_poll_s=0.02),
+                        tmp_path, service)
+    assert done.returncode == 1, (done.stdout, done.stderr)
+    assert launches(args) == []
+    assert 1 < len(service.calls) <= 6
+    assert b"reopen" in done.stdout.lower() and b"host" in done.stdout.lower()
+
+
+@pytest.mark.parametrize("check", [False, True])
+@pytest.mark.parametrize("poll_s", [3600, 1e10])
+@pytest.mark.parametrize("bound", ["poll", "remaining", "attempt"])
+def test_p8_response_poll_cannot_enlarge_wait_bounds(
+    port, tmp_path, gate_guest, check, poll_s, bound
+):
+    service, args = gate_guest
+    timing = {"go_poll_s": 1, "go_timeout_s": 1}
+    remaining = 0.05 if bound == "remaining" else 90
+    if bound != "remaining":
+        timing["go_poll_s" if bound == "poll" else "go_timeout_s"] = 0.05
+    service.posts = [start_status(phase="readiness", go=None, launch_authorized=False,
+                                  remaining_s=remaining, go_poll_s=poll_s)]
+    service.default = 503, {"error": "end bounded attempt"}
+
+    done = execute_gate(gate_launcher(port, check, **timing), tmp_path, service)
+
+    assert done.returncode == 1, (done.stdout, done.stderr)
+    assert len(service.calls) == 2 and launches(args) == []
+    gap = service.calls[1][3] - service.calls[0][3]
+    assert 0.04 <= gap < 0.5, gap
+    assert b"reopen" in done.stdout.lower() and b"host" in done.stdout.lower()
+
+
+@pytest.mark.parametrize("check", [False, True])
+def test_p8_tiny_response_poll_cannot_enlarge_request_budget(port, tmp_path, gate_guest, check):
+    service, args = gate_guest
+    service.default = start_status(phase="readiness", go=None, launch_authorized=False,
+                                   go_poll_s=1e-10)
+
+    done = execute_gate(gate_launcher(port, check, go_timeout_s=0.05, go_poll_s=0.02),
+                        tmp_path, service)
+
+    assert done.returncode == 1, (done.stdout, done.stderr)
+    assert 1 < len(service.calls) <= 6 and launches(args) == []
+    assert b"reopen" in done.stdout.lower() and b"host" in done.stdout.lower()
+
+
+@pytest.mark.parametrize("check", [False, True])
+@pytest.mark.parametrize("bound", ["request", "remaining", "attempt"])
+def test_p8_response_request_timeout_cannot_enlarge_wait_bounds(
+    port, tmp_path, gate_guest, check, bound
+):
+    service, args = gate_guest
+    timing = {"go_poll_s": 0.01, "go_request_timeout_s": 1, "go_timeout_s": 1}
+    remaining = 0.2 if bound == "remaining" else 90
+    if bound != "remaining":
+        timing["go_request_timeout_s" if bound == "request" else "go_timeout_s"] = 0.2
+    service.posts = [start_status(phase="readiness", go=None, launch_authorized=False,
+                                  remaining_s=remaining, go_request_timeout_s=1e10)]
+    service.gets = [DelayedBody(start_status())]
+
+    done = execute_gate(gate_launcher(port, check, **timing), tmp_path, service)
+
+    assert done.returncode == 1, (done.stdout, done.stderr)
+    assert len(service.calls) == 2 and launches(args) == []
+    assert 0.15 <= time.monotonic() - service.calls[-1][3] < 1.2
+    assert b"reopen" in done.stdout.lower() and b"host" in done.stdout.lower()
+
+
+@pytest.mark.parametrize("check", [False, True])
+@pytest.mark.parametrize("payload", [b"bad base64!", base64.b64encode(b"[]"),
+    base64.b64encode(b'{"go_poll_s":0}'),
+    base64.b64encode(json.dumps({**INVITATION, "go_poll_s": -1}).encode())])
+def test_p8_invalid_context_precedes_local_preparation(port, tmp_path, gate_guest, check, payload):
+    service, args = gate_guest
+    lines = lines_of(gate_launcher(port, check))
+    index = lines.index(guest_launcher.DATA_MARK.encode()) + 2
+    lines[index] = b"::PZDUEL-WAIT " + payload
+    damaged = CRLF.join(lines) + CRLF
+    done = execute_gate(damaged, tmp_path, service)
+    assert done.returncode == 1, (done.stdout, done.stderr)
+    assert b"damaged" in done.stdout
+    assert not service.ready and service.calls == [] and launches(args) == []
+    assert not (tmp_path / "profile" / "Zomboid").exists()

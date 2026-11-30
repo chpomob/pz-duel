@@ -17,6 +17,7 @@ from service.rules import TableError
 from service.servers import Redactor
 from service.state import MatchState
 from test_rules import GO_DEFAULTS, GO_OVERRIDES, INVALID_GO_DURATIONS
+from test_guest_launcher import observable_binary  # noqa: F401
 
 
 def initial_start() -> dict:
@@ -1411,3 +1412,90 @@ def test_p5_delayed_mock_arrival_cannot_apply_to_new_lobby(coordinator, monkeypa
         assert engine.state.start.to_dict() == fresh
     assert engine.state.players == {"A": None, "B": None}
     assert not engine._mock_launched
+
+
+# P8: the generated PowerShell consumes real coordinator responses over loopback.
+@pytest.mark.parametrize("coordinator", [("real", "host"), ("real", "referee")], indirect=True)
+@pytest.mark.parametrize("start_timing", [{}, GO_OVERRIDES], indirect=True)
+@pytest.mark.parametrize("check", [False, True])
+def test_p8_generated_gate_reopens_real_latch_and_rejects_rematch(
+    coordinator, start_timing, check, tmp_path, monkeypatch, observable_binary
+):
+    from doubles.launcher_check import StartService, observable_client, run_embedded_check
+    from service.guest_launcher import build_launcher, launcher_code
+    from service.preflight import MOD_SRC
+    from test_guest_launcher import ADDRESS, INVITATION, PASSWORD, launches
+
+    engine, wall, mono, path = coordinator
+    lobby = open_coordinator(engine)
+    engine._share_token = token = "b" * 32
+    args = observable_client(tmp_path, observable_binary)
+    budget = engine.go_timing["go_timeout_s"]
+    mono.now += 30 if not start_timing else 3
+    with StartService(lobby_id=lobby, token=token) as service:
+        def current():
+            operation = engine.submit_ready if service.calls[-1][0] == "POST" else engine.start_status
+            try:
+                return operation("B", lobby, invitation_token=token)
+            except ActionRefused:
+                return 410, {"ok": False, "error": "invitation_expired"}
+
+        def advance(seconds):
+            def reply():
+                assert launches(args) == []
+                mono.now += seconds
+                return current()
+            return reply
+
+        service.default = current
+        service.gets = [advance(1), advance(budget - (30 if not start_timing else 3) - 1)]
+        launcher = build_launcher(ADDRESS, 17271, PASSWORD, MOD_SRC, check=check,
+                                  invitation={**INVITATION, "lobby_id": lobby,
+                                              **engine.go_timing})
+
+        def run():
+            return run_embedded_check(launcher, launcher_code(launcher) if check else "",
+                                      tmp_path, service=service)
+
+        for attempt in range(2):
+            done = run()
+            assert done.returncode == 1, (done.stdout, done.stderr)
+            assert launches(args) == []
+            assert b"contact the host" in done.stdout.lower()
+            assert b"reopen this file" in done.stdout.lower()
+            assert engine.state.start.explicit_ready == {"A": False, "B": True}
+            assert engine.state.start.timeout_latched and engine.state.start.go is None
+            if attempt == 0:
+                remaining = 90 if not start_timing else 9
+                assert f"{remaining} seconds remaining".encode() in done.stdout
+                assert f"{remaining - 1} seconds remaining".encode() in done.stdout
+                saved = (tmp_path / "pz-duel-join.bat").read_bytes()
+            else:
+                assert (tmp_path / "pz-duel-join.bat").read_bytes() == saved
+        assert sum(r["data"]["start"] == "ready" for r in start_records(path)) == 1
+        engine.submit_ready("A", lobby)  # late explicit readiness cannot clear the timeout
+        assert engine.state.start.timeout_latched and engine.state.start.go is None
+        continued = engine.continue_start(lobby)
+        go = continued["go"]
+        assert continued["explicit_ready"] == {"A": True, "B": True}
+        assert continued["remaining_s"] == budget
+        assert any(c["cause"] == "timeout_continuation" for c in continued["degraded_causes"])
+        done = run()
+        assert done.returncode == 0, (done.stdout, done.stderr)
+        assert (tmp_path / "pz-duel-join.bat").read_bytes() == saved
+        assert launches(args) == [f"-nosteam +connect {ADDRESS}:17271 +password {PASSWORD}"]
+        assert engine.start_status("B", lobby)["go"] == go
+        assert sum(r["data"]["start"] == "go" for r in start_records(path)) == 1
+        mono.now += budget
+        done = run()
+        assert done.returncode == 1 and len(launches(args)) == 1
+        assert b"contact the host" in done.stdout.lower()
+        renewed = engine.continue_start(lobby)
+        assert renewed["go"] == go and renewed["remaining_s"] == budget
+        engine._match.enter_phase("over")
+        fresh = restart_coordinator(engine, monkeypatch, rematch=True)
+        assert fresh != lobby
+        done = run()
+        assert done.returncode == 1 and len(launches(args)) == 1
+        assert b"new file" in done.stdout.lower() and b"optional code" in done.stdout.lower()
+        assert engine.state.start.explicit_ready == {"A": False, "B": False}
