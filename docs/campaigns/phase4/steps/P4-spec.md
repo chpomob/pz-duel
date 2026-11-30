@@ -41,6 +41,21 @@ Fichiers autorisés (cette liste est la frontière de l'étape) :
 - Python **stdlib uniquement** : aucune dépendance nouvelle, `tests/test_stdlib_only.py` reste vert.
 - Aucun changement de sandbox, d'équilibrage, de packaging, de CI ni de publication Workshop.
 
+## Leçon de la tentative précédente (échec, 30/11/2026)
+
+Une première tentative a été approuvée par la revue puis **rejetée par le gate** : la suite complète a
+produit une grappe de `E`/`F` vers 86 % puis a **expiré** (1 h). Le premier échec reproductible est
+`tests/test_servers.py::test_server_crash_on_match_launch_is_an_error`, qui meurt sur
+`invalidation refusée : Port 52628/UDP (game du serveur A) déjà lié` : un écouteur (ou un serveur doublé)
+lancé par un test précédent reste lié. Donc :
+
+- tout écouteur, fil ou serveur doublé démarré par un test doit être fermé dans un `finally`, y compris
+  quand le chemin d'erreur rend la main tôt ; un état d'erreur ne doit pas court-circuiter l'arrêt ;
+- la suite complète doit passer en moins de 20 minutes, sans port lié résiduel (le préflight doit
+  réussir après chaque test qui démarre quelque chose) ;
+- la tentative avait aussi modifié `docs/campaigns/phase4/steps/P9-spec.md`, hors périmètre : ne touche
+  aucun fichier hors de la liste ci-dessous, pas même une spec d'étape future.
+
 ## Risques identifiés
 
 Treating any connection as implicit readiness silently authorizes degraded play; preserving implicit readiness after disconnect breaks the current-presence condition; a bypass discovered late must not restart the arrival clock.
