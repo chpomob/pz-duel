@@ -4,14 +4,73 @@
 
 Decision: **architecture B**. One computer runs two dedicated PZ servers (one world per player)
 and the local referee. It may also play side A (host mode), or host two remote players (referee mode).
-The phase-4 start contract linked below describes current behavior (R1–R6, R8; AC1–AC17).
+The following phase-4 start contract describes current behavior (R1–R6, R8; AC1–AC17).
 
 ### Readiness, go and recovery (phase-4)
 
-The current start contract (R1–R6, R8; AC1–AC17) is maintained in the user guide's
-[readiness, go and recovery section](../../../README.md#readiness-go-and-recovery-phase-4).
-Refer there for readiness and launch authorization, countdown conditions, timeout recovery,
-legacy bypass handling, rematch invitations and the API contract.
+In host mode, click **`Ready`** even if the guest is not connected. It checks the local game and
+installed mod, then records side A's readiness. The button becomes `Waiting for opponent readiness`,
+then `Starting the game` after the common go. In referee mode the operator sends a separate invitation
+to A and B, watches both readiness states and makes the same timeout/bypass decisions; there is no
+local launch (`no_local_player`).
+
+New launchers, **with and without code verification**, find the game and validate/stage the mod,
+submit readiness, then visibly wait outside the worlds for the service's go. No supported path runs
+`+connect` before authorization. The optional SHA-256 check stays off by default; when enabled, a
+wrong code is refused before installation, readiness or launch. Readiness, permission to launch, a
+running process and an observed connection are separate facts.
+
+The countdown starts only when **both players are currently observed connected**, the common go is
+issued, contract/probe checks pass and no decision is pending. Presence is checked again **before
+entering running**. Go releases both paths; it cannot make loading times identical.
+**Once a player connects, their world runs and can injure them before countdown.**
+`PauseEmpty=true` pauses only an empty server: there is **no injury protection** for a connected
+player, during arrival or countdown. The old movement/health/time hold has been removed.
+
+Defaults in `service/runtime.json` (the service computes remaining time with its monotonic clock):
+
+- `go_timeout_s` = `120 s`: readiness from the opening of the playable lobby, then a separate arrival
+  interval from go. Opening a launcher later does not start a new readiness budget.
+- `go_poll_s` = `1 s`: start-status polling.
+- `go_request_timeout_s` = `5 s`: each readiness/status request; separate from UPnP's request timeout.
+- `countdown_s` = `3 s`: countdown after the connection and start checks above.
+
+At either 120-second expiry, the lobby latches the timeout and names the missing readiness or
+connections. Choose **`Cancel start`** or **`Continue in degraded mode`** explicitly. A **late readiness**
+signal is recorded but never clears the latch or starts the game automatically. A readiness-timeout
+continuation permits go even with missing readiness, and stays degraded even if everyone became ready
+late; any pending bypass still needs its own approval. An arrival-timeout continuation opens another
+120-second arrival interval from that decision and restores access to the **same go**. Each further
+expiry requires **another host decision**. It never issues another go or repeats a service-managed
+client launch. An expiry **does not recall** a client launch already authorized. Both connections are
+still required for countdown.
+
+A launcher that sees a latched timeout ends its wait without launching. Contact the host; after
+continuation, reopen the **same current-lobby file** to submit readiness idempotently and retrieve
+current authorization. On a **network failure** or invalid response, it reports failure and does not
+launch: check connectivity with the host, then reopen that file to retry. If the lobby was cancelled,
+ended, failed, shut down or replaced, ask for the **new file and optional code** instead.
+
+A manual join or pre-phase-4 (**legacy**) launcher can connect early. The service accepts the
+connection without kicking solely for bypass, marks its side/cause as degraded, and, before go,
+blocks supported launches pending explicit cancel/continue approval, even with two explicit readiness
+signals. Approving bypass counts that side as implicitly ready only while connected, leaves explicit
+readiness unchanged and does not reset the **original readiness deadline**. A bypass first observed
+after go records a degraded cause without a new go or renewed arrival interval. Causes persist through
+the match and remain in its journal.
+
+On **every rematch**, download and send the new phase-4 file and optional code for each remote side.
+Old phase-4 files refuse the ended lobby even with **retained game credentials**; their bytes and
+verification codes change with the invitation. Only legacy files/manual joins can reuse those
+credentials while address/ports still match, with the bypass handling above. Re-entering an old
+password on a new duel cannot revive phase-4 authority.
+
+For API users: protected `POST /api/action` actions `ready` and compatibility `open_game` use the same
+host gate; `continue_start` and `cancel` make the operator decisions. Invitation-scoped
+`POST /<token>/ready` and `GET /<token>/start` serve only that side/current lobby and never offer host
+continuation. `/api/state` exposes explicit/approved implicit readiness, presence, phase, go, remaining
+time, latch, pending decision and persistent degraded causes. Readiness, go, timeout, bypass and
+continuation transitions are journaled without invitation secrets; polling does not repeat them.
 
 Implementation: `service/engine.py` coordinates decisions and countdown; `service/share.py` serves
 side-bound invitations; `service/guest_launcher.py` gates both generated variants; `ui/app.js`
@@ -23,8 +82,7 @@ until actual P18 play supplies evidence; automated checks and this procedure can
 
 The numbered sections retain the original design exploration and estimates, except the configuration
 and clock notes updated below. Proposed pause/restart options and spike timings are historical
-planning, not implemented guarantees. Current start/recovery behavior is specified in the linked
-user guide.
+planning, not implemented guarantees. Current start/recovery behavior is specified above and in the user guide.
 
 ---
 

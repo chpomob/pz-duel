@@ -145,12 +145,13 @@ class StartService:
             def respond(self, queue):
                 owner.workers.append(threading.current_thread())
                 self.connection.settimeout(3)
-                body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
-                owner.calls.append((self.command, self.path, body, time.monotonic()))
                 try:
+                    body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                    owner.calls.append((self.command, self.path, body, time.monotonic()))
                     route = "ready" if self.command == "POST" else "start"
                     assert self.path == "/" + token + "/" + route
                     if self.command == "POST":
+                        assert self.headers.get("Expect", "").lower() != "100-continue"
                         assert json.loads(body) == {"side": side, "lobby_id": lobby_id}
                         assert self.headers.get_content_type() == "application/json"
                         owner.ready = True
@@ -174,7 +175,7 @@ class StartService:
                     if delayed:
                         owner.stopping.wait(8)
                     self.wfile.write(raw)
-                except (BrokenPipeError, ConnectionResetError):
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                     pass  # A request deadline deliberately closes the peer.
                 except Exception:
                     owner.errors.append(traceback.format_exc())

@@ -2510,7 +2510,11 @@ def test_p15_loopback_tcp_http_and_datagrams(version, host):
         server.timeout = 2
         worker = Thread(target=server.handle_request)
         worker.start()
-        connection = http.client.HTTPConnection(host, server.server_port, timeout=2)
+        # Bind the client to the listener's family: on Windows a refused IPv4
+        # candidate can outlive this IPv6-only server's handle_request timeout.
+        connection = http.client.HTTPConnection(
+            host, server.server_port, timeout=2, source_address=(bind_host, 0)
+        )
         try:
             connection.request("GET", "/start")
             assert connection.getresponse().read() == b"loopback"

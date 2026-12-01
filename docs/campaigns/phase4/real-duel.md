@@ -2,9 +2,9 @@
 name: phase4-real-duel
 spec: phase4-out-of-world-start
 version: "1.0"
-requirements: [R8]
-acceptance: [AC17, AC18]
-steps: [P16, P18]
+requirements: [R7, R8]
+acceptance: [AC15, AC16, AC17, AC18]
+steps: [P16, P17, P18]
 status: incomplete
 ---
 
@@ -21,7 +21,8 @@ The spec identity is `phase4-out-of-world-start`, version `1.0`; its original `s
 is preserved byte for byte rather than silently changing the approved artifact. The archived plan
 retains steps P1–P19, including its P10 review follow-up. Both archives already occupied their required
 paths before P16. The hashes in the executable AC17 checks pin those exact archives and the accepted
-brief/findings. No root copy needs replacement.
+brief/findings. Execution evidence lives only in this report; the full-file archive hashes
+include every byte. No root copy needs replacement.
 
 No verification-only sandbox/balance or protection changes were made by P16. P18 must confirm the
 actual configuration/mod identity separately for every attempt. A common go cannot prevent different
@@ -114,18 +115,193 @@ live runtime defaults. They check all four documents and archive hashes; the exi
 exercise the coordinator, API, UI and generated launchers. These checks are documentation evidence
 for AC17 only and cannot satisfy AC18.
 
-Local validation on 2026-12-01, Linux / Python 3.14.7: **31 doctest examples passed**; the complete
-default gate below finished with **4458 passed, 6 skipped in 851.45 s**. The final documentation checks
-also reproduce the six expected failures against the pre-P16 documents. Local links resolve and
-`git diff --check` passes. No existing test was modified. This local run does not establish P17's
-cross-platform matrix or supply the missing P18 observations.
+P16 reported local validation on 2026-12-01, Linux / Python 3.14.7: **31 doctest examples passed**
+and **4458 passed, 6 skipped in 851.45 s** for the default gate. The exact tested tree was not
+retained; these historical claims do not establish results for final revision `10085386`. That revision reproduced **3 / 31 doctest failures** in the English
+architecture (the French counterpart also delegated the required content to the README).
+The review fixes restore that content in both architecture documents; **31 / 31 examples now pass**,
+with the full-file archive assertions retained. In a disposable copy, appending bytes to `plan.md`
+causes exactly the expected archive-hash failure (30 pass, 1 fails); the clean copy passes all 31.
 
-From the repository root, run:
+The four-test difference matches P16's change to `tests/test_ci_workflows.py`:
+`git diff 1008538^ 1008538 -- tests/test_ci_workflows.py` replaces one rematch term with three
+in each language. `START_TERMS` grows from **7 to 9 terms per language**, adding four parametrized
+`test_ac50_ac61_missing_term_is_seen` cases. The final tree collects **4468 tests** and P17's gate
+passes **4462**, with six explicit integration skips. P17's docs-only change added no collected
+cases. This accounts for the numeric difference, but the earlier run did not retain enough tree
+provenance to prove when those cases were added. Its 4458 count is not evidence for the final tree.
+
+From the repository root, with the test environment activated, run:
 
 ```sh
-.venv/bin/python -m doctest docs/campaigns/phase4/real-duel.md
-/home/chpo/pz-duel/.venv/bin/python -m pytest -q -p no:cacheprovider
+python -m doctest docs/campaigns/phase4/real-duel.md
+python -m pytest -q -p no:cacheprovider
 ```
+
+## P17 validation record — AC15/AC16
+
+**P17 incomplete:** AC15 requires a passing six-combination matrix on the corrected tree.
+The original revision's job outcomes and the review working-tree checks are recorded separately.
+AC17's documentation failures and the known P8/P15 causes are fixed below; Windows execution of
+the corrected tree still requires the existing CI matrix after this fix round is committed.
+
+The original P17 evidence targets `10085386f4dea73f2561854fa4cdabb47fb3f8c6` (assembled P1–P16).
+The review validation targets the **uncommitted fix-round working tree based on
+`61f9b44d8d361ba44ff3d1fba18b7644f637744c`**, including the P8/P15/P16 corrections described below.
+These checks run from the repository root on **Ubuntu 24.04.5 LTS, Linux x86_64**, with
+**CPython 3.14.7** (Clang 22.1.3), pytest 9.2.0, PyYAML 6.0.3 and PowerShell 7.4.6.
+Test tools are not service dependencies. Date: **2026-12-01**, timestamps in UTC.
+
+### Existing default matrix
+
+The existing [tests workflow run](https://github.com/chpomob/pz-duel/actions/runs/46665339714)
+started at **14:15:39 UTC**, from an existing push to master of
+`10085386f4dea73f2561854fa4cdabb47fb3f8c6`. P17 did not dispatch or change it.
+Linux jobs run `python -m pytest -q`; Windows jobs run
+`python -m pytest -q -rs`, retaining the existing skip-reason output. The API job conclusions and
+completed job logs, rather than the earlier pending snapshot, supply the outcomes below.
+They describe the original revision and cannot validate the uncommitted review fixes. All three
+Linux jobs used **Ubuntu 26.04.1 LTS**, image `ubuntu-26.04` / `20261122.9.1`; exact CPython
+versions are copied from each setup log in the table. The Windows jobs used **Windows Server
+2025 Datacenter 10.0.26100**, image `windows-2025-vs2026` / `20261123.321.1`.
+
+Status and all six completed logs checked: **2026-12-01 14:56 UTC**. **Three Linux jobs passed;
+three Windows jobs failed. AC15 failed on the original revision.** No original matrix job remains
+pending; these outcomes do not establish a pass for the corrected tree.
+
+| OS / existing job | Python | Actual outcome | Evidence |
+|---|---|---|---|
+| Linux / `pytest (3.12)` | CPython 3.12.16 | **4462 passed, 6 skipped in 1065.63 s**, exit 0 | [Job 142705619189](https://github.com/chpomob/pz-duel/actions/runs/46665339714/job/142705619189) |
+| Linux / `pytest (3.13)` | CPython 3.13.18 | **4462 passed, 6 skipped in 1000.71 s**, exit 0 | [Job 142705619539](https://github.com/chpomob/pz-duel/actions/runs/46665339714/job/142705619539) |
+| Linux / `pytest (3.14)` | CPython 3.14.10 | **4462 passed, 6 skipped in 985.45 s**, exit 0 | [Job 142705619228](https://github.com/chpomob/pz-duel/actions/runs/46665339714/job/142705619228) |
+| Windows / `pytest-windows (3.12)` | CPython 3.12.10 | **6 failed, 4471 passed, 44 skipped, 3 warnings, 6 errors in 2209.92 s**, exit 1 | [Job 142705619550](https://github.com/chpomob/pz-duel/actions/runs/46665339714/job/142705619550) |
+| Windows / `pytest-windows (3.13)` | CPython 3.13.17 | **7 failed, 4470 passed, 44 skipped, 3 warnings, 6 errors in 2407.60 s**, exit 1 | [Job 142705619240](https://github.com/chpomob/pz-duel/actions/runs/46665339714/job/142705619240) |
+| Windows / `pytest-windows (3.14)` | CPython 3.14.10 | **7 failed, 4470 passed, 44 skipped, 3 warnings, 6 errors in 2192.71 s**, exit 1 | [Job 142705619323](https://github.com/chpomob/pz-duel/actions/runs/46665339714/job/142705619323) |
+
+The completed Windows logs reproduce the same six P8 failures in each interpreter: the ready
+POST's header/body timeout measurements in both code modes, and the saved request-bound cases in
+both modes. Each job also has six teardown errors from aborted responses or empty readiness bodies.
+Python 3.13 and 3.14 additionally fail P15's IPv6 `LOCALHOST.` HTTP case; Python 3.12 passes that case
+in this run. The fixes and their local validation are recorded below. All Windows jobs retain 44
+explicit skips (including the six game opt-ins, unsupported POSIX operations and the existing
+execution-policy probe) and three UTF-8 reader warnings. The P8 generated-script tests executed;
+none of those failure cases was skipped. The failed matrix prevents the rolling `test-build` job
+from publishing.
+
+### Local execution
+
+The original P17 full local gate `python -m pytest -q -p no:cacheprovider`
+finished with **4462 passed, 6 skipped in 845.89 s (14:05)**, **exit 0**. Its six skips are the
+explicit real-game opt-in skips verified below; no executable PowerShell case was skipped locally.
+This run used the original revision identified above. The following
+existing checks were also executed on that revision with `python -m pytest`:
+
+| Arguments after `-m pytest` | Actual outcome |
+|---|---|
+| `-q -p no:cacheprovider tests/test_stdlib_only.py tests/test_ci_workflows.py` | **238 passed in 22.43 s**, exit 0 |
+| `-q -rs -p no:cacheprovider tests/test_phase4.py -k p15` | **95 passed, 508 deselected in 3.50 s**, exit 0 |
+| `-q -rs -p no:cacheprovider tests/test_frozen.py tests/test_mod_package.py` | **114 passed in 52.39 s**, exit 0 |
+| `-q -rs -p no:cacheprovider tests/test_integration_pz.py` | **12 passed, 6 skipped in 0.71 s**, exit 0 |
+
+AC16 evidence comes from the executed P15 regressions, without adding an external request to
+this working tree. `test_p15_blocks_before_underlying_io` verifies HTTP, DNS, connected socket
+and datagram attempts against public/documentation, private and named non-loopback targets;
+the underlying I/O spies receive **0 calls**. `test_p15_isolated_pytest_default_and_integration_contract`
+creates a disposable pytest suite with an accidental HTTP `/ready` request: its default run
+fails with `NetworkAccessBlocked`, and the underlying external-I/O sentinel is never created.
+Collection/import and fixture setup/teardown are guarded too. Loopback IPv4/IPv6 HTTP `/start`,
+TCP and datagrams pass. Explicit integration selections are tested in isolated subprocesses;
+the actual game tests above remain skipped with `test du vrai jeu : lancer avec -m pz_integration`
+at lines 139, 228, 301, 323, 402 and 527. No real-game test or P18 attempt was executed.
+
+### Existing Windows build, smoke and release checks
+
+The existing [build-windows job](https://github.com/chpomob/pz-duel/actions/runs/46665339714/job/142705618498)
+**passed** on Windows Server 2025 Datacenter 10.0.26100, image `windows-2025-vs2026`
+`20261123.321.1`, **Python 3.13.17**. It installed the unchanged hash-pinned
+`packaging/requirements-build.txt`, ran
+`python -m PyInstaller packaging/pz-duel.spec --distpath "$RUNNER_TEMP/dist" --workpath "$RUNNER_TEMP/build"`
+and `python packaging/smoke_test.py "$RUNNER_TEMP/dist/pz-duel.exe"`. The log identifies build
+`master-1008538`, full SHA above, built at **14:16:07 UTC**. At **14:16:49 UTC**, smoke reported
+`Version passed`, `Normal run passed: UI, real mode, build, presets, mod fingerprint, exit code 0`,
+`Forced end passed: 1 child process(es) ended with the parent`, and `Smoke test passed`.
+
+Inspected `.github/workflows/tests.yml` and `.github/workflows/release.yml`: both retain the six
+default combinations, full-history checkout, pinned action commits, Windows LF checkout, hashed
+build requirements, existing PyInstaller/smoke commands and restricted publication permissions.
+The tag release waits for both test matrices and keeps build → smoke → checksum → publish ordering.
+The rolling `test-build` remains conditional on a master push after both matrices; P17 did not
+initiate it. The 238 local workflow/stdlib tests include mutation checks for these protections.
+No release workflow was triggered, no tag/release was created by P17, and no CI, packaging,
+production, test, sandbox, balance or service-dependency file was changed in the original P17 run.
+The review fixes below change the owning P8/P15/P16 files.
+
+### Earlier Windows diagnostic evidence
+
+Earlier Windows failures are available in the completed
+[P15 run 46650426941](https://github.com/chpomob/pz-duel/actions/runs/46650426941), dated 2026-12-01,
+revision `3cb140c9d1fda47f2196130ca887a4b127d79f78`. These are **historical diagnostic evidence**,
+not results for the current matrix. All ran `python -m pytest -q -rs` on Windows Server 2025
+10.0.26100:
+
+| Interpreter | Actual earlier outcome | Evidence |
+|---|---|---|
+| CPython 3.12.10 | **7 failed, 4466 passed, 44 skipped, 3 warnings, 6 errors in 2523.43 s**, exit 1 | [Job 142652807857](https://github.com/chpomob/pz-duel/actions/runs/46650426941/job/142652807857) |
+| CPython 3.13.17 | **6 failed, 4467 passed, 44 skipped, 3 warnings, 6 errors in 2445.55 s**, exit 1 | [Job 142652807849](https://github.com/chpomob/pz-duel/actions/runs/46650426941/job/142652807849) |
+| CPython 3.14.10 | **7 failed, 4466 passed, 44 skipped, 3 warnings, 6 errors in 2532.25 s**, exit 1 | [Job 142652808056](https://github.com/chpomob/pz-duel/actions/runs/46650426941/job/142652808056) |
+
+The P8 failures include `test_p8_each_request_has_the_configured_bound` (observed ready-request
+elapsed times around 1.69–1.71 s violate the retained 1.8 s lower bound) and
+`test_p8_response_request_timeout_cannot_enlarge_wait_bounds[request-*]` (one POST with an empty
+body instead of the expected two requests). Six teardown errors expose `ConnectionAbortedError`
+10053 or `JSONDecodeError` in `tests/doubles/launcher_check.py`. The Python 3.12/3.14 jobs also fail
+P15's `test_p15_loopback_tcp_http_and_datagrams[6-LOCALHOST.]` with an HTTP timeout. Three warnings
+report UTF-8 decoding errors; the existing execution-policy probe is skipped after
+`Microsoft.PowerShell.Security` fails to load. These logs demonstrate actual Windows PowerShell
+execution, but do not establish passing executable coverage.
+
+### Review corrections in the owning steps
+
+- **Archive integrity / AC17:** restored `plan.md` byte for byte to SHA-256
+  `5bd0de431d3bf63d19664502324669ec237d72ae48b6951a7b990a324c9c9205` and restored the whole-file
+  hash assertion. Execution evidence stays in this report; no suffix is excluded from verification.
+- **P16 / AC17:** restored the readiness, common-go, recovery, rematch and API contract plus runtime
+  durations in both architecture documents. The existing **31 doctest examples pass**; no required
+  phrase, case, duration or archive assertion was removed.
+- **P8:** set `HttpRequestMessage.Headers.ExpectContinue` to false before sending. The Windows
+  .NET Framework `100 Continue` wait otherwise consumes about 350 ms before the service receives
+  the readiness body, explaining the roughly 1.7 s observed remainder of a 2 s budget and the empty
+  body with a 0.2 s budget. Requests now send that small JSON body immediately. The loopback double
+  asserts that readiness POSTs do not request `100 Continue` and handles `ConnectionAbortedError`
+  alongside the existing reset/broken-pipe disconnects. Body reads are inside the same error handling;
+  malformed JSON still fails validation. The existing request timing bounds remain unchanged.
+- **P15:** bind the HTTP test client's source address to the same IPv4/IPv6 family as its listener.
+  This prevents Windows' refused IPv4 candidate for `LOCALHOST.` from exhausting the IPv6-only
+  server's request interval before the IPv6 retry. Alias resolution and the guarded socket operations
+  still execute; both protocol families and all external-network refusal assertions remain covered.
+
+Review validation, run after these changes and before the full gate:
+
+```sh
+python -m doctest docs/campaigns/phase4/real-duel.md
+python -m pytest -q -p no:cacheprovider tests/test_guest_launcher.py tests/test_phase4.py -k 'p15 or p8_each_request_has or p8_response_request_timeout or p8_response_poll_cannot or p8_tiny_response_poll'
+```
+
+Outcomes: **31 doctest examples passed**; **125 passed, 990 deselected in 35.02 s**, exit 0.
+This includes both generated launcher modes, the original timeout lower/upper bounds, response
+budget clamping, HTTP/TCP/datagram loopback, and the external-network isolation regressions.
+No test skip was added or broadened. Windows-specific behavior still needs a corrected-tree CI run;
+the Linux PowerShell results are not presented as Windows execution.
+
+The review full gate `python -m pytest -q -rs -p no:cacheprovider` completed on the fix-round
+working tree identified above: **4462 passed, 6 skipped in 854.65 s (14:14)**, **exit 0**, with completion
+confirmed at **14:49:35 UTC**. The six skips are the existing explicit real-game opt-in cases at lines 139, 228,
+301, 323, 402 and 527 of `tests/test_integration_pz.py`; no PowerShell case was skipped locally.
+The full gate includes the existing stdlib, workflow, frozen/package and smoke regressions.
+
+Until a corrected-tree matrix passes, **AC15 remains incomplete**. AC16's executed isolation
+regressions cannot replace that matrix. AC18 remains **incomplete, 0 / 3**; P17 makes no real-duel
+claim. P19 and overall phase-4 delivery remain incomplete.
 
 <!-- AC17-AUDIT -->
 

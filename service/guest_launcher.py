@@ -311,6 +311,9 @@ function Read-StartResponse($Context, [string]$Method, [double]$RequestSeconds) 
         $http.MaxResponseContentBufferSize = 65536
         $url = if ($Method -eq 'POST') { $Context.ready_url } else { $Context.status_url }
         $request = New-Object Net.Http.HttpRequestMessage([Net.Http.HttpMethod]::new($Method), $url)
+        # .NET Framework otherwise waits for 100 Continue before sending the ready
+        # body, consuming short request budgets before the service can read it.
+        $request.Headers.ExpectContinue = $false
         if ($Method -eq 'POST') {
             $body = @{side = $Context.side; lobby_id = $Context.lobby_id} | ConvertTo-Json -Compress
             $request.Content = New-Object Net.Http.StringContent($body, [Text.Encoding]::UTF8, 'application/json')

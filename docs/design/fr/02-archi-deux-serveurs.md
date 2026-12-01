@@ -4,15 +4,82 @@
 
 Décision : **architecture B**. Un ordinateur héberge deux serveurs PZ dédiés (un monde par joueur)
 et l'arbitre local. Il peut aussi jouer le camp A (mode hôte) ou recevoir deux joueurs distants
-(mode arbitre). Le contrat de départ phase-4 lié ci-dessous décrit le comportement actuel
+(mode arbitre). Le contrat de départ phase-4 ci-dessous décrit le comportement actuel
 (R1–R6, R8 ; AC1–AC17).
 
 ### Préparation, go et reprise (phase-4)
 
-Le contrat de départ actuel (R1–R6, R8 ; AC1–AC17) est maintenu dans la section
-[préparation, go et reprise du guide](../../../README.fr.md#préparation-go-et-reprise-phase-4).
-Consultez-la pour la préparation et l'autorisation de lancement, les conditions du décompte,
-la reprise après expiration, les contournements legacy, les invitations de revanche et le contrat API.
+En mode hôte, cliquez sur **`Ready`** même sans invité connecté. Les contrôles du jeu local et du mod
+installé précèdent l'enregistrement de la préparation de A. Le bouton devient
+`Waiting for opponent readiness`, puis `Starting the game` après le go commun. En mode arbitre,
+l'opérateur envoie une invitation distincte à A et B, suit leurs deux préparations et prend les mêmes
+décisions de délai/contournement ; aucun lancement local n'est proposé (`no_local_player`).
+
+Les nouveaux lanceurs, **avec et sans vérification du code**, trouvent le jeu, valident le mod dans un
+dossier temporaire, signalent la préparation puis affichent l'attente hors des mondes jusqu'au go du
+service. Aucun parcours pris en charge n'exécute `+connect` avant autorisation. La vérification
+SHA-256 reste éteinte par défaut ; activée, elle refuse un code erroné avant installation, préparation
+ou lancement. Préparation, permission de lancer, processus actif et connexion observée sont distincts.
+
+Le décompte ne commence que si les **deux joueurs sont actuellement observés connectés**, le go commun
+est émis, les contrôles de contrat et les sondes réussissent et aucune décision n'est en attente.
+La présence est revérifiée **avant de passer en running**. Le go libère les deux parcours sans rendre
+leurs temps de chargement identiques. **Dès qu'un joueur se connecte, son monde tourne et peut le
+blesser avant le décompte.** `PauseEmpty=true` ne met en pause qu'un serveur vide : il n'y a **aucune
+protection contre les blessures** pour un joueur connecté, pendant l'arrivée ou le décompte.
+L'ancien maintien du mouvement, de la santé et du temps a été retiré.
+
+Valeurs par défaut dans `service/runtime.json` (le service calcule le temps restant avec son horloge
+monotone) :
+
+- `go_timeout_s` = `120 s` : préparation depuis l'ouverture du lobby jouable, puis intervalle d'arrivée
+  distinct depuis le go. Ouvrir le lanceur plus tard ne redonne pas un délai de préparation entier.
+- `go_poll_s` = `1 s` : interrogation du statut de départ.
+- `go_request_timeout_s` = `5 s` : chaque requête de préparation/statut ; distinct du délai UPnP.
+- `countdown_s` = `3 s` : décompte après les contrôles de connexion et de départ ci-dessus.
+
+À chaque expiration de 120 secondes, le lobby verrouille le dépassement et nomme les préparations ou
+connexions manquantes. Choisissez explicitement **`Cancel start`** (annuler) ou
+**`Continue in degraded mode`** (continuer en mode dégradé). Une **préparation tardive** est enregistrée
+sans lever le verrou ni lancer automatiquement le jeu. Continuer après expiration de la préparation
+permet le go même avec une préparation manquante et reste dégradé même si tout le monde est devenu prêt
+entre-temps ; tout contournement en attente exige encore son approbation propre. Continuer après
+expiration de l'arrivée ouvre un nouvel intervalle d'arrivée de 120 secondes depuis cette décision
+et redonne accès au **même go**. Toute expiration suivante exige une **nouvelle décision de l’hôte**.
+Cela n'émet jamais un autre go et ne répète aucun lancement de client géré par le service.
+Une expiration **ne rappelle pas** un lancement de client déjà autorisé. Les deux connexions restent
+nécessaires pour le décompte.
+
+Un lanceur qui voit le délai verrouillé termine son attente sans lancer le jeu. Contactez l'hôte ;
+après continuation, rouvrez le **même fichier du lobby courant** pour enregistrer la préparation de
+façon idempotente et récupérer l'autorisation actuelle. Une **erreur réseau** ou une réponse invalide
+est expliquée et n'autorise aucun lancement : vérifiez la connexion avec l'hôte, puis rouvrez ce
+fichier pour réessayer. Si le lobby a été annulé, terminé, arrêté, remplacé ou mis en erreur, demandez
+le **nouveau fichier et le code optionnel**.
+
+Une connexion manuelle ou un lanceur antérieur à la phase-4 (**legacy**) peut arriver trop tôt.
+Le service accepte la connexion sans expulsion au seul motif du contournement, marque le camp et la
+cause comme dégradés et, avant go, bloque les parcours pris en charge jusqu'à l'approbation explicite
+annuler/continuer, même avec deux préparations explicites. Approuver le contournement ne compte ce camp
+comme implicitement prêt que pendant sa connexion, sans changer sa préparation explicite ni
+l'**échéance initiale de préparation**. Un contournement observé pour la première fois après go
+consigne sa cause sans nouveau go ni renouvellement de l'intervalle d'arrivée. Les causes persistent
+pendant le match et restent dans son journal.
+
+À **chaque revanche**, téléchargez et envoyez le nouveau fichier phase-4 et son code optionnel pour
+chaque camp distant. Les anciens fichiers phase-4 refusent le lobby terminé malgré les **identifiants
+de jeu conservés** ; leurs octets et codes changent avec l'invitation. Seuls les fichiers legacy ou
+les connexions manuelles réutilisent ces identifiants si l'adresse et les ports correspondent encore,
+avec le traitement du contournement ci-dessus. Retaper l'ancien mot de passe dans un nouveau duel
+ne réactive pas l'autorité phase-4.
+
+Pour l'API : les actions locales protégées de `POST /api/action`, `ready` et la compatibilité
+`open_game`, utilisent la même autorisation de départ ; `continue_start` et `cancel` portent les
+décisions de l'opérateur. `POST /<token>/ready` et `GET /<token>/start` ne servent que le camp et le
+lobby courant de l'invitation et n'offrent jamais la continuation de l'hôte. `/api/state` expose
+préparations explicites/implicites approuvées, présence, phase, go, temps restant, verrou, décision en
+attente et causes dégradées persistantes. Préparation, go, dépassement, contournement et continuation
+sont journalisés sans secrets d'invitation ; les interrogations ne répètent pas ces transitions.
 
 Implémentation : `service/engine.py` coordonne décisions et décompte ; `service/share.py` sert les
 invitations par camp ; `service/guest_launcher.py` bloque les deux variantes jusqu'au go ; `ui/app.js`
@@ -25,7 +92,7 @@ les tests automatisés et cette procédure ne le prouvent pas.
 Les sections numérotées conservent l'exploration initiale et ses estimations, sauf les notes de
 configuration et d'horloge actualisées ci-dessous. Les options de pause/reprise et les durées des
 spikes sont des propositions historiques, pas des garanties implémentées. Le départ et la reprise
-actuels sont décrits dans le guide lié ci-dessus.
+actuels sont décrits ci-dessus et dans le guide.
 
 ---
 
