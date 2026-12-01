@@ -20,6 +20,7 @@ let quitting = false;         // la sortie est demandée : plus aucun autre écr
 let stopped = false;          // le service ne répond plus après cette demande
 let quitArmed = false;        // premier clic sur « Quit » pendant un duel
 let pollTimer = null;
+let polling = false;
 let toastTimer = null;
 let lastSeen = 0;             // `Date.now()` of the last successful `/api/state`: the last heartbeat
 let idleStopped = false;      // the idle quit was due when the service went silent
@@ -31,17 +32,26 @@ const foldOpen = {};          // any other fold the viewer opened, by id: a rend
 const IDLE_WARN_S = 30;
 
 const TOAST_MS = 2600;
+// Bound state reads (including the response body) so a stalled service cannot stop polling.
+const STATE_TIMEOUT_MS = 5000;
 // `/api/setup` ne mesure qu'en `idle` ; hors de ces phases, il n'y a rien à relire.
 const SETTLED_PHASES = ['idle', 'over', 'error'];
 const LAUNCHER_FILE = 'pz-duel-join.bat';
 
 // ---------------------------------------------------------------- réseau
-async function api(path, body) {
+async function api(path, body, timeoutMs = 0) {
   const opt = body
     ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }
     : {};
-  const res = await fetch(path, opt);
-  return res.json();
+  const controller = timeoutMs > 0 ? new AbortController() : null;
+  if (controller) opt.signal = controller.signal;
+  const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+  try {
+    const res = await fetch(path, opt);
+    return await res.json();
+  } finally {
+    if (timer !== null) clearTimeout(timer);
+  }
 }
 
 function unreachable() {
@@ -49,31 +59,46 @@ function unreachable() {
   $('#svc').className = 'badge badge-bad';
 }
 
+// Start timing is published by the service; the browser never derives a deadline.
+function pollDelay() {
+  const seconds = S && S.start && S.start.go_poll_s;
+  return S && ['lobby', 'countdown'].includes(S.phase) && Number.isFinite(seconds) && seconds > 0
+    ? seconds * 1000 : 700;
+}
+
 async function poll() {
+  if (polling) return;
+  polling = true;
   try {
-    const state = await api('/api/state');
-    // Un 403, un 500 ou le 503 de `turned_away` portent du JSON sans `phase` : `S` ne change pas.
-    if (!state || typeof state.phase !== 'string') return unreachable();
-    S = state;
-    lastSeen = Date.now();
-    prefillAddress();
-    $('#svc').textContent = 'service : ok';
-    $('#svc').className = 'badge badge-ok';
-  } catch (e) {
-    const left = idleLeft();
-    if (!quitting && left !== null && left <= 1) { quitting = true; idleStopped = true; }
-    if (quitting) {
-      stopped = true;
-      clearInterval(pollTimer);
-      $('#svc').textContent = 'service stopped';
-      $('#svc').className = 'badge badge-mock';
-      return render();
+    try {
+      const state = await api('/api/state', null, STATE_TIMEOUT_MS);
+      // Un 403, un 500 ou le 503 de `turned_away` portent du JSON sans `phase` : `S` ne change pas.
+      if (!state || typeof state.phase !== 'string') return unreachable();
+      S = state;
+      lastSeen = Date.now();
+      prefillAddress();
+      $('#svc').textContent = 'service : ok';
+      $('#svc').className = 'badge badge-ok';
+    } catch (e) {
+      const left = idleLeft();
+      if (!quitting && left !== null && left <= 1) { quitting = true; idleStopped = true; }
+      if (quitting) {
+        stopped = true;
+        clearTimeout(pollTimer);
+        $('#svc').textContent = 'service stopped';
+        $('#svc').className = 'badge badge-mock';
+        return render();
+      }
+      return unreachable();
     }
-    return unreachable();
+    if (S.phase !== setupPhase && SETTLED_PHASES.includes(S.phase)) refreshSetup();
+    setupPhase = S.phase;
+    render();
+  } finally {
+    polling = false;
+    clearTimeout(pollTimer);
+    if (!stopped) pollTimer = setTimeout(poll, pollDelay());
   }
-  if (S.phase !== setupPhase && SETTLED_PHASES.includes(S.phase)) refreshSetup();
-  setupPhase = S.phase;
-  render();
 }
 
 // ---------------------------------------------------------------- idle quit
@@ -650,8 +675,6 @@ function sidePortsText(pa) {
 const LAUNCHER_CODE_LABEL = 'Launcher code: read it aloud to your guest. Their launcher asks for it, to prove the file was not replaced.';
 const SERVER_PASSWORD_LABEL = 'Server password: only for a guest who types the address by hand in Project Zomboid.';
 const TWO_SECRETS_TEXT = 'The launcher code is not the server password: type the code into the launcher, and the password into Project Zomboid only when joining by hand.';
-// `open_game` waits for the guest (P9F5): the host's world stays frozen until they join.
-const OPEN_GAME_WAIT = 'The game button unlocks as soon as your opponent is connected: your world stays frozen until then.';
 // P9F13: what the big code is for, and what it is not.
 const LAUNCHER_CODE_IS_NOT = 'Click the code to copy it. It is not a password, and not something to send with the file.';
 const SEND_LABEL = 'Send the link to your opponent (or the saved launcher), never in the same message as the code.';
@@ -664,49 +687,54 @@ const sendZone = (inv, canSave, id) => `<p class="hint">${esc(inv.launcher_code 
             ${!inv.launcher_code && (inv.link || canSave) ? `<p class="notice" id="${id}">${esc(LAUNCHER_FILE_WARNING)}</p>` : ''}`;
 
 // Tout vient de `invite` : le service décide de ce qui existe et le dit en anglais.
-// P9F10: while a player is missing, the service freezes both worlds; the lobby says when a side
-// refused. A refused hold never blocks anything: it is written here.
-// P9F11: "frozen" is only shown for a side whose game answered `applied` (status `held`): a hold
-// merely sent proves nothing. A release not yet confirmed blocks the duel, and says so.
-const HOLD_FAILED = { unsupported: true, refused: true };
-// P9F21: the game reports, player by player, which hold calls it really made. One line each,
-// written by the service (`label`: the count, and the first missing call), so a visible
-// character can be told from a call that never happened. On a side whose hold failed, only
-// the incomplete players are listed.
-function heldPlayersNotice(hold) {
-  const lines = [];
-  for (const side of ['A', 'B']) {
-    const view = hold[side] || {};
-    for (const entry of view.players || []) {
-      if (HOLD_FAILED[view.status] && entry.complete) continue;
-      lines.push(`<p class="${entry.complete ? 'notice' : 'err'}">${esc(entry.label)}</p>`);
-    }
-  }
-  return lines.join('');
+// Readiness, presence and host decisions come from the service start projection.
+const START_WARNING = 'Once a player connects, their world runs and can injure them before countdown.';
+function startSide(side) {
+  const start = S.start || {};
+  const who = (S.players || {})[side];
+  const explicit = (start.explicit_ready || {})[side] ? 'ready' : 'not ready';
+  const implicit = (start.implicit_ready || {})[side] ? 'yes' : 'no';
+  const connected = (start.connected || {})[side] ? 'yes' : 'no';
+  return `<p class="hint" id="start-side-${side}">${side}${who ? ` — ${esc(who)}` : ''}: explicit readiness: ${explicit}; approved implicit readiness: ${implicit}; connected: ${connected}</p>`;
 }
-function holdNotice() {
-  const hold = (S.capabilities && S.capabilities.hold) || {};
-  const status = (side) => hold[side] && hold[side].status;
-  const why = (side) => `${side} (${hold[side].reason || hold[side].status})`;
-  const parts = [];
-  const failed = ['A', 'B'].filter((side) => HOLD_FAILED[status(side)]);
-  if (failed.length) {
-    parts.push(`<p class="err">Start not frozen on side ${esc(failed.map(why).join(', '))}: the duel
-      still runs, but a player who arrives first can move and their world ages while waiting.</p>`);
+
+function startCause(cause) {
+  if (cause.cause === 'legacy_bypass') return `Legacy/manual bypass (side ${cause.side})`;
+  if (cause.cause === 'timeout_continuation') {
+    return `Timeout continuation (${cause.phase}; missing: ${(cause.missing || []).join(', ') || 'none'})`;
   }
-  const stuck = ['A', 'B'].filter((side) => status(side) === 'release_refused');
-  if (stuck.length) {
-    parts.push(`<p class="err">Release not confirmed on side ${esc(stuck.map(why).join(', '))}:
-      retrying; the duel will not start while a player is still held.</p>`);
+  return `${cause.cause}${cause.side ? ` (side ${cause.side})` : ''}`;
+}
+
+function startNotice() {
+  const start = S.start || {};
+  const phase = start.phase || 'idle';
+  const sides = ['A', 'B'];
+  const missingReady = sides.filter(side => !(start.explicit_ready || {})[side] && !(start.implicit_ready || {})[side]);
+  const missingConnections = sides.filter(side => !(start.connected || {})[side]);
+  const pending = start.pending_decision;
+  const parts = [
+    `<p class="notice" id="start-warning">${START_WARNING}</p>`,
+    `<p class="hint" id="start-phase">Start phase: ${esc(phase)}; Common go: ${start.go ? 'issued' : 'waiting'}</p>`,
+  ];
+  if (!(S.config && S.config.mode === 'referee')) parts.push(...sides.map(startSide));
+  parts.push(`<p class="hint">Missing readiness: ${esc(missingReady.join(', ') || 'none')}; Missing connections: ${esc(missingConnections.join(', ') || 'none')}</p>`);
+  if (Number.isFinite(start.remaining_s)) {
+    parts.push(`<p class="hint" id="start-remaining">Remaining: ${esc(start.remaining_s)} s (service)</p>`);
   }
-  const held = ['A', 'B'].filter((side) => status(side) === 'held');
-  if (held.length) {
-    parts.push(`<p class="notice">Start frozen on side ${esc(held.join(', '))}: whoever arrives
-      first stays still and cannot be hurt, clock stopped, until the other is in.</p>`);
-  } else if (['A', 'B'].some((side) => status(side) === 'sent')) {
-    parts.push('<p class="notice">Freeze requested: waiting for the game to confirm it.</p>');
+  if (start.timeout_latched) {
+    const missing = (start.timeout_missing || []).join(', ') || 'none';
+    parts.push(`<p class="err" id="start-timeout">Timeout latched: ${esc(phase)}; missing ${phase === 'arrival' ? 'connections' : 'readiness'}: ${esc(missing)}</p>`);
   }
-  parts.push(heldPlayersNotice(hold));
+  if (pending && pending.cause === 'legacy_bypass') {
+    parts.push(`<p class="err" id="start-bypass">Legacy/manual bypass: ${esc(pending.side)}; host decision required</p>`);
+  }
+  if (start.degraded) {
+    parts.push(`<div class="notice" id="start-degraded">Degraded start<ul>${(start.degraded_causes || []).map(cause => `<li>${esc(startCause(cause))}</li>`).join('')}</ul></div>`);
+  }
+  if (start.timeout_latched || pending) {
+    parts.push(`<div class="actions" id="start-decision"><button class="ghost" data-action="continue-start">Continue in degraded mode</button><button class="danger" data-action="cancel">Cancel start</button></div>`);
+  }
   return parts.join('');
 }
 
@@ -726,14 +754,18 @@ function announceNotice(view) {
       only go to the chat: nothing shows on screen, the player has to open the chat to read them.</p>`;
 }
 
-// P9F13: one primary action, its label follows the lobby. Disabled when it can do nothing, and
-// then it says why. The duel itself starts on its own once both players are in.
-const DUEL_STARTING = 'Both players are in: the duel starts by itself.';
+// One primary action submits local readiness; only the service can authorize launch.
+const DUEL_STARTING = 'Common go issued. Waiting for both players to connect and start checks to pass.';
 function primaryAction() {
-  const players = S.players || {};
-  if (!players.B) return { label: 'Waiting for your opponent…', disabled: true, why: OPEN_GAME_WAIT, id: 'open-game-wait' };
-  if (!players.A) return { label: 'Open the game', disabled: false, why: '', id: '' };
-  return { label: 'Starting the duel…', disabled: true, why: DUEL_STARTING, id: 'duel-starting' };
+  const start = S.start || {};
+  if (start.go) return { label: 'Starting the game', disabled: true, why: DUEL_STARTING, id: 'duel-starting' };
+  if ((start.explicit_ready || {}).A) {
+    const why = start.pending_decision || start.timeout_latched
+      ? 'Your readiness is recorded. A host decision is required before launch.'
+      : 'Your readiness is recorded. Waiting for the other side to be ready.';
+    return { label: 'Waiting for opponent readiness', disabled: true, why, id: 'readiness-wait' };
+  }
+  return { label: 'Ready', disabled: false, why: '', id: '' };
 }
 
 // P9F13: three zones, in the order they are used: what you do now, what you read aloud, what you
@@ -833,7 +865,7 @@ function renderLive() {
 
   if (phase === 'lobby') {
     body = inviteCard();
-    shell(`<section class="card"><h2>Lancement</h2>${stepsList()}${holdNotice()}${announceNotice((S.capabilities && S.capabilities.announce) || {})}</section>` + body +
+    shell(`<section class="card"><h2>Lancement</h2>${stepsList()}${startNotice()}${announceNotice((S.capabilities && S.capabilities.announce) || {})}</section>` + body +
       `<section class="card"><div class="actions"><button class="danger" data-action="cancel">Annuler le duel</button></div>${buildFoot(S.build)}</section>`);
     renderQr();
     return;
@@ -853,11 +885,10 @@ function renderLive() {
 // P9F14: referee mode. This computer hosts and referees: no game opens here, there is no
 // "open the game" button, and each side gets its own complete invitation — its own ports to
 // forward included (review P9F14 A2): A's scope text names A's ports, never B's.
-const REFEREE_WAIT = 'Nobody plays on this computer: the duel starts by itself once both guests are in.';
+const REFEREE_WAIT = 'Nobody plays on this computer: both guests submit readiness through their own launchers and wait for the common go. Countdown requires both connections and successful start checks.';
 function refereeSide(inv, side) {
   const real = S.mode === 'real';
   const canSave = real && inv.address && !inv.launcher_refused;
-  const who = (S.players || {})[side];
   const fold = `qr-fold-${side}`;
   return `<div class="invite side-invite" id="invite-${side}">
       <div class="invite-body">
@@ -888,7 +919,7 @@ function refereeSide(inv, side) {
           <div class="line">${esc(inv.ip)}:${inv.port}</div>
           <div class="line">server password: ${esc(inv.password)}</div>
         </div>`}
-        <p class="hint">Player ${side}: ${who ? esc(who) : 'waiting…'}</p>
+        ${startSide(side)}
       </div>
     </div>`;
 }
@@ -1112,7 +1143,8 @@ document.addEventListener('click', async (ev) => {
   if (a === 'rematch') { view = 'auto'; return act('rematch'); }
   if (a === 'cancel') { return act('cancel'); }
   if (a === 'simulate') { return act('simulate_join'); }
-  if (a === 'open-game') { return act('open_game'); }
+  if (a === 'open-game') { return act('ready'); }
+  if (a === 'continue-start') { return act('continue_start'); }
 });
 
 // The QR fold keeps the host's choice: `shell` rewrites the card at each change (P9F13).
@@ -1143,7 +1175,6 @@ $('#logstoggle').addEventListener('click', () => $('#logsbox').classList.toggle(
   await loadCatalog(null);
   draft = newDraft();
   await poll();
-  pollTimer = setInterval(poll, 700);
-  // The countdown runs even while `poll` hangs: the warning follows it.
+  // The warning follows the countdown while a state request is pending.
   setInterval(renderIdle, 1000);
 })();

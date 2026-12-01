@@ -871,7 +871,7 @@ def test_lobby_says_when_announcements_only_reach_the_chat():
     raison ; afficher l'avertissement pour un camp `hud`."""
     script = UI_SCRIPT.read_text(encoding="utf-8").replace("\r\n", "\n")
     assert (
-        "${holdNotice()}${announceNotice((S.capabilities && S.capabilities.announce) || {})}"
+        "${startNotice()}${announceNotice((S.capabilities && S.capabilities.announce) || {})}"
         in script
     )
     start = script.index("const ANNOUNCE_WHY = ")

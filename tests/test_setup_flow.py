@@ -850,7 +850,7 @@ def test_answer_without_a_phase_keeps_the_state_and_says_unreachable():
     poll = script[script.index("async function poll()") : script.index("async function refreshSetup")]
 
     check = "if (!state || typeof state.phase !== 'string') return unreachable();"
-    assert poll.index("await api('/api/state')") < poll.index(check) < poll.index("S = state;")
+    assert poll.index("await api('/api/state',") < poll.index(check) < poll.index("S = state;")
     assert poll.index("S = state;") < poll.index("'service : ok'")
     assert poll.count("S = ") == 1
     assert "'service injoignable'" in script[: script.index("async function poll()")]
@@ -1106,6 +1106,7 @@ def _render_invite(
     mode: str = "real",
     qr_open: bool = False,
     code: bool = True,
+    start: dict | None = None,
 ) -> str:
     """Rend `inviteCard()` de `ui/app.js` sous Node, avec un état de lobby réel.
 
@@ -1135,6 +1136,7 @@ def _render_invite(
         "mode": mode,
         "invite": invite,
         "players": players,
+        "start": start or {},
         "config": {"host_address": "127.0.0.1:17261", "host_password": "hote"},
     }
     program = (
@@ -1200,20 +1202,12 @@ def test_p9f5_c5_readmes_say_the_code_is_not_the_password():
         assert sentence in text, name
 
 
-def test_p9f5_c2_open_game_is_disabled_until_the_guest_is_here():
-    """C2 : bouton désactivé et raison affichée sans invité ; ouvert dès qu'il est identifié.
-
-    Mutation : retirer `${guestHere ? '' : 'disabled'}` laisse le bouton actif au lobby vide.
-    """
-    waiting = _plain(_render_invite({"A": None, "B": None}))
-    (button,) = [line for line in waiting.splitlines() if 'data-action="open-game"' in line]
-    assert "disabled" in button
-    assert "unlocks as soon as your opponent is connected" in waiting
-
-    here = _plain(_render_invite({"A": None, "B": "dupont"}))
-    (button,) = [line for line in here.splitlines() if 'data-action="open-game"' in line]
-    assert "disabled" not in button
-    assert "unlocks as soon as your opponent is connected" not in here
+def test_p13_ready_is_enabled_without_a_connected_guest():
+    for players in ({"A": None, "B": None}, {"A": None, "B": "dupont"}):
+        html = _plain(_render_invite(players))
+        button = _primary(html)
+        assert '>Ready</button>' in button and "disabled" not in button
+        assert "unlocks as soon as your opponent" not in html
 
 
 def test_p9f7_lobby_says_not_public_and_warning_before_the_button_and_shows_the_mapping():
@@ -1313,32 +1307,24 @@ def _primary(html: str) -> str:
 
 
 def test_p9f13_one_primary_action_whose_label_follows_the_lobby():
-    """Une seule action accentuée, premier élément cliquable ; libellé selon la phase du lobby,
-    désactivée avec sa raison quand elle ne peut rien faire.
-
-    Mutation : un libellé fixe (`Open the game` partout), ou `disabled` retiré quand les deux
-    joueurs sont là, fait échouer ce test.
-    """
+    """One first, accented action follows service readiness/go, independently of presence."""
     cases = (
-        ({"A": None, "B": None}, "Waiting for your opponent", True, "unlocks as soon as your opponent"),
-        ({"A": None, "B": "dupont"}, "Open the game", False, None),
-        ({"A": "hote", "B": "dupont"}, "Starting the duel", True, "the duel starts by itself"),
+        ({}, "Ready", False, None),
+        ({"explicit_ready": {"A": True, "B": False}}, "Waiting for opponent readiness", True,
+         "Your readiness is recorded"),
+        ({"explicit_ready": {"A": True, "B": True}, "go": "common-go"}, "Starting the game", True,
+         "Common go issued"),
     )
-    labels = set()
-    for players, label, disabled, reason in cases:
-        html = _plain(_render_invite(players, FULL_INVITE))
-        button = _primary(html)
-        assert label in button
-        labels.add(button.split(">")[1])
-        assert ("disabled" in button) is disabled
-        assert html.index(button) == html.index("<button")
-        if reason:
-            after = html[html.index(button) : html.index('id="launcher-code"')]
-            assert reason in after
-        else:
-            assert "unlocks as soon as" not in html and "starts by itself" not in html
-    assert len(labels) == len(cases)
-    # En mode simulé, l'action reste seule accentuée, le bouton de simulation est secondaire.
+    for start, label, disabled, reason in cases:
+        for players in ({"A": None, "B": None}, {"A": "hote", "B": "dupont"}):
+            html = _plain(_render_invite(players, FULL_INVITE, start=start))
+            button = _primary(html)
+            assert f">{label}</button>" in button
+            assert ("disabled" in button) is disabled
+            assert html.index(button) == html.index("<button")
+            if reason:
+                after = html[html.index(button) : html.index('id="launcher-code"')]
+                assert reason in after
     mock = _render_invite({"A": None, "B": None}, FULL_INVITE, mode="mock")
     _primary(mock)
     assert 'class="ghost" data-action="simulate"' in mock
@@ -1358,6 +1344,7 @@ def _render_referee(players: dict, scope: dict | None = None, code: bool = True)
         script.index("const LAUNCHER_CODE_LABEL") : script.index("// Tout vient de `invite`")
     ]
     card = script[script.index("const DUEL_STARTING") : script.index("function renderLive()")]
+    start_view = script[script.index("const START_WARNING") : script.index("// P9F22:")]
     referee = script[script.index("const REFEREE_WAIT") : script.index("function renderOver()")]
     side_b = {
         "ip": "192.168.1.20", "port": 17271, "password": GUEST_PASSWORD, "address": "192.168.1.20",
@@ -1383,7 +1370,7 @@ def _render_referee(players: dict, scope: dict | None = None, code: bool = True)
         "let addressDraft = '', qrOpen = false; const qrOpenSides = {};\n"
         "const portsBlock = () => '', playedTable = () => '';\n"
         f"const S = {json.dumps(state)};\n"
-        f"{card}\n{referee}\n"
+        f"{start_view}\n{card}\n{referee}\n"
         "process.stdout.write(inviteCard());\n"
     )
     node = shutil.which("node")
@@ -1895,3 +1882,171 @@ def test_config_screen_says_what_the_preset_does():
     assert 'id="preset-rules"' in config
     assert "p.summary.map((line) => `<li>${esc(line)}</li>`)" in config
     assert config.index('id="f-preset"') < config.index('id="preset-rules"') < config.index('id="f-players"')
+
+
+def test_p13_start_polling_uses_published_cadence_and_serializes_requests():
+    """The real poll loop schedules from the latest service state, including after errors."""
+    node = shutil.which("node") or shutil.which("nodejs")
+    assert node is not None, "node est requis pour rendre l'écran"
+    script = ui_script().split("// ---------------------------------------------------------------- boot")[0]
+    harness = r"""
+const elements = new Map(), delays = [], cleared = [], pollIds = [], timers = new Map();
+const document = {
+  addEventListener() {},
+  querySelector(sel) {
+    if (!elements.has(sel)) elements.set(sel, {addEventListener() {}, dataset: {}});
+    return elements.get(sel);
+  },
+};
+let calls = 0, fail = false;
+let response = {phase: 'lobby', start: {go_poll_s: 0.25}};
+const fetch = async () => { calls++; if (fail) throw Error('offline'); return {json: async () => response}; };
+let timerId = 0;
+const setTimeout = (fn, delay) => {
+  const id = ++timerId;
+  timers.set(id, delay);
+  if (fn === poll) { delays.push(delay); pollIds.push(id); }
+  return id;
+};
+const clearTimeout = id => { cleared.push(id); timers.delete(id); };
+""" + script + r"""
+render = () => {};
+prefillAddress = () => {};
+refreshSetup = () => {};
+(async () => {
+  await Promise.all([poll(), poll(), poll()]);
+  if (calls !== 1) throw Error('overlapping polls');
+  response = {phase: 'lobby', start: {go_poll_s: 2}};
+  await poll();
+  fail = true;
+  await poll();
+  fail = false;
+  response = {phase: 'idle', start: {go_poll_s: 2}};
+  await poll();
+  if (pollIds.slice(0, -1).some(id => !cleared.includes(id))) throw Error('stale poll timer');
+  process.stdout.write(JSON.stringify({delays, active: [...timers.values()], calls}));
+})().catch(err => {console.error(err); process.exitCode = 1;});
+"""
+    done = subprocess.run([node], input=harness, capture_output=True, encoding="utf-8",
+                          timeout=30, check=True)
+    result = json.loads(done.stdout)
+    assert result["delays"] == [250, 2000, 2000, 700]
+    assert result["active"] == [700]
+    assert result["calls"] == 4
+    assert "setInterval(poll," not in ui_script()
+
+
+@pytest.mark.parametrize("stall_at", ["headers", "body"])
+@pytest.mark.parametrize("outcome", ["recover", "quit", "idle"])
+def test_p13_stalled_state_read_times_out_and_releases_polling(stall_at, outcome):
+    """A half-open state read is aborted, allowing recovery or shutdown detection."""
+    node = shutil.which("node") or shutil.which("nodejs")
+    assert node is not None, "node est requis pour rendre l'écran"
+    script = ui_script().split("// ---------------------------------------------------------------- boot")[0]
+    harness = r"""
+const elements = new Map(), timers = new Map();
+const document = {
+  addEventListener() {},
+  querySelector(sel) {
+    if (!elements.has(sel)) elements.set(sel, {addEventListener() {}, dataset: {}});
+    return elements.get(sel);
+  },
+};
+let timerId = 0, calls = 0, active = 0, maxActive = 0, aborted = false, stall = true;
+const setTimeout = (fn, delay) => {
+  const id = ++timerId;
+  timers.set(id, {fn, delay});
+  return id;
+};
+const clearTimeout = id => timers.delete(id);
+const fetch = async (path, options) => {
+  if (path !== '/api/state') throw Error('unexpected request');
+  calls++;
+  maxActive = Math.max(maxActive, ++active);
+  if (!stall) return {json: async () => {
+    active--;
+    return {phase: 'lobby', start: {go_poll_s: 0.1}};
+  }};
+  const pending = new Promise((resolve, reject) => {
+    options.signal.addEventListener('abort', () => {
+      aborted = true;
+      active--;
+      reject(Error('state read aborted'));
+    }, {once: true});
+  });
+  return stallAt === 'headers' ? pending : {json: () => pending};
+};
+""" + script + f"\nconst stallAt = {json.dumps(stall_at)}, outcome = {json.dumps(outcome)};\n" + r"""
+render = () => {};
+prefillAddress = () => {};
+refreshSetup = () => {};
+(async () => {
+  S = {phase: 'lobby', start: {go_poll_s: 0.25}};
+  setupPhase = 'lobby';
+  lastSeen = Date.now() - 2000;
+  const previous = S, heartbeat = lastSeen;
+  const reading = poll();
+  await Promise.resolve();
+  await Promise.resolve();
+  await poll();
+  if (calls !== 1 || !polling) throw Error('overlapping stalled polls');
+  if (outcome === 'quit') quitting = true;
+  if (outcome === 'idle') S.idle_quit = {armed: true, after_s: 1};
+  const [id, timeout] = [...timers.entries()].find(([, timer]) => timer.fn !== poll) || [];
+  if (!timeout || timeout.delay <= 0 || timeout.delay > 5000) throw Error('unbounded read');
+  timers.delete(id);
+  timeout.fn();
+  await reading;
+  if (!aborted || active || polling) throw Error('stalled request not released');
+  if (S !== previous || lastSeen !== heartbeat) throw Error('failed read changed state');
+  if (outcome !== 'recover') {
+    if (!stopped || !quitting || timers.size) throw Error('shutdown not detected');
+    if (idleStopped !== (outcome === 'idle')) throw Error('wrong shutdown reason');
+    if (elements.get('#svc').textContent !== 'service stopped') throw Error('missing shutdown badge');
+  } else {
+    if (stopped || elements.get('#svc').textContent !== 'service injoignable') throw Error('missing failure badge');
+    if (timers.size !== 1) throw Error('missing retry');
+    const [retryId, retry] = [...timers.entries()][0];
+    if (retry.fn !== poll || retry.delay !== 250) throw Error('wrong retry cadence');
+    stall = false;
+    timers.delete(retryId);
+    await retry.fn();
+    if (calls !== 2 || maxActive !== 1 || active) throw Error('retry was not serialized');
+    if (S === previous || lastSeen <= heartbeat) throw Error('state did not recover');
+    if (elements.get('#svc').textContent !== 'service : ok') throw Error('missing recovery badge');
+    const remaining = [...timers.values()];
+    if (remaining.length !== 1 || remaining[0].fn !== poll || remaining[0].delay !== 100)
+      throw Error('recovery left stale timers');
+  }
+})().catch(err => {console.error(err); process.exitCode = 1;});
+"""
+    subprocess.run([node], input=harness, capture_output=True, encoding="utf-8",
+                   timeout=30, check=True)
+
+
+@pytest.mark.parametrize("play_mode", ["host", "referee"])
+def test_p13_mock_lobby_does_not_invent_rematch_guidance(runtime, tmp_path, play_mode):
+    from test_modes import FastClock, interrupt, wait_phase
+    from test_phase3_p9f21 import render_lobbies
+
+    engine = Engine("mock", runtime=runtime, clock=FastClock(), matches_dir=tmp_path / "matches")
+    assert engine.action("start", {"preset": "demo", "mode": play_mode})[0]
+    try:
+        state = wait_phase(engine, "lobby")
+        assert "rematch_note" not in state["invite"]
+        [html] = render_lobbies([state])
+        assert "rematch" not in html.lower()
+    finally:
+        interrupt(engine)
+
+
+@pytest.mark.parametrize("play_mode", ["host", "referee"])
+@pytest.mark.parametrize("mode", ["mock", "real"])
+def test_p13_lobby_renders_only_the_service_rematch_note(play_mode, mode):
+    from test_phase3_p9f21 import render_lobbies
+
+    state = {"mode": mode, "config": {"mode": play_mode},
+             "invite": {"rematch_note": "Service rematch guidance: <new> & current."}}
+    [html] = render_lobbies([state])
+    assert html.count("Service rematch guidance: &lt;new&gt; &amp; current.") == 1
+    assert html.lower().count("rematch") == 1

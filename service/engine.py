@@ -34,7 +34,6 @@ from secrets import token_hex
 from typing import Any, NamedTuple
 
 from . import paths, upnp
-from .state import HOLD_CALLS as _HOLD_CALLS
 from .announce import ANNOUNCE_KIND, AnnounceError, MatchAnnouncer
 from .guest_launcher import (
     ADDRESS_REFUSED,
@@ -176,8 +175,6 @@ SECONDS_PER_MINUTE = 60
 MIN_DURATION_S = 30
 MAX_DURATION_S = 3600
 VERDICT_FAILED = "verdict_failed"
-# Compatibilité de présentation jusqu'à la migration de l'UI en P13.
-HOLD_CALLS = _HOLD_CALLS
 # Annonce de fin : temps laissé à la file d'annonces pour partir avant le préavis.
 END_FLUSH_S = 3.0
 # 128 bits (AC38).
@@ -296,37 +293,6 @@ class _SideShare:
             return self._engine.start_status(self._side, self._lobby, invitation_token=self._token)
         except ActionRefused:
             raise LauncherRefused(INVITE_CLOSED) from None
-
-
-def _tiles(value: float) -> str:
-    """« 0,8 case », « 2,25 cases » : au centième, sans zéro inutile, virgule française."""
-    text = f"{value:.2f}".rstrip("0").rstrip(".").replace(".", ",")
-    return f"{text} {'cases' if value >= 2 else 'case'}"
-
-
-def held_player(player: str, calls: Sequence[str], moved: float | None = None) -> dict:
-    """Un joueur tenu tel que `/api/state` le publie dans `hold.players`, phrase du lobby comprise.
-
-    « tenu : <pseudo> (4/4) », ou « tenu : <pseudo> (3/4, setInvisible en échec) » : le compte,
-    et le premier appel de la séquence qui manque. P9F26 : un déplacement mesuré non nul s'y
-    ajoute, « tenu : <pseudo> (4/4, déplacement 0,8 case) » ; à zéro, rien. La page affiche
-    `label` sans rien calculer.
-    """
-    missing = next((call for call in HOLD_CALLS if call not in calls), None)
-    detail = f"{len(calls)}/{len(HOLD_CALLS)}"
-    if missing is not None:
-        detail = f"{detail}, {missing} en échec"
-    if moved:
-        detail = f"{detail}, déplacement {_tiles(moved)}"
-    held = {
-        "player": player,
-        "calls": list(calls),
-        "complete": missing is None,
-        "label": f"tenu : {player} ({detail})",
-    }
-    if moved is not None:
-        held["moved_tiles"] = moved
-    return held
 
 
 def _ipv4_literal(value: object) -> bool:

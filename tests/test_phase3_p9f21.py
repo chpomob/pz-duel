@@ -1,4 +1,4 @@
-"""P10: server hold removal; retained formatting/UI and waiting harness regressions."""
+"""Waiting/start UI, UTF-8 output and retained server/waiting regressions."""
 
 from __future__ import annotations
 
@@ -13,10 +13,7 @@ import pytest
 from doubles.waiting import wait_until
 from test_match import FreezablePlayer, PausedServer
 
-from service.engine import held_player
-
 UI_SCRIPT = Path(__file__).resolve().parent.parent / "ui" / "app.js"
-CALLS = ["setInvulnerable", "setZombiesDontAttack", "setInvisible", "setIgnoreMovement"]
 
 
 class Recorded(FreezablePlayer):
@@ -27,91 +24,108 @@ class Recorded(FreezablePlayer):
         self.shielded = shielded
 
 
-def test_held_player_sentence_gives_the_count_and_the_first_missing_call():
-    """La phrase du lobby : « (4/4) », ou le compte et le premier appel manquant de la séquence.
-    Mutations : compter sans nommer l'appel ; nommer le dernier appel manquant au lieu du
-    premier ; tenir pour complète une liste de trois appels."""
-    assert held_player("invite", CALLS) == {
-        "player": "invite", "calls": CALLS, "complete": True, "label": "tenu : invite (4/4)",
-    }  # fmt: skip
-    three = [call_ for call_ in CALLS if call_ != "setInvisible"]
-    partial = held_player("invite", three)
-    assert partial["label"] == "tenu : invite (3/4, setInvisible en échec)"
-    assert partial["complete"] is False
-    assert held_player("vu", CALLS[:2])["label"] == "tenu : vu (2/4, setInvisible en échec)"
-    assert held_player("mortel", [])["label"] == "tenu : mortel (0/4, setInvulnerable en échec)"
-
-
-# -- page -------------------------------------------------------------------------------------
-
-
-def notice_script() -> str:
-    """Le bloc de la page qui écrit les lignes « tenu : … », tel qu'il est servi."""
-    script = UI_SCRIPT.read_text(encoding="utf-8").replace("\r\n", "\n")
-    start = script.index("const HOLD_FAILED = ")
-    return script[start : script.index("function holdNotice() {", start)]
-
-
-def test_lobby_shows_the_sentence_of_each_held_player():
-    """Sous l'état de tenue, une ligne par joueur rapporté, phrase du service échappée ; sur un
-    camp dont la tenue est tombée, seul le joueur incomplet reste. Le bloc de la page est exécuté
-    tel quel quand `node` est là ; son branchement dans `holdNotice` est lu dans le source.
-    Mutations : ne plus appeler `heldPlayersNotice` dans `holdNotice` ; afficher autre chose que
-    `label` ; ne pas l'échapper (`esc` retiré) ; lister les joueurs complets d'un camp refusé."""
-    script = UI_SCRIPT.read_text(encoding="utf-8").replace("\r\n", "\n")
-    body = script[script.index("function holdNotice() {") :]
-    body = body[: body.index("\n}\n")]
-    assert "const hold = (S.capabilities && S.capabilities.hold) || {};" in body
-    assert body.rstrip().splitlines()[-2:] == [
-        "  parts.push(heldPlayersNotice(hold));",
-        "  return parts.join('');",
-    ]
-    block = notice_script()
-    assert "${esc(entry.label)}" in block
-
+def run_lobby_ui(states: list[dict], clicks: list[str] | None = None) -> list[dict]:
+    """Run the served app and its click handlers with DOM/fetch doubles, without boot/network."""
     node = shutil.which("node") or shutil.which("nodejs")
     if node is None:
-        return
-    three = [call_ for call_ in CALLS if call_ != "setInvisible"]
-    hold = {
-        "A": {
-            "status": "held",
-            "players": [held_player("hote", CALLS), held_player("<invite>", three)],
-        },
-        "B": {
-            "status": "refused",
-            "players": [held_player("ancien", CALLS), held_player("vu", CALLS[:2])],
-        },
-    }
-    harness = (
-        "const esc = (s) => String(s).replace(/</g, '&lt;').replace(/>/g, '&gt;');\n"
-        + block
-        + f"\nconsole.log(JSON.stringify(heldPlayersNotice({json.dumps(hold)})"
-        + ".split('</p>').filter(Boolean)));\n"
-    )
-    # Node écrit en UTF-8 ; `text=True` seul décoderait avec l'encodage local (cp1252 sous Windows).
-    done = subprocess.run(
-        [node, "-e", harness], capture_output=True, encoding="utf-8", timeout=30, check=True
-    )
-    assert json.loads(done.stdout) == [
-        '<p class="notice">tenu : hote (4/4)',
-        '<p class="err">tenu : &lt;invite&gt; (3/4, setInvisible en échec)',
-        '<p class="err">tenu : vu (2/4, setInvisible en échec)',
-    ]
-
-
-def test_p9f23_held_players_notice_survives_a_windows_locale(monkeypatch):
-    """Sous un encodage local cp1252 (runner Windows), la phrase rendue par Node garde son « é ».
-
-    Mutation : `encoding="utf-8"` retiré de l'appel à Node (retour à `text=True`) fait décoder la
-    sortie en cp1252, « en échec » devient « en Ã©chec » et l'égalité tombe — l'erreur de la CI
-    Windows sur P9F21.
-    """
-    if (shutil.which("node") or shutil.which("nodejs")) is None:
         pytest.skip("node absent")
-    monkeypatch.setattr(subprocess, "_text_encoding", lambda: "cp1252")
+    script = UI_SCRIPT.read_text(encoding="utf-8").split("// ---------------------------------------------------------------- boot")[0]
+    harness = r"""
+const elements = new Map();
+const handlers = [];
+const document = {
+  querySelector(sel) {
+    if (sel.startsWith('#qr') || sel === '#idle-warning') return null;
+    if (!elements.has(sel)) elements.set(sel, {addEventListener() {}, dataset: {}});
+    return elements.get(sel);
+  },
+  addEventListener(type, fn, capture) { if (type === 'click' && !capture) handlers.push(fn); },
+};
+const requests = [];
+const fetch = async (path, options) => {
+  requests.push({path, body: JSON.parse(options.body)});
+  return {json: async () => ({ok: true, state: S})};
+};
+""" + script + "\n" + f"const states = {json.dumps(states)}, clicks = {json.dumps(clicks or [])};\n" + r"""
+(async () => {
+  const results = [];
+  for (let i = 0; i < states.length; i++) {
+    S = Object.assign({phase: 'lobby', mode: 'mock', config: {}, invite: {}, steps: [],
+      players: {}, capabilities: {}, logs: [], events: [], servers: {}}, states[i]);
+    shown = null;
+    renderLive();
+    const html = app.innerHTML;
+    const before = requests.length;
+    if (clicks[i]) {
+      const button = {dataset: {action: clicks[i]}};
+      for (const handler of handlers) await handler({target: {closest: () => button}});
+    }
+    results.push({html, requests: requests.slice(before)});
+  }
+  process.stdout.write(JSON.stringify(results));
+})().catch(err => {console.error(err); process.exitCode = 1;});
+"""
+    # Node always writes UTF-8, even when Python's host locale is cp1252.
+    done = subprocess.run(
+        [node], input=harness, capture_output=True, encoding="utf-8", timeout=30, check=True
+    )
+    return json.loads(done.stdout)
 
-    test_lobby_shows_the_sentence_of_each_held_player()
+
+def render_lobbies(states: list[dict]) -> list[str]:
+    return [result["html"] for result in run_lobby_ui(states)]
+
+
+def test_start_view_distinguishes_explicit_implicit_and_connected_sides():
+    from service.state import StartView
+
+    start = StartView(phase="readiness", remaining_s=37.25).to_dict()
+    start["explicit_ready"]["B"] = True
+    start["implicit_ready"]["A"] = True
+    start["connected"]["A"] = True
+    [html] = render_lobbies([{"start": start, "players": {"A": "élève", "B": None}}])
+    assert 'id="start-side-A"' in html and 'id="start-side-B"' in html
+    assert "A — élève: explicit readiness: not ready; approved implicit readiness: yes; connected: yes" in html
+    assert "B: explicit readiness: ready; approved implicit readiness: no; connected: no" in html
+    assert "Start phase: readiness" in html
+    assert "Remaining: 37.25 s (service)" in html
+    assert "Common go: waiting" in html
+
+
+def test_lobby_renders_waiting_start_and_escaped_user_content():
+    from service.state import StartView
+
+    start = StartView(phase="readiness", remaining_s=0, timeout_latched=True,
+                      timeout_missing=["B"], pending_decision={"cause": "timeout", "phase": "readiness"},
+                      degraded=True, degraded_causes=[{"cause": "<échec>&", "side": "A"}]).to_dict()
+    [html] = render_lobbies([{"start": start, "players": {"A": '<élève & "ami">'}}])
+    assert "${startNotice()}${announceNotice(" in UI_SCRIPT.read_text(encoding="utf-8")
+    assert "&lt;élève &amp; &quot;ami&quot;&gt;" in html
+    assert "&lt;échec&gt;&amp;" in html and "<échec>" not in html
+    assert "Timeout latched: readiness; missing readiness: B" in html
+    assert 'data-action="continue-start"' in html and "Continue in degraded mode" in html
+    assert 'data-action="cancel"' in html
+    assert "Once a player connects, their world runs and can injure them before countdown." in html
+    assert "Remaining: 0 s (service)" in html
+    assert "Degraded start" in html
+    for claim in ("frozen", "invisible", "invulnerable", "protected", "cannot be hurt", "tenu :"):
+        assert claim not in html.lower()
+
+
+def test_p9f23_waiting_start_notice_survives_a_windows_locale(monkeypatch):
+    """Exercise the actual waiting renderer under cp1252 with explicit UTF-8 Node output."""
+    monkeypatch.setattr(subprocess, "_text_encoding", lambda: "cp1252")
+    test_start_view_distinguishes_explicit_implicit_and_connected_sides()
+    test_lobby_renders_waiting_start_and_escaped_user_content()
+
+
+@pytest.mark.parametrize("phase,missing_kind", [("readiness", "readiness"), ("arrival", "connections")])
+@pytest.mark.parametrize("go", [None, "issued"])
+def test_timeout_label_follows_the_service_phase(phase, missing_kind, go):
+    [html] = render_lobbies([{"start": {
+        "phase": phase, "go": go, "timeout_latched": True, "timeout_missing": ["B"],
+    }}])
+    assert f"Timeout latched: {phase}; missing {missing_kind}: B" in html
 
 
 # -- P9F24 : l'attente bornée -----------------------------------------------------------------

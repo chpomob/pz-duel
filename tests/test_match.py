@@ -3809,15 +3809,15 @@ def test_p12_transition_fsync_leaves_state_reads_available(engine_rig, monkeypat
     assert engine_rig.wait(phase, "error")["phase"] == phase
 
 
-def test_p12_engine_contains_only_the_retained_hold_formatters():
+def test_p13_engine_contains_no_hold_formatters_or_controls():
     import ast
 
     tree = ast.parse(inspect.getsource(engine_module))
     definitions = {node.name for node in ast.walk(tree)
                    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))}
     assert not any("hold" in name or "release" in name for name in definitions
-                   if name not in {"held_player", "_release_ports", "_report_release"})
-    assert {name for name in vars(engine_module) if name.startswith("HOLD")} == {"HOLD_CALLS"}
+                   if name not in {"_release_ports", "_report_release"})
+    assert {name for name in vars(engine_module) if name.startswith("HOLD")} == set()
     calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call)
              and isinstance(node.func, ast.Name) and node.func.id == "held_player"]
     assert calls == []

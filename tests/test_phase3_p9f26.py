@@ -1,4 +1,4 @@
-"""P11: no client or server movement controls; legacy formatting migrates in P13."""
+"""No movement controls; start UI uses the shared service projection."""
 
 from __future__ import annotations
 
@@ -12,12 +12,11 @@ from doubles.mini_lua import Lua, LuaError, Table
 from test_match import FreezablePlayer
 from test_phase3_p9f22 import HudServer, Screen
 
-from service.engine import held_player
+from test_phase3_p9f21 import render_lobbies
 
 ROOT = Path(__file__).resolve().parent.parent
 MOD_DIR = ROOT / "mods" / "duelcore"
 CLIENT = MOD_DIR / "42.21/media/lua/client/DuelHud.lua"
-CALLS = ["setInvulnerable", "setZombiesDontAttack", "setInvisible", "setIgnoreMovement"]
 
 
 class Walker(FreezablePlayer):
@@ -34,16 +33,13 @@ class Walker(FreezablePlayer):
         return self.y
 
 
-def test_lobby_sentence_says_the_measured_move_only_when_it_is_not_zero():
-    """« (4/4) » immobile ou non mesuré ; « déplacement 0,8 case » sinon, « cases » dès deux.
-    Mutation : afficher le déplacement à zéro alourdit chaque ligne du lobby."""
-    assert held_player("harumate", CALLS, 0.0)["label"] == "tenu : harumate (4/4)"
-    assert held_player("harumate", CALLS)["label"] == "tenu : harumate (4/4)"
-    assert held_player("harumate", CALLS, 0.8)["label"] == "tenu : harumate (4/4, déplacement 0,8 case)"
-    assert held_player("vu", CALLS[:2], 2.5)["label"] == (
-        "tenu : vu (2/4, setInvisible en échec, déplacement 2,5 cases)"
-    )
-    assert held_player("harumate", CALLS, 0.8)["moved_tiles"] == 0.8
+def test_lobby_readiness_uses_service_presence_independently_of_player_names():
+    from service.state import StartView
+
+    start = StartView(phase="readiness").to_dict()
+    [html] = render_lobbies([{"start": start, "players": {"A": "harumate"}}])
+    assert "A — harumate: explicit readiness: not ready; approved implicit readiness: no; connected: no" in html
+    assert "déplacement" not in html and "tenu :" not in html
 
 
 # -- client : le verrou là où les entrées sont lues ---------------------------------------------
@@ -139,21 +135,15 @@ def test_client_without_movement_apis_still_announces_after_legacy_hold():
     ]
 
 
-def test_the_hold_call_list_is_defined_once_and_the_lobby_sentence_agrees():
-    """La liste des quatre appels n'a qu'une définition, et le lobby la compte juste.
-
-    P9F26 a renommé le quatrième appel dans `service/engine.py` seulement : `service/state.py`
-    gardait `setBlockMovement`, et la page annonçait « (4/4, setBlockMovement en échec) » — un
-    compte juste collé à un échec qui n'existait pas. Une seule source, importée des deux côtés.
-    """
+def test_obsolete_hold_formatters_and_shared_constant_are_removed():
     from service import engine, state
 
-    assert engine.HOLD_CALLS is state.HOLD_CALLS, "la liste est redéfinie au lieu d'être importée"
-    assert "setBlockMovement" not in state.HOLD_CALLS
-    reported = state.held_player("harumate", list(state.HOLD_CALLS))
-    assert reported["complete"] is True
-    assert reported["label"] == "tenu : harumate (4/4)"
-    assert "en échec" not in reported["label"]
+    for module in (engine, state):
+        assert not hasattr(module, "held_player")
+        assert not hasattr(module, "HOLD_CALLS")
+    script = (ROOT / "ui/app.js").read_text(encoding="utf-8")
+    assert "function heldPlayersNotice" not in script
+    assert "function holdNotice" not in script
 
 
 @pytest.mark.parametrize("missing_movement_api", [False, True])

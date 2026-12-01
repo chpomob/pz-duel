@@ -540,6 +540,13 @@ def test_ac38_rematch_keeps_the_launcher_and_changes_the_token(engine_rig, monke
     note = second["rematch_note"]
     assert "download and send the new phase-4 file and optional code" in note
     assert "legacy" in note and "retained game credentials" in note
+    from test_phase3_p9f21 import render_lobbies
+
+    [html] = render_lobbies([state])
+    assert note in html
+    assert "download and send the new phase-4 file and optional code" in html
+    assert "Only legacy files or manual joins can reuse the retained game credentials" in html
+    assert '>Ready</button>' in html
     assert join_line(launcher)[0] == (entered or LAN_ADDRESS)
     assert join_line(launcher)[2] == b_password(rig)
 

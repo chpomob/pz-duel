@@ -2139,3 +2139,220 @@ def test_p11_truthful_waiting_traverses_server_client_and_acknowledgement(lang):
         screen.player.blocked, screen.player.shielded,
         screen.player.invulnerable, screen.player.invisible,
     ))
+
+
+@pytest.mark.parametrize("coordinator", [("mock", "host"), ("mock", "referee")], indirect=True)
+@pytest.mark.parametrize("first", ["local", "remote"])
+def test_p13_mock_ui_readiness_orders_and_duplicate_actions(coordinator, monkeypatch, first):
+    from test_phase3_p9f21 import run_lobby_ui
+
+    engine, wall, mono, path = coordinator
+    lobby = open_coordinator(engine)
+    referee = engine.state.config["mode"] == "referee"
+    monkeypatch.setattr(engine._match, "shutdown", lambda: True)
+
+    def click(action):
+        [result] = run_lobby_ui([engine.snapshot()], [action])
+        [request] = result["requests"]
+        assert request["path"] == "/api/action"
+        return result["html"], engine.action(request["body"]["action"])
+
+    initial = run_lobby_ui([engine.snapshot()])[0]["html"]
+    assert "Start phase: readiness" in initial
+    assert "Remaining: 120 s (service)" in initial
+    if referee:
+        assert 'data-action="open-game"' not in initial
+        assert 'class="primary' not in initial
+        actions = ["simulate", "simulate"]
+    else:
+        assert '>Ready</button>' in initial
+        actions = ["open-game", "simulate"] if first == "local" else ["simulate", "open-game"]
+    assert click(actions[0])[1][0]
+    one = engine.snapshot()
+    assert not one["start"]["go"] and not engine._mock_launched
+    assert sum(one["start"]["explicit_ready"].values()) == 1
+    [result] = run_lobby_ui([one])
+    if not referee:
+        label = "Waiting for opponent readiness" if first == "local" else "Ready"
+        assert f'>{label}</button>' in result["html"]
+    if not referee and first == "local":
+        assert click("open-game")[1][0]
+        assert engine.state.start.go is None and not engine._mock_launched
+    assert click(actions[1])[1][0]
+    complete = engine.snapshot()
+    go = complete["start"]["go"]
+    assert go and complete["start"]["connected"] == {"A": True, "B": True}
+    [result] = run_lobby_ui([complete])
+    assert "Common go: issued" in result["html"]
+    if not referee:
+        assert 'disabled>Starting the game</button>' in result["html"]
+    for _ in range(3):
+        if not referee:
+            _, (ok, message) = click("open-game")
+            assert not ok and "déjà lancé" in message
+        engine.snapshot()
+        engine.start_status("B", lobby)
+    assert engine._mock_launched == {"A", "B"}
+    assert engine._client is None
+    assert len([r for r in start_records(path) if r["data"]["start"] == "go"]) == 1
+    assert click("cancel")[1][0]
+    assert engine.snapshot()["start"]["phase"] == "terminated"
+    assert engine._mock_launched == set()
+
+
+@pytest.mark.parametrize("coordinator", [("mock", "host"), ("mock", "referee")], indirect=True)
+def test_p13_mock_ui_timeout_partial_arrival_and_continuation(coordinator, monkeypatch):
+    from test_phase3_p9f21 import run_lobby_ui
+
+    engine, wall, mono, path = coordinator
+    lobby = open_coordinator(engine)
+    referee = engine.state.config["mode"] == "referee"
+    monkeypatch.setattr(engine._match, "shutdown", lambda: True)
+
+    def click(action):
+        [result] = run_lobby_ui([engine.snapshot()], [action])
+        [request] = result["requests"]
+        assert request["path"] == "/api/action"
+        return engine.action(request["body"]["action"])
+
+    mono.now += 120
+    expired = engine.snapshot()
+    [result] = run_lobby_ui([expired])
+    html = result["html"]
+    assert "Timeout latched: readiness; missing readiness: A, B" in html
+    assert 'data-action="continue-start"' in html and 'data-action="cancel"' in html
+    assert engine._mock_launched == set()
+    assert click("continue-start")[0]
+    if referee:
+        assert click("simulate")[0]
+    go = engine.snapshot()["start"]["go"]
+    assert go and engine._mock_launched == {"A"}
+    partial = engine.snapshot()
+    [result] = run_lobby_ui([partial])
+    assert "Start phase: arrival" in result["html"]
+    assert "Missing connections: B" in result["html"]
+    assert "Timeout continuation (readiness; missing: A, B)" in result["html"]
+    assert "Remaining: 120 s (service)" in result["html"]
+    guest = engine.start_status("B", lobby)
+    for key in ("phase", "timeout_latched", "remaining_s"):
+        assert guest[key] == partial["start"][key]
+    mono.now += 120
+    expired = engine.snapshot()
+    [result] = run_lobby_ui([expired])
+    assert "Timeout latched: arrival; missing connections: B" in result["html"]
+    assert click("simulate")[0]  # Late readiness cannot clear the latch or authorize a launch.
+    assert engine._mock_launched == {"A"}
+    assert click("continue-start")[0]
+    [result] = run_lobby_ui([engine.snapshot()])
+    assert "Degraded start" in result["html"]
+    assert "Timeout continuation (arrival; missing: B)" in result["html"]
+    assert engine.state.start.go == go
+    assert engine._mock_launched == {"A", "B"} and engine._client is None
+    records = start_records(path)
+    for _ in range(3):
+        run_lobby_ui([engine.snapshot()])
+        assert not click("continue-start")[0]
+    assert start_records(path) == records
+    assert len([r for r in records if r["data"]["start"] == "go"]) == 1
+    assert click("cancel")[0]
+    assert engine.snapshot()["start"]["phase"] == "terminated"
+
+
+@pytest.mark.parametrize("coordinator", [("mock", "host"), ("mock", "referee")], indirect=True)
+def test_p13_mock_ui_bypass_requires_approval_and_keeps_cause(coordinator, monkeypatch):
+    from test_phase3_p9f21 import run_lobby_ui
+
+    engine, wall, mono, path = coordinator
+    lobby = open_coordinator(engine)
+    monkeypatch.setattr(engine._match, "shutdown", lambda: True)
+    engine._match.observe(A="<ancien>")
+    engine.submit_ready("B", lobby)
+    snapshot = engine.snapshot()
+    [result] = run_lobby_ui([snapshot], ["continue-start"])
+    html = result["html"]
+    assert "Legacy/manual bypass: A; host decision required" in html
+    assert "A — &lt;ancien&gt;: explicit readiness: not ready; approved implicit readiness: no; connected: yes" in html
+    assert "Common go: waiting" in html
+    assert 'data-action="continue-start"' in html and 'data-action="cancel"' in html
+    [request] = result["requests"]
+    assert request["body"] == {"action": "continue_start"}
+    assert engine.action(request["body"]["action"])[0]
+    approved = engine.snapshot()
+    assert approved["start"]["go"] and not approved["start"]["explicit_ready"]["A"]
+    [result] = run_lobby_ui([approved])
+    assert "approved implicit readiness: yes; connected: yes" in result["html"]
+    assert "Legacy/manual bypass (side A)" in result["html"]
+    assert "host decision required" not in result["html"]
+    assert 'data-action="continue-start"' not in result["html"]
+    records = start_records(path)
+    for _ in range(3):
+        run_lobby_ui([engine.snapshot()])
+    assert start_records(path) == records
+    assert engine._mock_launched == set()  # Connected manual A must never be relaunched.
+    assert engine._client is None
+    assert engine.action("cancel")[0]
+
+
+def test_p13_normal_go_and_partial_arrival_render_service_snapshots(coordinator):
+    from test_phase3_p9f21 import render_lobbies
+
+    engine, wall, mono, path = coordinator
+    lobby = open_coordinator(engine)
+    engine.submit_ready("A", lobby)
+    engine.submit_ready("B", lobby)
+    before_arrivals = engine.snapshot()
+    engine.start_status("A", lobby)
+    mono.now += 30
+    engine._match.observe(A="arrived-A")
+    partial = engine.snapshot()
+    delayed = engine.start_status("B", lobby)
+    assert delayed["go"] == before_arrivals["start"]["go"]
+    assert delayed["remaining_s"] == partial["start"]["remaining_s"] == 90
+    records = start_records(path)
+    go_html, partial_html = render_lobbies([before_arrivals, partial])
+    assert "Missing connections: A, B" in go_html
+    assert "Remaining: 120 s (service)" in go_html
+    assert "A — arrived-A: explicit readiness: ready; approved implicit readiness: no; connected: yes" in partial_html
+    assert "B: explicit readiness: ready; approved implicit readiness: no; connected: no" in partial_html
+    assert "Missing connections: B" in partial_html
+    assert "Remaining: 90 s (service)" in partial_html
+    for html in (go_html, partial_html):
+        assert "Start phase: arrival; Common go: issued" in html
+        assert "Once a player connects, their world runs and can injure them before countdown." in html
+        assert 'data-action="continue-start"' not in html
+        for claim in ("frozen", "invisible", "invulnerable", "protected", "cannot be hurt"):
+            assert claim not in html.lower()
+        if engine.state.config["mode"] == "host":
+            assert 'disabled>Starting the game</button>' in html
+            assert html.count('class="primary') == 1
+        else:
+            assert 'data-action="open-game"' not in html
+            assert 'class="primary' not in html
+    assert start_records(path) == records and engine._client is None
+
+
+@pytest.mark.parametrize("coordinator", [("mock", "host"), ("mock", "referee")], indirect=True)
+@pytest.mark.parametrize("cause", ["timeout", "bypass"])
+def test_p13_ui_cancel_pending_decision_invalidates_without_go(coordinator, monkeypatch, cause):
+    from test_phase3_p9f21 import run_lobby_ui
+
+    engine, wall, mono, path = coordinator
+    lobby = open_coordinator(engine)
+    monkeypatch.setattr(engine._match, "shutdown", lambda: True)
+    if cause == "timeout":
+        mono.now += 120
+    else:
+        engine._match.observe(B="manual-B")
+    [result] = run_lobby_ui([engine.snapshot()], ["cancel"])
+    assert 'data-action="continue-start"' in result["html"]
+    assert 'data-action="cancel"' in result["html"]
+    [request] = result["requests"]
+    assert request == {"path": "/api/action", "body": {"action": "cancel"}}
+    assert engine.action(request["body"]["action"])[0]
+    for _ in range(3):
+        state = engine.snapshot()["start"]
+        assert state["phase"] == "terminated" and state["go"] is None
+        with pytest.raises(ActionRefused):
+            engine.start_status("B", lobby)
+    assert not engine._mock_launched and engine._client is None
+    assert not any(r["data"]["start"] == "go" for r in start_records(path))
