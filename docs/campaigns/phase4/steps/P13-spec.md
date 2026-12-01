@@ -45,6 +45,21 @@ Fichiers autorisés (cette liste est la frontière de l'étape) :
 - Python **stdlib uniquement** : aucune dépendance nouvelle, `tests/test_stdlib_only.py` reste vert.
 - Aucun changement de sandbox, d'équilibrage, de packaging, de CI ni de publication Workshop.
 
+## Constat du premier passage : diff vide, alors que le travail reste à faire (01/12/2026)
+
+La boucle a rendu `REJECT — EMPTY_DIFF` : le DEV n'a rien modifié. Vérifié à la main, l'état du dépôt
+contredit cette conclusion :
+
+- `ui/app.js` contient toujours `function heldPlayersNotice(hold)` et `function holdNotice()`, appelées
+  dans le rendu du lobby (`${holdNotice()}${announceNotice(...)}`) ;
+- aucune des chaînes exigées n'existe dans `ui/app.js` : ni `Ready`, ni
+  `Waiting for opponent readiness`, ni `Starting the game`, ni la phrase exacte
+  `Once a player connects, their world runs and can injure them before countdown.` ;
+- `tests/test_phase3_p9f21.py` découpe encore `ui/app.js` sur `"function holdNotice() {"`.
+
+Un diff vide est donc un échec. Commence par ces quatre points, puis migre les tests P9F21/P9F22 comme
+décrit ci-dessus.
+
 ## Risques identifiés
 
 UI recomputation can drift from server decisions or treat connection as explicit readiness; mock shortcuts can conceal the real flow; repeated render/action handling must not dispatch duplicate launches.
