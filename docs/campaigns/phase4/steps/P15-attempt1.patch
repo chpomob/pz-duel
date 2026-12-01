@@ -1,0 +1,290 @@
+diff --git a/tests/conftest.py b/tests/conftest.py
+index dffd80f..e4a0705 100644
+--- a/tests/conftest.py
++++ b/tests/conftest.py
+@@ -4,17 +4,33 @@ from __future__ import annotations
+ 
+ import ipaddress
+ import json
++import os
+ import socket
+ import subprocess
++from functools import lru_cache
+ from pathlib import Path
+ 
+ import pytest
+-from _pytest.mark.expression import Expression
++
++_MARK_EXPRESSION_ERROR = (
++    f"Cannot safely determine pz_integration opt-in with pytest {pytest.__version__}: "
++    "its private marker-expression API is unavailable or incompatible. "
++    "Use a compatible pytest version before running the suite."
++)
++try:
++    from _pytest.mark.expression import Expression
++except ImportError as exc:
++    raise pytest.UsageError(_MARK_EXPRESSION_ERROR) from exc
+ 
+ RUNTIME_PATH = Path(__file__).resolve().parent.parent / "service" / "runtime.json"
+ ZOMBOID_SUBDIRS = ("Lua", "Server", "mods", "db", "Saves/Multiplayer")
+ 
+ 
++@lru_cache(maxsize=32)
++def _compiled_mark_expression(expression):
++    return Expression.compile(expression)
++
++
+ def _integration_selected(config, item):
+     """The expression must require this marked test's integration marker.
+ 
+@@ -24,11 +40,22 @@ def _integration_selected(config, item):
+     expression = config.getoption("markexpr") or ""
+     if not expression or not item.get_closest_marker("pz_integration"):
+         return False
+-    compiled = Expression.compile(expression)
+-    names = {mark.name for mark in item.iter_markers()}
+-    return compiled.evaluate(lambda name: name in names) and not compiled.evaluate(
+-        lambda name: name != "pz_integration" and name in names
+-    )
++    marks = list(item.iter_markers())
++
++    def matches(name, **kwargs):
++        return any(mark.name == name and all(
++            key in mark.kwargs and mark.kwargs[key] == value for key, value in kwargs.items()
++        ) for mark in marks)
++
++    try:
++        compiled = _compiled_mark_expression(expression)
++        return compiled.evaluate(matches) and not compiled.evaluate(
++            lambda name, **kwargs: name != "pz_integration" and matches(name, **kwargs)
++        )
++    except (AttributeError, TypeError) as exc:
++        # Fail closed if pytest changes this private API: never drop the guard
++        # on a test whose explicit opt-in we could not establish.
++        raise pytest.UsageError(_MARK_EXPRESSION_ERROR) from exc
+ 
+ 
+ def pytest_collection_modifyitems(config, items):
+@@ -204,7 +231,11 @@ def _prepare_fake_service(command):
+     It is not a subprocess network sandbox.
+     """
+     driver = Path(__file__).resolve().parent / "doubles" / "run_service.py"
+-    if not isinstance(command, (list, tuple)) or len(command) < 3 or Path(command[1]).resolve() != driver:
++    if (not isinstance(command, (list, tuple)) or len(command) < 3
++            or not isinstance(command[1], (str, os.PathLike))):
++        return
++    driver_arg = os.fspath(command[1])
++    if not isinstance(driver_arg, str) or Path(driver_arg).resolve() != driver:
+         return
+     config_path = Path(command[2])
+     config = json.loads(config_path.read_text(encoding="utf-8"))
+diff --git a/tests/test_guest_launcher.py b/tests/test_guest_launcher.py
+index 83f10e9..a79a013 100644
+--- a/tests/test_guest_launcher.py
++++ b/tests/test_guest_launcher.py
+@@ -1331,6 +1331,27 @@ def launches(args):
+     return args.read_text(encoding="utf-8").splitlines() if args.exists() else []
+ 
+ 
++@pytest.mark.parametrize("check", [False, True], ids=["direct", "checked"])
++def test_original_join_address_reaches_the_executed_fake_client(
++    port, tmp_path, observable_binary, check
++):
++    # This client only records arguments and sleeps; it never opens a socket.
++    # Use the HTTP-only router here so the generated JOIN reaches PowerShell
++    # unchanged, while readiness requests still go to the loopback listener.
++    args = observable_client(tmp_path, observable_binary)
++    launcher = gate_launcher(port, check)
++    typed = launcher_code(launcher) if check else ""
++    with _StartService() as service:
++        done = _run_embedded_check(launcher, typed, tmp_path, service=service, timeout_s=20)
++        assert done.returncode == 0, (done.stdout, done.stderr)
++        assert launches(args) == [f"-nosteam +connect {ADDRESS}:{port} +password {PASSWORD}"]
++        routed = (tmp_path / "pz-duel-join.bat").read_bytes()
++        assert f"{JOIN_MARK} {ADDRESS} {port} {PASSWORD}".encode() in lines_of(routed)
++        for key in ("ready_url", "status_url"):
++            assert context_of(routed)[key].startswith(service.origin + "/")
++        assert [call[0] for call in service.calls] == ["POST"]
++
++
+ @pytest.mark.parametrize("check", [False, True], ids=["direct", "checked"])
+ @pytest.mark.parametrize("offset", [-300, 0, 300])
+ def test_p8_pending_uses_service_remaining_then_launches_once(
+diff --git a/tests/test_phase4.py b/tests/test_phase4.py
+index 169c0b3..a5b74d2 100644
+--- a/tests/test_phase4.py
++++ b/tests/test_phase4.py
+@@ -3,6 +3,7 @@
+ from __future__ import annotations
+ 
+ import json
++import sys
+ from concurrent.futures import ThreadPoolExecutor
+ from dataclasses import replace
+ from threading import Barrier, Event
+@@ -2512,6 +2513,8 @@ def test_p15_localhost_resolution_never_uses_a_name_service(monkeypatch):
+     ("not pz_integration or ordinary", "skipped"),
+     ("pz_integration or ordinary", "skipped"),
+     ("pz_integration", "passed"), ("pz_integration and ordinary", "passed"),
++    ("pz_integration and ordinary(enabled=True)", "passed"),
++    ("pz_integration or ordinary(enabled=True)", "skipped"),
+ ])
+ def test_p15_isolated_pytest_default_and_integration_contract(tmp_path, selection, expected):
+     import os
+@@ -2538,11 +2541,11 @@ import socket
+ import http.client
+ import pytest
+ 
+-@pytest.mark.ordinary
++@pytest.mark.ordinary(enabled=True)
+ def test_new_accidental_http_request():
+     http.client.HTTPConnection("192.0.2.1", timeout=1).request("GET", "/ready")
+ 
+-@pytest.mark.ordinary
++@pytest.mark.ordinary(enabled=True)
+ @pytest.mark.pz_integration
+ def test_real_game_opt_in():
+     with socket.socket() as sock:
+@@ -2553,7 +2556,7 @@ def test_real_game_opt_in():
+         args += ["-m", selection]
+     result = subprocess.run(args, cwd=tmp_path, env={**os.environ, "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"},
+                             capture_output=True, text=True, timeout=30)
+-    if selection in ("pz_integration", "pz_integration and ordinary"):
++    if expected == "passed":
+         assert result.returncode == 0, result.stdout + result.stderr
+         assert "1 passed" in result.stdout
+     else:
+@@ -2563,6 +2566,97 @@ def test_real_game_opt_in():
+     assert expected in result.stdout
+ 
+ 
++def test_p15_marker_expression_compiled_once_across_fixture_checks(monkeypatch):
++    from types import SimpleNamespace
++    import conftest
++
++    expression = "pz_integration and cache_witness"
++    config = SimpleNamespace(getoption=lambda name: expression)
++    marks = [SimpleNamespace(name=name, kwargs={}) for name in ("pz_integration", "cache_witness")]
++    item = SimpleNamespace(get_closest_marker=lambda name: marks[0], iter_markers=lambda: iter(marks))
++    compile_expression = conftest.Expression.compile
++    calls = []
++
++    def compile_once(source):
++        calls.append(source)
++        return compile_expression(source)
++
++    monkeypatch.setattr(conftest, "Expression", SimpleNamespace(compile=compile_once))
++    conftest._compiled_mark_expression.cache_clear()
++    try:
++        # Collection and the three autouse fixtures share the compiled expression.
++        for _ in range(4):
++            assert conftest._integration_selected(config, item)
++        assert calls == [expression]
++    finally:
++        conftest._compiled_mark_expression.cache_clear()
++
++
++@pytest.mark.parametrize("failure", ["compile", "evaluate"])
++def test_p15_incompatible_marker_parser_fails_closed(monkeypatch, failure):
++    from types import SimpleNamespace
++    import conftest
++
++    parser = SimpleNamespace()
++    if failure == "evaluate":
++        parser.compile = lambda source: SimpleNamespace(evaluate=lambda: True)
++    monkeypatch.setattr(conftest, "Expression", parser)
++    config = SimpleNamespace(getoption=lambda name: "pz_integration")
++    item = SimpleNamespace(get_closest_marker=lambda name: True, iter_markers=lambda: iter(()))
++    conftest._compiled_mark_expression.cache_clear()
++    try:
++        with pytest.raises(pytest.UsageError, match="Cannot safely determine pz_integration opt-in"):
++            conftest._integration_selected(config, item)
++    finally:
++        conftest._compiled_mark_expression.cache_clear()
++
++
++def test_p15_unavailable_marker_parser_has_a_clear_error():
++    import builtins
++    import conftest
++    from pathlib import Path
++
++    def without_marker_parser(name, *args, **kwargs):
++        if name == "_pytest.mark.expression":
++            raise ImportError("marker parser moved")
++        return builtins.__import__(name, *args, **kwargs)
++
++    namespace = {"__file__": conftest.__file__, "__builtins__": {
++        **vars(builtins), "__import__": without_marker_parser,
++    }}
++    with pytest.raises(pytest.UsageError, match="private marker-expression API is unavailable or incompatible"):
++        exec(compile(Path(conftest.__file__).read_text(encoding="utf-8"), conftest.__file__, "exec"), namespace)
++
++
++@pytest.mark.skipif(sys.platform == "win32", reason="bytes argv is a POSIX subprocess contract")
++def test_p15_unrelated_bytes_argv_still_starts_a_process():
++    import os
++    import subprocess
++
++    done = subprocess.run([os.fsencode(sys.executable), b"-c", b"print('bytes argv')"],
++                          capture_output=True, check=True, timeout=10)
++    assert done.stdout.strip() == b"bytes argv"
++
++
++@pytest.mark.parametrize("argument", [b"-c", 42, None])
++def test_p15_unrelated_argv_is_forwarded_unchanged(monkeypatch, request, argument):
++    import subprocess
++    from conftest import fake_service_address
++
++    calls = []
++    sentinel = object()
++
++    def spawn(command, **options):
++        calls.append((command, options))
++        return sentinel
++
++    monkeypatch.setattr(subprocess, "Popen", spawn)
++    fake_service_address.__wrapped__(monkeypatch, request)
++    command = ["unrelated-command", argument, "third-argument"]
++    assert subprocess.Popen(command, cwd="unchanged") is sentinel
++    assert calls == [(command, {"cwd": "unchanged"})]
++
++
+ @pytest.mark.parametrize("target", [None, "127.0.0.1", "192.168.1.1"])
+ def test_p15_child_service_uses_discovery_double_before_spawn(tmp_path, monkeypatch, request, target):
+     import socket
+diff --git a/tests/test_share.py b/tests/test_share.py
+index 78d9421..46422b3 100644
+--- a/tests/test_share.py
++++ b/tests/test_share.py
+@@ -378,7 +378,7 @@ def test_ac58_entry_and_generation_touch_no_network(engine_rig, monkeypatch):
+ 
+ 
+ def test_socket_spy_sees_what_local_ip_does(monkeypatch):
+-    """Sans ce témoin, un espion muet ferait passer AC58 pour rien."""
++    """Le double de découverte expose la cible non locale sans aucun paquet."""
+     # Exercise the real discovery function against a socket dependency double.
+     # Its route probe is deliberately non-loopback; no packet may leave the test.
+     calls = []
+@@ -408,6 +408,22 @@ def test_socket_spy_sees_what_local_ip_does(monkeypatch):
+     assert calls == [("8.8.8.8", 80), "closed"]
+ 
+ 
++@pytest.mark.parametrize("operation", ["connect", "connect_ex", "sendto"])
++def test_socket_spy_wraps_the_real_socket_class(monkeypatch, operation):
++    """A silent spy on the real class must not let AC58 pass for nothing."""
++    from conftest import NetworkAccessBlocked
++
++    spy = SocketSpy(monkeypatch)
++    target = (NO_MACHINE, 80)
++    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
++        with pytest.raises(NetworkAccessBlocked, match="network guard"):
++            if operation == "sendto":
++                sock.sendto(b"blocked", target)
++            else:
++                getattr(sock, operation)(target)
++    assert spy.seen == [target]
++
++
+ # -- AC36 --------------------------------------------------------------------
+ def test_ac36_launcher_is_refused_in_mock(mock_lobby, api_port):
+     status, _, body = request(api_port(mock_lobby), "GET", LAUNCHER_ROUTE)

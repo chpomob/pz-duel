@@ -26,10 +26,26 @@ LOG = os.path.join(CAMP, "campaign.log")
 
 
 RESET_RE = re.compile(r"try again at (\d{1,2}):(\d{2})\s*([AP]M)", re.I)
+# Plafond hebdomadaire : « try again at Dec 6th, 2026 10:01 PM » — jours, pas heures.
+RESET_DATE_RE = re.compile(
+    r"try again at (\w{3})[a-z]* (\d{1,2})(?:st|nd|rd|th)?,? (\d{4}) (\d{1,2}):(\d{2})\s*([AP]M)", re.I)
 
 
 def quota_reset_seconds(text):
     """Secondes à attendre si le journal dit « try again at H:MM PM », sinon None."""
+    dm = RESET_DATE_RE.search(text or "")
+    if dm:
+        months = {m: i for i, m in enumerate(
+            ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"], 1)}
+        month = months.get(dm.group(1).lower()[:3])
+        hour, minute, half = int(dm.group(4)), int(dm.group(5)), dm.group(6).upper()
+        if half == "PM" and hour != 12:
+            hour += 12
+        if half == "AM" and hour == 12:
+            hour = 0
+        if month:
+            target = datetime.datetime(int(dm.group(3)), month, int(dm.group(2)), hour, minute)
+            return max(60, int((target - datetime.datetime.now()).total_seconds()) + 300)
     m = RESET_RE.search(text or "")
     if not m:
         return None
