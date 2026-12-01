@@ -2386,15 +2386,33 @@ def test_every_baseline_test_still_exists(tmp_path):
 
 
 def test_conftest_is_the_one_of_the_baseline():
+    """P15 may add isolation and replace selection; shared fixtures stay intact."""
     done = subprocess.run(
-        ["git", "diff", "--name-only", BASELINE, "--", "tests/conftest.py"],
+        ["git", "show", f"{BASELINE}:tests/conftest.py"],
         cwd=REPO,
         capture_output=True,
-        text=True,
+        encoding="utf-8",
         timeout=SUBPROCESS_TIMEOUT_S,
     )
     assert done.returncode == 0, done.stderr
-    assert done.stdout == ""
+
+    def declarations(source):
+        result = {}
+        for node in ast.parse(source).body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                result[node.name] = ast.dump(node)
+            elif isinstance(node, ast.Assign):
+                for target in node.targets:
+                    result[ast.unparse(target)] = ast.dump(node)
+        return result
+
+    baseline = declarations(done.stdout)
+    # The old substring check allowed negated integration selections. P15
+    # replaces it with positive opt-in and exercises that contract in isolation.
+    baseline.pop("pytest_collection_modifyitems")
+    current = declarations((TESTS_DIR / "conftest.py").read_text(encoding="utf-8"))
+    assert baseline
+    assert {name: current.get(name) for name in baseline} == baseline
 
 
 def is_windows_skip(node: ast.AST) -> bool:

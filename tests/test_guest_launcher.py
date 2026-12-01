@@ -20,7 +20,7 @@ import pytest
 from doubles.fake_server import compile_windows_client, plan_windows_client
 from doubles.launcher_check import (
     CODE_REFUSED, DelayedBody, StartService, compile_observable_client, observable_client,
-    run_embedded_check, start_status,
+    run_embedded_check as _run_embedded_check, start_status,
 )
 from doubles.waiting import WAIT_S
 from service import guest_launcher
@@ -84,6 +84,15 @@ HOSTILE_PASSWORDS = (
 )
 CRLF = b"\r\n"
 HEX_DRAWS = 200
+
+
+def run_embedded_check(launcher, typed, folder, *, service=None, **options):
+    # Child PowerShell does not inherit the Python socket guard. Keep the actual
+    # script/HTTP/install/launch flow, substituting only the readiness URLs; JOIN stays unchanged.
+    if service is None:
+        with StartService() as local:
+            return run_embedded_check(launcher, typed, folder, service=local, **options)
+    return _run_embedded_check(launcher, typed, folder, service=service, **options)
 
 
 @pytest.fixture
@@ -1661,3 +1670,21 @@ def test_p8_invalid_context_precedes_local_preparation(port, tmp_path, gate_gues
     assert b"damaged" in done.stdout
     assert not service.ready and service.calls == [] and launches(args) == []
     assert not (tmp_path / "profile" / "Zomboid").exists()
+
+
+@pytest.mark.parametrize("check", [False, True])
+def test_p15_executed_launcher_fixture_changes_only_loopback_data(port, check):
+    original = gate_launcher(port, check)
+    with StartService() as service:
+        routed = service.launcher(original)
+        context = context_of(routed)
+        for key in ("ready_url", "status_url"):
+            assert context[key] == service.origin + urlsplit(INVITATION[key]).path
+        assert f"{JOIN_MARK} {ADDRESS} {port} {PASSWORD}".encode() in lines_of(routed)
+        # Every script/mod byte stays covered by the existing executable tests.
+        changed = [(old, new) for old, new in zip(lines_of(original), lines_of(routed)) if old != new]
+        assert len(lines_of(original)) == len(lines_of(routed))
+        assert len(changed) == 1
+        assert changed[0][0].startswith(b"::PZDUEL-WAIT ")
+        assert context_of(original)["ready_url"].startswith(f"http://{ADDRESS}:")
+        assert service.calls == []

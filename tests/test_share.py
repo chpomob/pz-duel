@@ -18,9 +18,10 @@ from urllib.parse import urlsplit
 
 import pytest
 
-from doubles.launcher_check import CODE_REFUSED, run_embedded_check
+from doubles.launcher_check import CODE_REFUSED
 from doubles.waiting import WAIT_S
 from test_contract import Lobby
+from test_guest_launcher import run_embedded_check
 from test_match import Duel, launcher_checked  # noqa: F401
 from test_modes import FastClock, settle, wait_phase
 from test_snapshots import PLAYER_PASSWORD, engine_rig, free_port  # noqa: F401
@@ -377,12 +378,38 @@ def test_ac58_entry_and_generation_touch_no_network(engine_rig, monkeypatch):
 
 
 def test_socket_spy_sees_what_local_ip_does(monkeypatch):
-    """Sans ce témoin, un espion muet ferait passer AC58 pour rien."""
+    """La découverte vise sa sonde habituelle, via une dépendance sans réseau."""
+    calls = []
+
+    class Probe:
+        def connect(self, target):
+            calls.append(target)
+
+        def getsockname(self):
+            return (LAN_ADDRESS, 12345)
+
+        def close(self):
+            calls.append("closed")
+
+    monkeypatch.setattr(engine_module.socket, "socket", lambda *args: Probe())
+    assert engine_module.local_ip() == LAN_ADDRESS
+    assert calls == [("8.8.8.8", 80), "closed"]
+
+
+@pytest.mark.parametrize("operation", ["connect", "connect_ex", "sendto"])
+def test_socket_spy_wraps_the_real_socket_class(monkeypatch, operation):
+    """An inert spy must not make the no-network assertion pass for nothing."""
+    from conftest import NetworkAccessBlocked
+
     spy = SocketSpy(monkeypatch)
-
-    engine_module.local_ip()
-
-    assert spy.seen
+    target = (NO_MACHINE, 80)
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        with pytest.raises(NetworkAccessBlocked, match="network guard"):
+            if operation == "sendto":
+                sock.sendto(b"blocked", target)
+            else:
+                getattr(sock, operation)(target)
+    assert spy.seen == [target]
 
 
 # -- AC36 --------------------------------------------------------------------

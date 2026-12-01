@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from threading import Barrier, Event
@@ -1580,10 +1581,12 @@ def test_p5_delayed_mock_arrival_cannot_apply_to_new_lobby(coordinator, monkeypa
 def test_p8_generated_gate_reopens_real_latch_and_rejects_rematch(
     coordinator, start_timing, check, tmp_path, monkeypatch, observable_binary
 ):
-    from doubles.launcher_check import StartService, observable_client, run_embedded_check
+    from doubles.launcher_check import observable_client
     from service.guest_launcher import build_launcher, launcher_code
     from service.preflight import MOD_SRC
-    from test_guest_launcher import ADDRESS, INVITATION, PASSWORD, launches
+    from test_guest_launcher import (
+        ADDRESS, INVITATION, PASSWORD, StartService, launches, run_embedded_check,
+    )
 
     engine, wall, mono, path = coordinator
     lobby = open_coordinator(engine)
@@ -2356,3 +2359,381 @@ def test_p13_ui_cancel_pending_decision_invalidates_without_go(coordinator, monk
             engine.start_status("B", lobby)
     assert not engine._mock_launched and engine._client is None
     assert not any(r["data"]["start"] == "go" for r in start_records(path))
+
+
+# P15: zero external I/O, including resolution and datagrams.
+@pytest.mark.parametrize("operation", [
+    "getaddrinfo", "gethostbyname", "gethostbyname_ex", "gethostbyaddr", "getnameinfo",
+    "getfqdn", "connect", "connect_ex", "sendto", "send", "sendall", "sendmsg", "sendmsg_to", "http",
+])
+@pytest.mark.parametrize("host", ["192.0.2.1", "192.168.1.1", "gateway.invalid", "2001:db8::1"])
+def test_p15_blocks_before_underlying_io(monkeypatch, operation, host):
+    import http.client
+    import socket
+    from conftest import NetworkAccessBlocked, _install_network_guard
+
+    if operation.startswith("sendmsg") and not hasattr(socket.socket, "sendmsg"):
+        pytest.skip("sendmsg unavailable on this platform")
+    calls = []
+
+    def forbidden(*args, **kwargs):
+        calls.append((args, kwargs))
+        raise RuntimeError("underlying I/O reached")
+
+    # Install spies BELOW a fresh guard so accidental delegation cannot send traffic.
+    for name in ("getaddrinfo", "gethostbyname", "gethostbyname_ex", "gethostbyaddr", "getnameinfo"):
+        monkeypatch.setattr(socket, name, forbidden)
+    for name in ("connect", "connect_ex", "sendto", "send", "sendall", "sendmsg"):
+        if hasattr(socket.socket, name):
+            monkeypatch.setattr(socket.socket, name, forbidden)
+    monkeypatch.setattr(socket.socket, "getpeername", lambda self: (host, 80))
+    _install_network_guard(monkeypatch)
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        with pytest.raises(NetworkAccessBlocked, match="network guard"):
+            if operation == "http":
+                conn = http.client.HTTPConnection(host, timeout=1)
+                try:
+                    conn.request("GET", "/ready")
+                finally:
+                    conn.close()
+            elif operation in ("connect", "connect_ex"):
+                getattr(sock, operation)((host, 80))
+            elif operation == "sendto":
+                sock.sendto(b"blocked", 0, (host, 80))
+            elif operation == "sendmsg":
+                sock.sendmsg([b"blocked"])
+            elif operation == "sendmsg_to":
+                sock.sendmsg([b"blocked"], [], 0, (host, 80))
+            elif operation in ("send", "sendall"):
+                getattr(sock, operation)(b"blocked")
+            elif operation == "getaddrinfo":
+                socket.getaddrinfo(host, 80)
+            elif operation == "getnameinfo":
+                socket.getnameinfo((host, 80), 0)
+            else:
+                getattr(socket, operation)(host)
+    assert calls == []
+
+
+def test_p15_localhost_resolution_never_uses_a_name_service(monkeypatch):
+    import socket
+    from conftest import _install_network_guard
+
+    original = socket.getaddrinfo
+    calls = []
+
+    def numeric_only(host, port, family=0, type=0, proto=0, flags=0):
+        calls.append(host)
+        assert host in ("127.0.0.1", "::1")
+        assert flags & socket.AI_NUMERICHOST
+        return original(host, port, family, type, proto, flags)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("name service reached")
+
+    monkeypatch.setattr(socket, "getaddrinfo", numeric_only)
+    for name in ("gethostbyname", "gethostbyname_ex", "gethostbyaddr", "getnameinfo"):
+        monkeypatch.setattr(socket, name, forbidden)
+    _install_network_guard(monkeypatch)
+    for host in ("localhost", "LOCALHOST.", b"localhost", "127.0.0.1"):
+        assert socket.getaddrinfo(host, 80, socket.AF_INET)[0][4] == ("127.0.0.1", 80)
+        assert socket.gethostbyname(host) == "127.0.0.1"
+        assert socket.gethostbyname_ex(host)[2] == ["127.0.0.1"]
+        assert socket.gethostbyaddr(host)[2] == ["127.0.0.1"]
+        assert socket.getfqdn(host) == "localhost"
+    assert socket.gethostbyaddr("::1")[2] == ["::1"]
+    assert socket.getnameinfo(("::1", 80), 0) == ("localhost", "http")
+    assert socket.getnameinfo(("127.0.0.1", 80), socket.NI_NUMERICHOST | socket.NI_NUMERICSERV) == ("127.0.0.1", "80")
+    assert socket.getaddrinfo(b"LOCALHOST.", 80, socket.AF_INET6)[0][4][0] == "::1"
+    assert calls
+
+
+@pytest.mark.parametrize("version,host", [(4, "127.0.0.1"), (4, "localhost"), (6, "::1"), (6, "LOCALHOST.")])
+def test_p15_loopback_tcp_http_and_datagrams(version, host):
+    import http.client
+    from contextlib import ExitStack
+    import socket
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from threading import Thread
+
+    # Use platform constants (AF_INET6 is 23 on Windows).
+    family = socket.AF_INET if version == 4 else socket.AF_INET6
+    bind_host = "127.0.0.1" if family == socket.AF_INET else "::1"
+    with ExitStack() as stack:
+        try:
+            receiver = stack.enter_context(socket.socket(family, socket.SOCK_DGRAM))
+            sender = stack.enter_context(socket.socket(family, socket.SOCK_DGRAM))
+            receiver.bind((bind_host, 0))
+        except OSError:
+            if family == socket.AF_INET6:
+                pytest.skip("IPv6 loopback unavailable")
+            raise
+        receiver.settimeout(2)
+        target = (host, receiver.getsockname()[1])
+        sender.sendto(b"sendto", target)
+        assert receiver.recv(64) == b"sendto"
+        assert sender.connect_ex(target) == 0
+        sender.send(b"send")
+        assert receiver.recv(64) == b"send"
+        sender.sendall(b"sendall")
+        assert receiver.recv(64) == b"sendall"
+        if hasattr(sender, "sendmsg"):
+            sender.sendmsg([b"connected"])
+            assert receiver.recv(64) == b"connected"
+            sender.sendmsg([b"addressed"], [], 0, target)
+            assert receiver.recv(64) == b"addressed"
+
+    with socket.socket(family) as listener, socket.socket(family) as client:
+        listener.bind((bind_host, 0))
+        listener.listen(1)
+        client.settimeout(2)
+        assert client.connect_ex((host, listener.getsockname()[1])) == 0
+        peer, _ = listener.accept()
+        with peer:
+            client.sendall(b"tcp")
+            peer.settimeout(2)
+            assert peer.recv(64) == b"tcp"
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"loopback")
+
+    class Server(HTTPServer):
+        address_family = family
+
+    with Server((bind_host, 0), Handler) as server:
+        server.timeout = 2
+        worker = Thread(target=server.handle_request)
+        worker.start()
+        connection = http.client.HTTPConnection(host, server.server_port, timeout=2)
+        try:
+            connection.request("GET", "/start")
+            assert connection.getresponse().read() == b"loopback"
+        finally:
+            connection.close()
+            worker.join(3)
+        assert not worker.is_alive()
+
+
+def _p15_prepare_isolated_suite(tmp_path):
+    from pathlib import Path
+    import conftest
+
+    # Install the underlying I/O spy before pytest_configure installs the guard.
+    # Test imports and collection hooks must already be guarded themselves.
+    spy = '''
+def external(*args, **kwargs):
+    Path("external-io").touch()
+    raise RuntimeError("underlying I/O reached")
+socket.socket.connect = external
+'''
+    (tmp_path / "conftest.py").write_text(Path(conftest.__file__).read_text() + spy, encoding="utf-8")
+    (tmp_path / "pytest.ini").write_text(
+        "[pytest]\nmarkers =\n    ordinary: selection witness\n    pz_integration: explicit real game\n",
+        encoding="utf-8",
+    )
+
+
+@pytest.mark.parametrize("selection,expected", [
+    (None, "skipped"), ("ordinary", "skipped"), ("not pz_integration", "deselected"),
+    ("not pz_integration or ordinary", "skipped"),
+    ("pz_integration or ordinary", "skipped"),
+    ("pz_integration", "passed"), ("pz_integration and ordinary", "passed"),
+    pytest.param("pz_integration and ordinary(enabled=True)", "passed",
+                 marks=pytest.mark.skipif(pytest.version_tuple < (8, 3),
+                                          reason="marker keyword selection requires pytest 8.3")),
+    pytest.param("pz_integration or ordinary(enabled=True)", "skipped",
+                 marks=pytest.mark.skipif(pytest.version_tuple < (8, 3),
+                                          reason="marker keyword selection requires pytest 8.3")),
+])
+def test_p15_isolated_pytest_default_and_integration_contract(tmp_path, selection, expected):
+    import os
+    import subprocess
+
+    _p15_prepare_isolated_suite(tmp_path)
+    (tmp_path / "test_accidental.py").write_text('''
+import socket
+import http.client
+import pytest
+from conftest import external
+
+@pytest.mark.ordinary(enabled=True)
+def test_new_accidental_http_request():
+    http.client.HTTPConnection("192.0.2.1", timeout=1).request("GET", "/ready")
+
+@pytest.mark.ordinary(enabled=True)
+@pytest.mark.pz_integration
+def test_real_game_opt_in():
+    assert socket.socket.connect is external
+''', encoding="utf-8")
+    args = [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider"]
+    if selection:
+        args += ["-m", selection]
+    result = subprocess.run(args, cwd=tmp_path, env={**os.environ, "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"},
+                            capture_output=True, text=True, timeout=30)
+    if expected == "passed":
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert "1 passed" in result.stdout
+    else:
+        assert result.returncode == 1, result.stdout + result.stderr
+        assert "network guard" in result.stdout
+        assert "1 failed" in result.stdout
+    assert expected in result.stdout
+    assert not (tmp_path / "external-io").exists()
+
+
+@pytest.mark.parametrize("phase", [
+    "import", "collection", "session_setup", "module_setup", "session_teardown", "module_teardown",
+])
+def test_p15_isolated_guard_covers_collection_and_fixture_lifetimes(tmp_path, phase):
+    import os
+    import subprocess
+
+    _p15_prepare_isolated_suite(tmp_path)
+    request = 'socket.create_connection(("192.0.2.1", 80), timeout=1)'
+    source = "import socket\nimport pytest\n\ndef test_ordinary():\n    pass\n"
+    if phase == "import":
+        source += request + "\n"
+    elif phase == "collection":
+        with (tmp_path / "conftest.py").open("a", encoding="utf-8") as stream:
+            stream.write("\ndef pytest_collection_finish(session):\n    " + request + "\n")
+    else:
+        scope, timing = phase.split("_")
+        body = f"{request}\n    yield" if timing == "setup" else f"yield\n    {request}"
+        source += f'\n@pytest.fixture(scope="{scope}", autouse=True)\ndef accidental():\n    {body}\n'
+    (tmp_path / "test_accidental.py").write_text(source, encoding="utf-8")
+    result = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider"], cwd=tmp_path,
+        env={**os.environ, "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"},
+        capture_output=True, text=True, timeout=30,
+    )
+    assert result.returncode != 0, result.stdout + result.stderr
+    assert "network guard: non-loopback target" in result.stdout + result.stderr
+    assert not (tmp_path / "external-io").exists()
+
+
+def test_p15_integration_exemption_is_restored_between_items(tmp_path):
+    import os
+    import subprocess
+
+    _p15_prepare_isolated_suite(tmp_path)
+    (tmp_path / "test_mixed.py").write_text('''
+import socket
+import pytest
+from conftest import external, NetworkAccessBlocked
+
+@pytest.fixture
+def integration_fixture():
+    assert socket.socket.connect is external
+    yield
+    assert socket.socket.connect is external
+
+@pytest.mark.ordinary
+def test_before():
+    with pytest.raises(NetworkAccessBlocked):
+        socket.create_connection(("192.0.2.1", 80), timeout=1)
+
+@pytest.mark.pz_integration
+def test_integration(integration_fixture):
+    assert socket.socket.connect is external
+
+@pytest.mark.ordinary
+def test_after():
+    with pytest.raises(NetworkAccessBlocked):
+        socket.create_connection(("192.0.2.1", 80), timeout=1)
+''', encoding="utf-8")
+    result = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider",
+         "-m", "pz_integration or ordinary"], cwd=tmp_path,
+        env={**os.environ, "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"},
+        capture_output=True, text=True, timeout=30,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "3 passed" in result.stdout
+    assert not (tmp_path / "external-io").exists()
+
+
+@pytest.mark.parametrize("expression,expected", [
+    ("pz_integration", True), ("(pz_integration and ordinary)", True),
+    ("pz_integration and ordinary(enabled=True)", True),
+    ("not (not pz_integration)", True), ("not pz_integration", False),
+    ("pz_integration or ordinary", False),
+    ("pz_integration and ordinary(enabled=False)", False),
+    ("pz_integration and custom-mark", False),
+    ("pz_integration or __import__('os')", False),
+    ("pz_integration and ordinary(**options)", False),
+    ("pz_integration and (", False),
+])
+def test_p15_integration_expression_fails_closed(expression, expected):
+    from types import SimpleNamespace
+    from conftest import _integration_selected
+
+    marks = [SimpleNamespace(name="pz_integration", kwargs={}),
+             SimpleNamespace(name="ordinary", kwargs={"enabled": True})]
+    item = SimpleNamespace(get_closest_marker=lambda name: marks[0], iter_markers=lambda: iter(marks))
+    config = SimpleNamespace(getoption=lambda name: expression)
+    assert _integration_selected(config, item) is expected
+
+
+@pytest.mark.parametrize("target", [None, "localhost", "127.0.0.1", "192.168.1.1"])
+def test_p15_child_discovery_is_doubled_before_spawn(tmp_path, monkeypatch, request, target):
+    import socket
+    import subprocess
+    from contextlib import contextmanager
+    from pathlib import Path
+    from conftest import NetworkAccessBlocked, fake_service_address
+
+    calls = []
+    path = tmp_path / "service.json"
+    path.write_text(json.dumps({"upnp_target": None if target is None else [target, 12345]}))
+    driver = Path(__file__).parent / "doubles" / "run_service.py"
+
+    def spawn(command, **options):
+        calls.append(json.loads(path.read_text()))
+        return "child"
+
+    monkeypatch.setattr(subprocess, "Popen", spawn)
+    with contextmanager(fake_service_address.__wrapped__)(monkeypatch, request, None):
+        command = [sys.executable, str(driver), str(path)]
+        if target == "192.168.1.1":
+            with pytest.raises(NetworkAccessBlocked, match="network guard"):
+                subprocess.Popen(command)
+            assert calls == []
+            return
+        assert subprocess.Popen(command) == "child"
+        [config] = calls
+        assert config["local_ip"] == "192.168.1.20"
+        assert config["upnp_target"][0] == "127.0.0.1"
+        if target is None:
+            # The fallback is bound and silent, never live SSDP or a random service.
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+                with pytest.raises(OSError):
+                    probe.bind(tuple(config["upnp_target"]))
+    if target is None:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+            probe.bind(tuple(config["upnp_target"]))
+
+
+@pytest.mark.parametrize("argument", [b"-c", 42, None])
+def test_p15_other_subprocess_arguments_are_unchanged(monkeypatch, request, argument):
+    import subprocess
+    from contextlib import contextmanager
+    from conftest import fake_service_address
+
+    calls = []
+    sentinel = object()
+
+    def spawn(command, **options):
+        calls.append((command, options))
+        return sentinel
+
+    monkeypatch.setattr(subprocess, "Popen", spawn)
+    with contextmanager(fake_service_address.__wrapped__)(monkeypatch, request, None):
+        command = ["unrelated-command", argument, "third-argument"]
+        assert subprocess.Popen(command, cwd="unchanged") is sentinel
+    assert calls == [(command, {"cwd": "unchanged"})]
