@@ -36,7 +36,14 @@ Critères de la spec cités, texte intégral :
 
 Fichiers autorisés (cette liste est la frontière de l'étape) :
 
-    ui/app.js, service/engine.py, service/state.py, tests/test_setup_flow.py, tests/test_phase3_p9f21.py, tests/test_phase3_p9f22.py, tests/test_phase4.py, tests/test_share.py
+    ui/app.js, service/engine.py, service/state.py, tests/test_setup_flow.py, tests/test_phase3_p9f21.py,
+    tests/test_phase3_p9f22.py, tests/test_phase3_p9f26.py, tests/test_match.py, tests/test_phase4.py,
+    tests/test_share.py
+
+Périmètre confirmé le 01/12/2026 : `tests/test_phase3_p9f26.py` et `tests/test_match.py` sont
+explicitement autorisés. Ils importent et testent encore `held_player` et `HOLD_CALLS` ; retirer ces
+helpers sans les migrer laisserait la suite rouge. La migration reste étroite : remplacer les
+assertions obsolètes de tenue, conserver leurs garanties non obsolètes.
 
 - Ne modifier aucun autre fichier de production. Si un fichier hors liste doit changer, tu t'arrêtes et tu
   l'écris dans le rapport plutôt que de l'éditer.
