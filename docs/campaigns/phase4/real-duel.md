@@ -574,12 +574,12 @@ with **4493 passed, 6 skipped in 861.90 s (0:14:21)**, **exit 0**. This includes
 refreshed evidence doctest and all 30 P20 socket cases. The six skips remain the existing
 real-game opt-ins; no generated PowerShell case was skipped locally.
 
-The embedded record pins all production and test files, with relative paths and NUL separators in
-the SHA-256 input. A later code/test edit invalidates this review and requires the relevant checks
-and combined review again. The manifest includes P19's two evidence documents and `pytest.ini`,
-which enables default collection of this report. Evidence-document bytes are excluded from the
-production digest. The earlier AC17 contract still pins the **entire
-current plan**; an additional check preserves its approved prefix.
+The historical P19/P20 record below pins the production and test files reviewed at that time,
+with relative paths and NUL separators in the SHA-256 input. Its manifest included P19's two
+evidence documents and `pytest.ini`, which then enabled default collection of this report.
+Evidence-document bytes are excluded from the production digest. P21 moves the checks to Python
+and records its updated tree manifest separately below; AC17 continues to pin the **entire
+current plan** as well as its approved prefix.
 
 <!-- P19-GATE
 {
@@ -755,7 +755,40 @@ Twenty-four referee lobby starts cover both code modes, no blocked side and eith
 side, comparing the initial publication and current API state with actual TCP/HTTP service.
 The test port allocator checks both adjacent referee ports; checking B alone never reserved A.
 
-Validation pending. **P21 INCOMPLETE until a green eight-job CI run is recorded here.**
+Local validation on 2026-12-01, Linux / CPython 3.14.7, implementation commit
+`de0c3fac56cd00bbc48c90bc22d4a7842d79bfd3`:
+
+- `.venv/bin/python -m pytest -q -p no:cacheprovider`: **4529 passed, 6 skipped in
+  861.11 s (0:14:21)**, exit 0. The skips are the existing real-game opt-ins.
+- Focused share/coordinator checks: **35 passed**. After migrating the last listener
+  double, the focused share checks passed **33 tests** (202 deselected).
+- Collection changes: one report doctest removed, **10 Python archive items** and
+  **27 share regressions** added (24 lobby starts + 3 immediate-read cases), net **+36 items**.
+- Archive/stdlib checks: **11 passed**. A disposable checkout passed all **10 archive
+  tests**; separate production, test, plan suffix, approved-prefix and baseline-log
+  mutations each failed the intended integrity check. Removing the invitation refresh
+  made all **3 immediate-read regressions fail**, as expected.
+
+CI run [46719063809](https://github.com/chpomob/pz-duel/actions/runs/46719063809)
+finished **successfully, all eight jobs green**, for implementation `de0c3fac56cd00bbc48c90bc22d4a7842d79bfd3`.
+`gh run watch 46719063809 --exit-status` completed with **exit 0**. Completed job logs and
+conclusions checked at **2026-12-01 19:31 UTC**; actual per-job counts follow.
+
+| Job | Actual result | Evidence |
+|---|---|---|
+| `build-windows` | **Build + smoke passed (no pytest suite in this job)** | [Job 142899151502](https://github.com/chpomob/pz-duel/actions/runs/46719063809/job/142899151502) |
+| `pytest (3.12)` | **4529 passed, 6 skipped in 994.35s (0:16:34)** | [Job 142899151337](https://github.com/chpomob/pz-duel/actions/runs/46719063809/job/142899151337) |
+| `pytest (3.13)` | **4529 passed, 6 skipped in 1178.96s (0:19:38)** | [Job 142899151541](https://github.com/chpomob/pz-duel/actions/runs/46719063809/job/142899151541) |
+| `pytest (3.14)` | **4529 passed, 6 skipped in 1115.77s (0:18:35)** | [Job 142899151386](https://github.com/chpomob/pz-duel/actions/runs/46719063809/job/142899151386) |
+| `pytest-windows (3.12)` | **4544 passed, 44 skipped, 3 warnings in 2412.32s (0:40:12)** | [Job 142899150787](https://github.com/chpomob/pz-duel/actions/runs/46719063809/job/142899150787) |
+| `pytest-windows (3.13)` | **4544 passed, 44 skipped, 3 warnings in 2374.50s (0:39:34)** | [Job 142899151480](https://github.com/chpomob/pz-duel/actions/runs/46719063809/job/142899151480) |
+| `pytest-windows (3.14)` | **4544 passed, 44 skipped, 3 warnings in 2338.42s (0:38:58)** | [Job 142899152110](https://github.com/chpomob/pz-duel/actions/runs/46719063809/job/142899152110) |
+| `test-build` | **Build + smoke passed (no pytest suite in this job)** | [Job 142927175391](https://github.com/chpomob/pz-duel/actions/runs/46719063809/job/142927175391) |
+
+**P21 VALIDATED.** These results validate the production/test digests below. This subsequent
+evidence update changes only this report. Windows retains its existing 44 skips; none of the
+P21 regressions has a platform skip. No CI workflow or service dependency changed.
+
 The phase-4 real-duel gate remains incomplete, 0 / 3; P21 supplies no actual-game evidence.
 
 <!-- P21-GATE
@@ -835,6 +868,9 @@ The phase-4 real-duel gate remains incomplete, 0 / 3; P21 supplies no actual-gam
     "tests/test_setup_flow.py",
     "tests/test_share.py",
     "ui/app.js"
-  ]
+  ],
+  "validated_implementation": "de0c3fac56cd00bbc48c90bc22d4a7842d79bfd3",
+  "ci_run": 46719063809,
+  "ci_conclusion": "success"
 }
 -->
