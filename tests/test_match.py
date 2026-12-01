@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import ast
+import base64
 import inspect
 import json
 import math
+import re
 import threading
 import shutil
 import urllib.error
@@ -27,6 +30,7 @@ from test_contract import (
     state_entered_at,
 )
 from test_modes import call
+from test_phase4 import initial_start
 from test_servers import stopped_for_good
 from test_snapshots import (  # noqa: F401
     PLAYER_PASSWORD,
@@ -302,6 +306,7 @@ def test_host_password_is_public_in_the_lobby_only(phase):
     assert ("host_password" in state.to_dict()["config"]) is (phase == "lobby")
     assert state.to_dict()["config"]["password"] == "invite"
     assert config["host_password"] == "marqueur-hote", "la revanche relit ce mot de passe"
+    assert state.to_dict()["start"] == initial_start()
 
 
 def test_api_state_drops_the_host_password_once_the_match_runs(engine_rig):
@@ -599,6 +604,30 @@ class Duel(Lobby):
         self.te_s = 0.0
         # Deux ticks : l'arrondi de l'horloge flottante peut en manger un.
         self.step_s = 2 * rig.runtime["tick_ms"] / MS
+
+    def authorize_start(self) -> None:
+        """Use current file authority for guests; arrivals remain separate FakeMod beats."""
+        lobby = self.state()["start"]["lobby_id"]
+        remote = SIDES if self.state()["config"]["mode"] == "referee" else ("B",)
+        authority = {}
+        for side in remote:
+            [encoded] = [
+                line.split(b" ", 1)[1] for line in self.engine.side_launcher(side).splitlines()
+                if line.startswith(b"::PZDUEL-WAIT ")
+            ]
+            context = json.loads(base64.b64decode(encoded, validate=True))
+            assert context["side"] == side and context["lobby_id"] == lobby
+            authority[side] = {"invitation_token": context["token"]}
+        if self.state()["start"]["go"] is None:
+            for side in SIDES:
+                self.engine.submit_ready(side, lobby, **authority.get(side, {}))
+        while self.state()["start"]["pending_decision"] is not None:
+            self.engine.continue_start(lobby)
+        statuses = [
+            self.engine.start_status(side, lobby, **authority.get(side, {})) for side in SIDES
+        ]
+        assert all(status["launch_authorized"] for status in statuses)
+        assert statuses[0]["go"] == statuses[1]["go"]
 
     def start_match(self, lobby_s: float = 0) -> None:
         self.t0_s = lobby_s + self.rig.runtime["countdown_s"]
@@ -3235,6 +3264,66 @@ def test_event_without_a_fact_keeps_its_three_keys():
 
     assert set(state.events[0]) == {"t", "side", "text"}
     assert state.events[1]["what"] == {"event": "zombie_kill", "by": "A"}
+    assert state.to_dict()["start"] == initial_start()
+
+
+@pytest.mark.parametrize("play_mode", ["host", "referee"])
+def test_p14_shared_start_fixture_uses_current_invitation_authority(
+    engine_rig, monkeypatch, play_mode,
+):
+    """Fixture readiness uses the served invitation; only FakeMod supplies presence."""
+    action = engine_module.Engine.action
+
+    def choose_mode(self, name, payload=None):
+        if name == "start":
+            payload = {**(payload or {}), "mode": play_mode}
+        return action(self, name, payload)
+
+    monkeypatch.setattr(engine_module.Engine, "action", choose_mode)
+    duel = Duel(engine_rig)
+    engine = duel.engine
+    lobby = duel.state()["start"]["lobby_id"]
+    remote = SIDES if play_mode == "referee" else ("B",)
+    contexts = {
+        side: json.loads(base64.b64decode(next(
+            line.split(b" ", 1)[1] for line in engine.side_launcher(side).splitlines()
+            if line.startswith(b"::PZDUEL-WAIT ")
+        ), validate=True))
+        for side in remote
+    }
+    submitted = []
+    submit = engine.submit_ready
+
+    def record_submit(side, identity, **kwargs):
+        submitted.append((side, identity, kwargs.get("invitation_token")))
+        return submit(side, identity, **kwargs)
+
+    monkeypatch.setattr(engine, "submit_ready", record_submit)
+    duel.authorize_start()
+    assert submitted == [
+        (side, lobby, contexts[side]["token"] if side in remote else None)
+        for side in SIDES
+    ]
+    for context in contexts.values():
+        assert context["lobby_id"] == lobby
+        for key in ("go_timeout_s", "go_poll_s", "go_request_timeout_s"):
+            assert context[key] == engine_rig.runtime[key]
+    start = duel.state()["start"]
+    go = start["go"]
+    assert go and start["explicit_ready"] == {"A": True, "B": True}
+    assert start["connected"] == {"A": False, "B": False}
+    assert not start["start_eligible"]
+    assert duel.state()["players"] == {"A": None, "B": None}
+    assert engine._client is None
+    duel.authorize_start()  # Reopening/status reads cannot manufacture a second go.
+    assert duel.state()["start"]["go"] == go
+    assert len([r for r in duel.records("state") if r["data"].get("start") == "go"]) == 1
+    duel.join_and_resolve()
+    state = engine_rig.wait("countdown", "error")
+    assert state["phase"] == "countdown", state["error"]
+    assert state["players"] == PLAYERS
+    assert not state["start"]["degraded"]
+    assert state["start"]["pending_decision"] is None
 
 
 # P10: the no-hold server protocol and its live consumer cut over together.
@@ -3252,8 +3341,7 @@ def authorize_no_hold_start(duel, degraded=False):
         assert approved["degraded"] and approved["implicit_ready"]["A"]
         duel.mods["A"].cmd_result(seq, "applied", spawned=1)
     else:
-        for side in SIDES:
-            engine.submit_ready(side, lobby)
+        duel.authorize_start()
     statuses = [engine.start_status(side, lobby) for side in SIDES]
     assert all(status["launch_authorized"] for status in statuses)
     assert statuses[0]["go"] == statuses[1]["go"]
@@ -3419,6 +3507,33 @@ def test_p10_waiting_player_has_no_protection_or_time_controls(ordinary_ticks):
     assert player.health == 90
     assert server.lines("damage_taken")[-1]["data"]["player"] == "waiting"
     assert calls == []
+
+
+@pytest.mark.parametrize("admin", [False, True])
+def test_p14_waiting_preserves_admin_flags_and_does_not_restore_live_needs(admin):
+    """Retain the old mixed tests' admin and needs guarantees after removing hold."""
+    player = FreezablePlayer("waiting")
+    player.invulnerable = player.shielded = player.invisible = admin
+    time = WorldTime(multiplier=1.5)
+    server = PausedServer(time=time)
+    server.online.append(player)
+    server.fire("OnServerStarted")
+    for seq, kind in enumerate(("hold_time", "release_time"), 1):
+        server.send(seq, kind)
+        player.needs.values.update(HUNGER=0.6, THIRST=0.7, FATIGUE=0.8, ENDURANCE=0.9)
+        time.time += 0.5
+        server.paused_pass()
+        server.fire("OnTick")
+        server.paused_pass()
+        assert server.result(seq) == {"seq": seq, "status": "failed", "reason": "unknown_kind"}
+        assert (player.invulnerable, player.shielded, player.invisible) == (admin, admin, admin)
+        assert not player.blocked and player.calls == []
+        assert player.needs.values == {"HUNGER": 0.6, "THIRST": 0.7, "FATIGUE": 0.8, "ENDURANCE": 0.9}
+        assert time.time == 9 + seq * 0.5 and time.multiplier == 1.5
+    player.bitten()
+    server.paused_pass()
+    assert player.health == (100 if admin else 90)
+    assert server.lines("hold_applied") == server.lines("hold_leaked") == []
 
 
 def test_p10_inactive_release_state_cannot_veto_probes_countdown_or_drift(engine_rig):
@@ -3821,3 +3936,463 @@ def test_p13_engine_contains_no_hold_formatters_or_controls():
     calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call)
              and isinstance(node.func, ast.Name) and node.func.id == "held_player"]
     assert calls == []
+
+
+# P14 replacement inventory and retained assertion witnesses. Each replacement
+# names the concrete checks that must survive, including self-mappings. The audit
+# checks their AST, independent of formatting; executing the regressions in the
+# full suite provides the behavioral evidence. This inventory alone cannot prove
+# semantic equivalence with a removed test.
+PHASE4_REPLACEMENTS = [
+    ("test_share", """
+        test_ac38_rematch_keeps_the_launcher_and_changes_the_token
+    """, (
+        ("test_share::test_ac38_rematch_keeps_the_launcher_and_changes_the_token", r"""
+            assert token_of(first) != token_of(second)
+            assert join_line(engine.guest_launcher()) == join_line(launcher)
+            assert current == engine.guest_launcher() and current != launcher
+            assert second["launcher_code"] != first["launcher_code"]
+            assert (engine.state.config["password"], engine.state.config["host_password"]) == first_credentials
+        """),
+    )),
+    ("test_setup_flow", """
+        test_p9f5_c2_open_game_is_disabled_until_the_guest_is_here
+    """, (
+        ("test_setup_flow::test_p13_ready_is_enabled_without_a_connected_guest", r"""
+            assert '>Ready</button>' in button and "disabled" not in button
+        """),
+        ("test_phase4::test_p9_local_readiness_orders_without_presence", r"""
+            assert start["connected"] == {"A": False, "B": False}
+            assert start["go"] is None and not calls
+            assert len(calls) == 1
+        """),
+    )),
+    ("test_setup_flow", """
+        test_p9f13_one_primary_action_whose_label_follows_the_lobby
+    """, (
+        ("test_setup_flow::test_p9f13_one_primary_action_whose_label_follows_the_lobby", r"""
+            assert f">{label}</button>" in button
+            assert ("disabled" in button) is disabled
+            assert html.index(button) == html.index("<button")
+        """),
+    )),
+    ("test_match", """
+        test_hold_is_sent_to_both_sides_while_a_player_is_missing
+        test_release_goes_once_to_both_sides_before_the_probes
+        test_held_match_replays_with_commands_after_the_probes
+        test_refused_hold_is_announced_and_never_blocks
+        test_late_hold_refusal_is_announced
+        test_unwritten_release_is_retried_before_the_probes
+        test_release_never_written_refuses_the_lobby
+        test_mod_without_hold_is_announced_and_keeps_the_early_probe
+        test_without_any_hold_the_probe_leaves_at_first_sight
+        test_refused_release_is_retried_then_the_match_starts
+        test_release_never_confirmed_refuses_the_match_and_names_the_side
+    """, (
+        ("test_match::test_p10_complete_match_without_hold_commands_or_results", r"""
+            assert state["capabilities"]["spawn"] == {"A": "ok", "B": "ok"}
+            assert (command["seq"], command["kind"]) == (3, "spawn_pop")
+            assert state["result"]["winner"] == "A"
+            assert state["score"]["A"] == 1
+            assert duel.replays()
+        """),
+        ("test_match::test_p10_inactive_release_state_cannot_veto_probes_countdown_or_drift", r"""
+            assert engine_rig.wait("countdown", "error")["phase"] == "countdown"
+            assert match._first_age == match._last_age == {}
+            assert match._drift_open()
+            assert all(kinds(mod) == ["probe_spawn"] for mod in duel.mods.values())
+        """),
+        ("test_match::test_probe_sent_once_at_first_connection", r"""
+            assert (first, second) == (1, 2)
+            assert [record["side"] for record in commands] == ["B", "A"]
+            assert spawn_status(records, PROBE_TIMEOUT_S) == {"A": "ok", "B": "ok"}
+        """),
+        ("test_match::test_spawn_probe_failure_is_signalled", r"""
+            assert f"camp {side}" in state["error"]
+            assert "addZombiesInOutfit" in state["error"]
+            assert state["capabilities"]["spawn"][side] == "ko"
+            assert stopped_for_good(engine_rig)
+        """),
+    )),
+    ("test_match", """
+        test_drift_starts_at_the_release
+    """, (
+        ("test_match::test_p10_drift_baseline_opens_at_running", r"""
+            assert not match._drift_open()
+            assert match._first_age == match._last_age == {}
+            assert duel.reach(1)["clock"]["drift_s"] == 0
+            assert duel.reach(2)["clock"]["drift_s"] == 0.375
+        """),
+        ("test_match::test_restart_keeps_the_match_and_the_acquired_drift", r"""
+            assert duel.reach(41)["clock"]["drift_s"] == 18.75
+            assert state["clock"]["drift_s"] == 18.75
+            assert state["clock"]["drift_s"] == 65.625
+            assert duel.replays()
+        """),
+    )),
+    ("test_match", """
+        test_paused_ticker_reads_applies_and_acks
+    """, (
+        ("test_match::test_paused_ticker_reads_applies_and_acks", r"""
+            assert json.loads(server.acks[-1])["seq"] == 1
+            assert server.result(1) == {"seq": 1, "status": "refused", "reason": "no_player"}
+            assert server.lines("beat")[-1]["data"]["players"] == []
+            assert len(server.lines("cmd_result")) == 1
+        """),
+        ("test_match::test_caps_leave_at_server_start_with_pause_empty", r"""
+            assert runtime["managed_ini"]["PauseEmpty"] == "true"
+            assert caps["src"] == "A"
+            assert len(server.lines("caps")) == 1
+        """),
+    )),
+    ("test_match", """
+        test_hold_freezes_players_and_time_until_release
+        test_missing_freeze_api_refuses_the_hold
+        test_hold_shields_players_and_freezes_their_needs
+        test_missing_shield_api_refuses_the_hold
+        test_late_player_that_cannot_be_frozen_drops_the_hold
+        test_hold_stops_the_simulation_step_and_release_restores_it
+        test_hold_saved_by_a_crashed_server_resumes_at_normal_speed
+        test_missing_step_api_refuses_the_hold
+        test_missing_clock_api_refuses_the_hold
+        test_held_player_loses_no_health_and_released_player_does
+        test_missing_invulnerable_api_refuses_the_hold
+        test_player_that_cannot_move_again_keeps_its_protection
+        test_held_player_is_invisible_before_frozen_and_visible_after_release
+        test_missing_invisible_api_refuses_the_hold
+    """, (
+        ("test_match::test_p10_waiting_player_has_no_protection_or_time_controls", r"""
+            assert calls == []
+            assert time.multiplier == 1.5
+            assert time.time > 10
+            assert player.health == 90
+            assert server.lines("damage_taken")[-1]["data"]["player"] == "waiting"
+        """),
+        ("test_match::test_p14_waiting_preserves_admin_flags_and_does_not_restore_live_needs", r"""
+            assert (player.invulnerable, player.shielded, player.invisible) == (admin, admin, admin)
+            assert player.needs.values == {"HUNGER": 0.6, "THIRST": 0.7, "FATIGUE": 0.8, "ENDURANCE": 0.9}
+            assert time.time == 9 + seq * 0.5 and time.multiplier == 1.5
+            assert player.health == (100 if admin else 90)
+        """),
+        ("test_match::test_p10_server_executable_source_has_no_hold_operations", r"""
+            assert token not in executable, token
+            assert not re.search(r'\bhold\s*=|["\']hold["\']', executable)
+        """),
+    )),
+    ("test_match", """
+        test_godmode_admin_stays_invulnerable_after_the_release
+        test_already_invisible_admin_stays_invisible_after_the_release
+        test_release_with_nothing_held_is_applied
+    """, (
+        ("test_phase3_p9f21::test_p10_obsolete_world_commands_cannot_change_player_or_admin_flags", r"""
+            assert (player.invulnerable, player.invisible, player.blocked) == (invulnerable, invisible, blocked)
+            assert player.calls == []
+            assert json.loads(server.acks[-1])["seq"] == 2
+        """),
+        ("test_match::test_p14_waiting_preserves_admin_flags_and_does_not_restore_live_needs", r"""
+            assert (player.invulnerable, player.shielded, player.invisible) == (admin, admin, admin)
+            assert player.needs.values == {"HUNGER": 0.6, "THIRST": 0.7, "FATIGUE": 0.8, "ENDURANCE": 0.9}
+            assert time.time == 9 + seq * 0.5 and time.multiplier == 1.5
+            assert player.health == (100 if admin else 90)
+        """),
+    )),
+    ("test_match", """
+        test_player_joining_after_the_hold_is_held_at_the_next_tick
+        test_player_joining_during_the_hold_is_invisible_at_the_next_tick
+        test_late_player_missing_api_is_announced_once_with_its_call
+    """, (
+        ("test_phase3_p9f21::test_p10_late_and_returning_players_receive_no_setters_or_hold_reports", r"""
+            assert first.calls == returned.calls == []
+            assert server.lines("beat")[-1]["data"]["players"] == ["late"]
+            assert server.lines("hold_applied") == []
+        """),
+    )),
+    ("test_match", """
+        test_late_refusal_names_the_call_and_the_lobby_stops_claiming_a_hold
+    """, (
+        ("test_match::test_p10_live_reader_rejects_obsolete_hold_reports", r"""
+            assert duel.records("hold_applied") == duel.records("hold_leaked") == []
+            assert len(duel.records("bad_line")) == 2
+        """),
+        ("test_phase3_p9f21::test_lobby_renders_waiting_start_and_escaped_user_content", r"""
+            assert "&lt;élève &amp; &quot;ami&quot;&gt;" in html
+            assert "&lt;échec&gt;&amp;" in html and "<échec>" not in html
+            assert "Once a player connects, their world runs and can injure them before countdown." in html
+            assert claim not in html.lower()
+        """),
+    )),
+    ("test_match", """
+        test_countdown_never_ends_in_running_with_a_side_still_held
+    """, (
+        ("test_match::test_p12_countdown_boundary_reads_all_telemetry_before_running", r"""
+            assert "running" not in duel.phases()
+            assert [r["data"]["kind"] for r in entries[-2:]] == ["zombie_kill", "cmd_result"]
+            assert duel.state()["score"]["A"] == 1
+            assert duel.replays()
+        """),
+        ("test_match::test_p12_revalidates_prerequisites_before_each_transition", r"""
+            assert engine_rig.wait("error")["phase"] == "error"
+            assert "running" not in duel.phases()
+            assert "countdown" not in duel.phases()
+        """),
+    )),
+    ("test_phase3_p9f21", """
+        test_player_joining_during_the_hold_gets_the_four_calls_in_order_at_the_next_pass
+        test_state_already_set_is_not_set_again_but_a_lost_one_is
+        test_player_back_under_a_new_object_gets_the_whole_sequence_again
+        test_hold_applied_is_emitted_once_per_player_and_per_hold_with_the_exact_list
+        test_missing_call_is_named_once_and_the_report_carries_the_calls_made_before_it
+        test_first_call_missing_reports_an_empty_list
+    """, (
+        ("test_phase3_p9f21::test_p10_late_and_returning_players_receive_no_setters_or_hold_reports", r"""
+            assert first.calls == returned.calls == []
+            assert server.lines("beat")[-1]["data"]["players"] == ["late"]
+            assert server.lines("hold_applied") == []
+        """),
+        ("test_match::test_p10_server_executable_source_has_no_hold_operations", r"""
+            assert token not in executable, token
+            assert not re.search(r'\bhold\s*=|["\']hold["\']', executable)
+        """),
+    )),
+    ("test_phase3_p9f21", """
+        test_release_undoes_every_call_and_a_player_who_left_blocks_nothing
+        test_release_still_refuses_for_an_online_player_who_cannot_be_freed
+    """, (
+        ("test_phase3_p9f21::test_p10_obsolete_world_commands_cannot_change_player_or_admin_flags", r"""
+            assert (player.invulnerable, player.invisible, player.blocked) == (invulnerable, invisible, blocked)
+            assert player.calls == []
+            assert json.loads(server.acks[-1])["seq"] == 2
+        """),
+        ("test_match::test_p10_complete_match_without_hold_commands_or_results", r"""
+            assert state["capabilities"]["spawn"] == {"A": "ok", "B": "ok"}
+            assert (command["seq"], command["kind"]) == (3, "spawn_pop")
+            assert state["result"]["winner"] == "A"
+            assert state["score"]["A"] == 1
+            assert duel.replays()
+        """),
+    )),
+    ("test_phase3_p9f21", """
+        test_service_publishes_and_journals_the_players_held
+    """, (
+        ("test_match::test_p10_live_reader_rejects_obsolete_hold_reports", r"""
+            assert duel.records("hold_applied") == duel.records("hold_leaked") == []
+            assert len(duel.records("bad_line")) == 2
+        """),
+        ("test_phase3_p9f21::test_start_view_distinguishes_explicit_implicit_and_connected_sides", r"""
+            assert "A — élève: explicit readiness: not ready; approved implicit readiness: yes; connected: yes" in html
+            assert "B: explicit readiness: ready; approved implicit readiness: no; connected: no" in html
+            assert "Remaining: 37.25 s (service)" in html
+        """),
+    )),
+    ("test_phase3_p9f21", """
+        test_held_player_sentence_gives_the_count_and_the_first_missing_call
+        test_lobby_shows_the_sentence_of_each_held_player
+    """, (
+        ("test_phase3_p9f21::test_start_view_distinguishes_explicit_implicit_and_connected_sides", r"""
+            assert "A — élève: explicit readiness: not ready; approved implicit readiness: yes; connected: yes" in html
+            assert "B: explicit readiness: ready; approved implicit readiness: no; connected: no" in html
+            assert "Remaining: 37.25 s (service)" in html
+        """),
+        ("test_phase3_p9f21::test_lobby_renders_waiting_start_and_escaped_user_content", r"""
+            assert "&lt;élève &amp; &quot;ami&quot;&gt;" in html
+            assert "&lt;échec&gt;&amp;" in html and "<échec>" not in html
+            assert "Once a player connects, their world runs and can injure them before countdown." in html
+            assert claim not in html.lower()
+        """),
+    )),
+    ("test_phase3_p9f21", """
+        test_p9f23_held_players_notice_survives_a_windows_locale
+    """, (
+        ("test_phase3_p9f21::test_p9f23_waiting_start_notice_survives_a_windows_locale", r"""
+            monkeypatch.setattr(subprocess, "_text_encoding", lambda: "cp1252")
+            test_start_view_distinguishes_explicit_implicit_and_connected_sides()
+            test_lobby_renders_waiting_start_and_escaped_user_content()
+        """),
+    )),
+    ("test_phase3_p9f26", """
+        test_hold_calls_name_set_ignore_movement_and_never_set_block_movement
+        test_ignore_movement_is_read_back_and_its_failure_is_named
+        test_client_is_told_held_while_the_hold_lasts_and_free_at_release
+        test_release_keeps_protection_until_the_client_is_told_free
+        test_client_ignores_movement_on_hold_and_gives_it_back_on_release
+    """, (
+        ("test_phase3_p9f26::test_legacy_hold_messages_never_touch_movement_or_install_callbacks", r"""
+            assert pad.calls == [] and not pad.ignoring
+            assert client.hooks.get("OnPlayerUpdate").handlers == []
+        """),
+        ("test_phase3_p9f26::test_p10_waiting_and_moving_player_never_receives_a_hold_relay", r"""
+            assert player.calls == []
+            assert server.relayed == []
+            assert (who, module, command) == (player, "duelcore", "announce")
+            assert server.results() == [{"seq": 1, "status": "applied", "announce": True}]
+        """),
+    )),
+    ("test_phase3_p9f26", """
+        test_moved_tiles_is_measured_from_the_anchor_and_reported_when_it_leaks
+        test_moved_tiles_is_measured_from_the_exact_anchor_not_the_rounded_one
+        test_service_journals_hold_leaked_past_a_quarter_tile_and_shows_it_in_the_lobby
+        test_hold_leaked_waits_for_an_active_hold
+    """, (
+        ("test_phase3_p9f26::test_p10_waiting_and_moving_player_never_receives_a_hold_relay", r"""
+            assert player.calls == []
+            assert server.relayed == []
+            assert (who, module, command) == (player, "duelcore", "announce")
+            assert server.results() == [{"seq": 1, "status": "applied", "announce": True}]
+        """),
+        ("test_match::test_p10_live_reader_rejects_obsolete_hold_reports", r"""
+            assert duel.records("hold_applied") == duel.records("hold_leaked") == []
+            assert len(duel.records("bad_line")) == 2
+        """),
+    )),
+    ("test_phase3_p9f26", """
+        test_lobby_sentence_says_the_measured_move_only_when_it_is_not_zero
+        test_the_hold_call_list_is_defined_once_and_the_lobby_sentence_agrees
+    """, (
+        ("test_phase3_p9f26::test_lobby_readiness_uses_service_presence_independently_of_player_names", r"""
+            assert "A — harumate: explicit readiness: not ready; approved implicit readiness: no; connected: no" in html
+            assert "déplacement" not in html and "tenu :" not in html
+        """),
+        ("test_phase3_p9f26::test_obsolete_hold_formatters_and_shared_constant_are_removed", r"""
+            assert not hasattr(module, "held_player")
+            assert not hasattr(module, "HOLD_CALLS")
+            assert "function heldPlayersNotice" not in script
+        """),
+    )),
+    ("test_phase3_p9f26", """
+        test_client_lets_go_by_itself_after_thirty_seconds_without_news
+    """, (
+        ("test_phase3_p9f26::test_legacy_hold_has_no_stale_timer_or_delayed_release", r"""
+            assert client.player.calls == [] and not client.player.ignoring
+            assert client.hooks.get("OnPlayerUpdate").handlers == []
+        """),
+    )),
+    ("test_phase3_p9f26", """
+        test_client_without_the_movement_api_breaks_nothing
+    """, (
+        ("test_phase3_p9f26::test_client_without_movement_apis_still_announces_after_legacy_hold", r"""
+            assert screen.calls == []
+            assert screen.shown == [(screen.player, "Waiting for your opponent.", "[br/]", 200, 200, 200)]
+            assert screen.replies == [(screen.player, "duelcore", "announce_result", {"seq": 17, "shown": True})]
+        """),
+    )),
+    ("test_phase3_p9f22", """
+        test_announcement_seq_is_apart_from_the_command_seq
+    """, (
+        ("test_phase3_p9f22::test_announcement_seq_is_apart_from_the_command_seq", r"""
+            assert json.loads(server.acks[-1])["seq"] == 0
+            assert server.result(1)["status"] == "applied"
+            assert "announce" not in server.result(1)
+            assert [args["seq"] for args in announced] == [50, 51]
+            assert json.loads(server.acks[-1])["seq"] == 51
+        """),
+    )),
+    ("test_guest_launcher", """
+        test_p9f18_check_gives_back_the_launcher_of_before
+    """, (
+        ("test_guest_launcher::test_p9f18_check_gives_back_the_launcher_of_before", r"""
+            assert launcher_code(launcher) == hashlib.sha256(launcher).hexdigest()[:16]
+            assert context_of(launcher) == INVITATION
+            assert gate < script.index(b"$stage = $null")
+        """),
+        ("test_guest_launcher::test_p8_wrong_optional_code_precedes_installation_readiness_and_launch", r"""
+            assert done.returncode == 1
+            assert not service.ready and service.calls == [] and launches(args) == []
+            assert mod_fingerprint(mod) == before and stages_of(tmp_path) == []
+        """),
+    )),
+]
+
+
+def assert_retained_witnesses(tree, target, witnesses):
+    _, name = target.split("::")
+    matches = [node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef) and node.name == name]
+    assert len(matches) == 1, target
+    expected = ast.parse(inspect.cleandoc(witnesses)).body
+    assert expected, target
+    actual = {ast.dump(node) for node in ast.walk(matches[0])}
+    for statement in expected:
+        assert isinstance(statement, (ast.Assert, ast.Expr)), target
+        assert ast.dump(statement) in actual, f"{target}: missing retained check: {ast.unparse(statement)}"
+
+
+def test_p14_every_allowlisted_change_retains_its_assertion_witnesses():
+    root = Path(__file__).resolve().parent.parent
+    spec = (root / "docs/campaigns/phase4/spec.md").read_text(encoding="utf-8")
+    allowlist = set(re.findall(r"^- `(tests/[^`]+)`", spec.split("## Test failure allowlist", 1)[1], re.M))
+    mapped = {}
+    for module, old_names, replacements in PHASE4_REPLACEMENTS:
+        assert replacements
+        for name in old_names.split():
+            nodeid = f"tests/{module}.py::{name}"
+            assert nodeid not in mapped, nodeid
+            mapped[nodeid] = replacements
+    assert set(mapped) == allowlist
+    # AST includes Windows-only regressions even on Linux; collection alone does not.
+    for target, witnesses in {entry for targets in mapped.values() for entry in targets}:
+        module, _ = target.split("::")
+        tree = ast.parse((root / "tests" / f"{module}.py").read_text(encoding="utf-8"))
+        assert_retained_witnesses(tree, target, witnesses)
+
+
+@pytest.mark.parametrize("mutation", ["unrelated-test", "self-mapping-without-ack-check"])
+def test_p14_retained_witnesses_reject_missing_guarantees(mutation):
+    tree = ast.parse(Path(__file__).read_text(encoding="utf-8"))
+    old_name = ("test_drift_starts_at_the_release" if mutation == "unrelated-test"
+                else "test_paused_ticker_reads_applies_and_acks")
+    [(target, witnesses)] = [
+        replacements[0] for _, names, replacements in PHASE4_REPLACEMENTS
+        if old_name in names.split()
+    ]
+    if mutation == "unrelated-test":
+        # An existing drift test still cannot witness the pre-running baseline.
+        target = "test_match::test_restart_keeps_the_match_and_the_acquired_drift"
+    else:
+        # Keeping the name and the other assertions cannot hide a lost ack check.
+        function = next(node for node in tree.body
+                        if isinstance(node, ast.FunctionDef) and node.name == target.split("::")[1])
+        ack_check = ast.parse('assert json.loads(server.acks[-1])["seq"] == 1').body[0]
+        function.body = [node for node in function.body if ast.dump(node) != ast.dump(ack_check)]
+    with pytest.raises(AssertionError, match="missing retained check"):
+        assert_retained_witnesses(tree, target, witnesses)
+
+
+def test_p14_caller_inventory_is_migrated():
+    """Audit all test callers, including negative tests and forwarding wrappers."""
+    tests = Path(__file__).resolve().parent
+    missing_context, forwarded = [], []
+    functions = {}
+    for path in sorted(tests.glob("test_*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        functions[path.name] = {
+            node.name for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)
+        }
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom):
+                assert not {alias.name for alias in node.names} & {"held_player", "HOLD_CALLS"}, path
+        parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+        for call in (node for node in ast.walk(tree) if isinstance(node, ast.Call)):
+            function = parents.get(call)
+            while function is not None and not isinstance(function, ast.FunctionDef):
+                function = parents.get(function)
+            if function is None or not isinstance(call.func, ast.Name):
+                continue
+            assert call.func.id != "held_player", (path.name, function.name)
+            if call.func.id != "build_launcher":
+                continue
+            caller = (path.name, function.name)
+            if any(keyword.arg is None for keyword in call.keywords):
+                forwarded.append(caller)
+            elif not any(keyword.arg == "invitation" for keyword in call.keywords):
+                missing_context.append(caller)
+    assert missing_context == [("test_guest_launcher.py", "test_p7_context_is_required")]
+    assert forwarded == [("test_share.py", "unique_generation")]
+    spec = (tests.parent / "docs/campaigns/phase4/spec.md").read_text(encoding="utf-8")
+    replaced = {
+        f"tests/{module}.py::{name}"
+        for module, names, _ in PHASE4_REPLACEMENTS for name in names.split()
+    }
+    inventory = re.findall(r"^\| (tests/\S+\.py) \| (.*?) \|", spec, re.M)
+    assert inventory
+    for path, entry in inventory:
+        for name in re.findall(r"`([^`]+)`", entry.split(" → ", 1)[0]):
+            assert name in functions[Path(path).name] or f"{path}::{name}" in replaced, (path, name)

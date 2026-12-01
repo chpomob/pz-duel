@@ -313,6 +313,14 @@ def test_state_carries_the_build_of_the_binary(monkeypatch, tmp_path):
     assert state.to_dict()["build"] == STAMP
     assert state.to_dict()["start"]["go"] is None
     assert state.to_dict()["start"]["explicit_ready"] == {"A": False, "B": False}
+    from test_phase4 import initial_start
+
+    assert state.to_dict()["start"] == initial_start()
+    public = state.to_dict()
+    public["start"]["explicit_ready"]["A"] = True
+    public["build"]["id"] = "changed by caller"
+    assert state.to_dict()["start"] == initial_start()
+    assert state.to_dict()["build"] == STAMP
 
 
 def test_api_state_publishes_build(runtime):

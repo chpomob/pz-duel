@@ -573,6 +573,20 @@ def test_server_fixture_keeps_match_state_construction(tmp_path, runtime):
     ]
 
 
+def test_server_status_does_not_register_readiness_or_share_start_defaults(tmp_path, runtime):
+    harness = Harness(tmp_path, runtime)
+    other = MatchState()
+    for side in ("A", "B"):
+        apply_status(harness.state, side, "up", "server ready")
+    assert harness.state.servers == {"A": "up", "B": "up"}
+    assert harness.state.to_dict()["start"] == initial_start()
+    public = harness.state.to_dict()
+    public["start"]["explicit_ready"]["A"] = True
+    public["start"]["timeout_missing"].append("B")
+    public["start"]["degraded_causes"].append({"cause": "legacy_bypass", "side": "A"})
+    assert harness.state.to_dict()["start"] == other.to_dict()["start"] == initial_start()
+
+
 class Harness:
     """Fabrique des `ServerProcess` sur des doubles, un dossier d'installation par camp."""
 

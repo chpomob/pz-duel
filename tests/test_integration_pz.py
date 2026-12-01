@@ -15,6 +15,7 @@ import subprocess
 import sys
 import threading
 import time
+import xml.etree.ElementTree as ET
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -22,7 +23,7 @@ from typing import Any
 import pytest
 
 from service.engine import FIRST_BOOT, MatchSecrets, RealMatch, load_presets
-from service.journal import read_journal
+from service.journal import JOURNAL_NAME, read_journal
 from service.preflight import (
     ABSENT,
     ENV_VAR,
@@ -46,6 +47,7 @@ from service.rules import load_effects, load_runtime
 from service.servers import INI_MODE, STOP_RCON, ServerProcess, gen_secret, server_name
 from service.state import MatchState
 from service.transport import CommandChannel, OutReader
+from test_phase4 import initial_start
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -130,7 +132,31 @@ def match_secrets() -> MatchSecrets:
 
 
 @pytest.fixture
-def real_match(pz_dir, tmp_path, match_secrets) -> Iterator[RealMatch]:
+def match_state() -> MatchState:
+    return MatchState()
+
+
+@pytest.mark.pz_integration
+def test_real_game_preparation_does_not_grant_readiness_or_launch_authority(real_match, match_state):
+    real_match.prepare()
+    [record] = read_journal(real_match.match_dir / JOURNAL_NAME).records
+    assert record["type"] == "match_start"
+    assert record["data"]["match_id"] == real_match.match_id
+    assert real_match.players == {"A": None, "B": None}
+    assert all(not server.running for server in real_match.pair.servers.values())
+    assert game_server_pids() == []
+    assert match_state.to_dict()["start"] == initial_start()
+    assert match_state.to_dict()["players"] == {"A": None, "B": None}
+    assert match_state.to_dict()["servers"] == {"A": "down", "B": "down"}
+    assert match_state.config == {}
+    published = match_state.to_dict()["start"]
+    published["connected"]["A"] = True
+    published["explicit_ready"]["B"] = True
+    assert match_state.to_dict()["start"] == initial_start()
+
+
+@pytest.fixture
+def real_match(pz_dir, tmp_path, match_secrets, match_state) -> Iterator[RealMatch]:
     """Un `RealMatch` sur le vrai `~/Zomboid`, préflight passé, serveurs non démarrés.
 
     Il tourne comme dans le moteur : mêmes secrets tirés, même `prepare`, même arrêt.
@@ -143,7 +169,7 @@ def real_match(pz_dir, tmp_path, match_secrets) -> Iterator[RealMatch]:
     assert preflight.ok, preflight.detail
     assert not game_server_pids()
 
-    state = MatchState()
+    state = match_state
     match = RealMatch(
         {
             "password": PLAYER_PASSWORD,
@@ -236,6 +262,40 @@ def test_detection_reports_absent(tmp_path):
         assert "PZ absent" in child.stdout
         assert "skipped" in child.stdout
         assert " passed" not in child.stdout
+
+
+def test_real_game_tests_collect_but_require_explicit_opt_in(tmp_path):
+    """Default collection must skip every real-game test before any fixture runs."""
+    names = [
+        name for name, value in globals().items()
+        if name.startswith("test_") and any(
+            mark.name == "pz_integration" for mark in getattr(value, "pytestmark", [])
+        )
+    ]
+    assert names
+    command = [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider",
+               "tests/test_integration_pz.py"]
+    # Full pytest startup is not bounded by the in-process wait budget, as in
+    # test_detection_reports_absent above.
+    collected = subprocess.run(
+        [*command, "--collect-only", "-m", "pz_integration"], cwd=ROOT,
+        capture_output=True, text=True,
+    )
+    assert collected.returncode == 0, collected.stdout + collected.stderr
+    for name in names:
+        assert f"::{name}" in collected.stdout
+    report = tmp_path / "default-integration.xml"
+    skipped = subprocess.run(
+        [*command, "-k", " or ".join(names), f"--junitxml={report}"], cwd=ROOT,
+        capture_output=True, text=True,
+    )
+    assert skipped.returncode == 0, skipped.stdout + skipped.stderr
+    cases = ET.parse(report).findall(".//testcase")
+    assert {case.attrib["name"] for case in cases} == set(names)
+    for case in cases:
+        outcome = case.find("skipped")
+        assert outcome is not None
+        assert "lancer avec -m pz_integration" in outcome.attrib["message"]
 
 
 @pytest.mark.pz_integration
