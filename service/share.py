@@ -289,6 +289,11 @@ class ShareServer:
         self._thread = threading.Thread(target=serve, name="duel-share", daemon=True)
         self._thread.start()
 
+    @property
+    def available(self) -> bool:
+        """Le socket est lié et l'invitation n'a pas été révoquée."""
+        return not self._httpd.closed.is_set() and self._httpd.socket.fileno() != -1
+
     def revoke(self) -> None:
         """Révocation immédiate, sans attendre les fils ni prendre le verrou du moteur."""
         self._httpd.closed.set()

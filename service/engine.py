@@ -2304,6 +2304,7 @@ class Engine:
     def snapshot(self) -> dict:
         with self.lock:
             self._reconcile_start()
+            self._refresh_share_invite()
             state = self.state.to_dict()
             # L'invitation survit au lobby, pas l'annonce (AC60).
             if state["phase"] != "lobby":
@@ -3728,6 +3729,7 @@ class Engine:
         with self.lock:
             if not self.real or self.state.phase != "lobby":
                 raise LauncherRefused(INVITE_CLOSED)
+            self._refresh_share_invite()
             if self._launcher is None:
                 raise LauncherRefused(self._launcher_refusal)
             return self._launcher
@@ -3742,6 +3744,7 @@ class Engine:
                 raise LauncherRefused(INVITE_CLOSED)
             if side != HOST_SIDE or not self._referee():
                 raise LauncherRefused(SIDE_A_UNAVAILABLE)
+            self._refresh_share_invite()
             if self._launcher_a is None:
                 raise LauncherRefused(self._launcher_refusal_a)
             return self._launcher_a
@@ -3815,6 +3818,26 @@ class Engine:
             if listener is not None:
                 listener.close()
 
+    def _share_available(self, side: str) -> bool:
+        share = self._share_a if side == HOST_SIDE else self._share
+        return share is not None and share.available
+
+    def _refresh_share_invite(self) -> None:
+        """Sous `self.lock`, projette la disponibilité actuelle avec ses liens et lanceurs.
+
+        Une ouverture tardive ou une révocation ne doit pas attendre une nouvelle adresse
+        ou une passe du moteur pour apparaître dans `/api/state` et dans le lanceur local.
+        Le mod déjà lu est réutilisé : aucun accès disque sous le verrou.
+        """
+        if not self.real or self.state.phase != "lobby" or not self.state.invite:
+            return
+        sides = SIDES if self._referee() else (GUEST_SIDE,)
+        for side in sides:
+            invite = self.state.invite.get(HOST_SIDE, {}) if side == HOST_SIDE else self.state.invite
+            if invite.get("share_available", False) != self._share_available(side):
+                self.state.invite = self._build_invite(self._invite_mod)
+                return
+
     def _build_invite(self, mod: tuple[str, ...] | LauncherRefused | None) -> dict:
         """Rend l'invitation et génère son `.bat`, une fois : le code porte sur les octets servis.
 
@@ -3880,7 +3903,7 @@ class Engine:
         config = self.state.config
         port_side = side if self.real else HOST_SIDE
         password = config["host_password"] if side == HOST_SIDE else config["password"]
-        share = self._share_a if side == HOST_SIDE else self._share
+        available = self._share_available(side)
         token = self._share_token_a if side == HOST_SIDE else self._share_token
         invite = {
             "ip": self._detected_ip,
@@ -3890,7 +3913,7 @@ class Engine:
             "address": None,
             "link": None,
             "qr_text": None,
-            "share_available": share is not None,
+            "share_available": available,
             "needs_address": False,
             "scope": SCOPE_MOCK,
             "scope_text": SCOPE_MOCK_TEXT,
@@ -3902,7 +3925,7 @@ class Engine:
         else:
             self._invite_built_externals = self._invite_externals(side)
         invite[REMATCH_NOTE] = REMATCH_NOTE_TEXT
-        if share is None:
+        if not available:
             invite[SHARE_TEXT] = SHARE_UNAVAILABLE_TEXT.format(port=self._share_port(side))
         detected = self._detected_ip if is_usable_address(self._detected_ip) else None
         address = self._entered_address or detected
@@ -3944,7 +3967,7 @@ class Engine:
             # Le mot de passe saisi ne peut pas voyager dans un `.bat` (D-H).
             invite["launcher_refused"] = PASSWORD_REFUSED
             return invite
-        if share is None:
+        if not available:
             return invite  # un lien mort ne s'affiche pas
         link = f"http://{address}:{share_port}/{token}/{LAUNCHER_NAME}"
         invite["link"] = invite["qr_text"] = link

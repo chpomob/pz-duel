@@ -1317,9 +1317,9 @@ def test_p5_cancel_keeps_invite_tokens_until_share_cleanup(coordinator, monkeypa
     engine._detected_ip = "192.168.1.2"
     sides = ("B", "A") if engine._referee() else ("B",)
     closed = []
-    engine._share = SimpleNamespace(close=lambda: closed.append("B"))
+    engine._share = SimpleNamespace(available=True, close=lambda: closed.append("B"))
     if engine._referee():
-        engine._share_a = SimpleNamespace(close=lambda: closed.append("A"))
+        engine._share_a = SimpleNamespace(available=True, close=lambda: closed.append("A"))
     monkeypatch.setattr(engine, "_read_mod", lambda: ())
     assert engine.set_invite_address("duel.example")[0]
     monkeypatch.setattr(engine._match, "shutdown", lambda: True)

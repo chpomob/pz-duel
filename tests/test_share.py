@@ -14,6 +14,7 @@ import socket
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from urllib.parse import urlsplit
 
 import pytest
@@ -107,8 +108,20 @@ OTHER_METHODS = ("POST", "PUT", "DELETE", "HEAD", "OPTIONS", "PATCH", "TRACE", "
 
 @pytest.fixture(autouse=True)
 def free_share_port(runtime):
-    """Le port livré dépendrait de la machine, et un écouteur resté lié de l'ordre des tests."""
-    runtime["share_port"] = free_port(socket.SOCK_STREAM)
+    """Réserve le couple arbitre : un port B libre ne garantit pas que B + 1 l'est."""
+    for _ in range(100):
+        with socket.socket() as port_b, socket.socket() as port_a:
+            port_b.bind(("", 0))
+            port = port_b.getsockname()[1]
+            if port == 65535:
+                continue
+            try:
+                port_a.bind(("", port + 1))
+            except OSError:
+                continue
+            runtime["share_port"] = port
+            return
+    pytest.fail("aucun couple de ports de partage disponible")
 
 
 def detect(monkeypatch, address: str) -> list[str]:
@@ -301,7 +314,9 @@ def test_ac57_entered_address_names_the_shipped_ports(tmp_path, runtime, monkeyp
     """Sans le banc : il tire des ports libres, et lier ceux livrés dépendrait de la machine."""
     detect(monkeypatch, LAN_ADDRESS)
     # Ce moteur n'a ni match ni fin : un vrai écouteur survivrait au test.
-    monkeypatch.setattr(engine_module, "ShareServer", lambda *args, **kwargs: object())
+    monkeypatch.setattr(
+        engine_module, "ShareServer", lambda *args, **kwargs: SimpleNamespace(available=True)
+    )
     engine = Engine("real", runtime=runtime, matches_dir=tmp_path)
     engine.state.config = {"password": PLAYER_PASSWORD, "code": "ABCDE"}
     engine.state.phase = "lobby"
@@ -1771,9 +1786,10 @@ def test_p7_failed_referee_listener_only_refuses_its_own_launcher(
 
     monkeypatch.setattr(engine_module, "ShareServer", open_share)
     engine = engine_rig.build()
-    state = start_lobby(engine_rig, mode="referee", launcher_check=check)
+    start_lobby(engine_rig, mode="referee", launcher_check=check)
     local_port = api_port(engine)
     for side in ("A", "B"):
+        state = json.loads(request(local_port, "GET", "/api/state")[2])
         invite = state["invite"]["A"] if side == "A" else state["invite"]
         status, _, body = request(local_port, "GET", LAUNCHER_ROUTE + f"?side={side}")
         if side == blocked_side:
@@ -1792,6 +1808,99 @@ def test_p7_failed_referee_listener_only_refuses_its_own_launcher(
             assert launcher_context(body)["side"] == side
             if check:
                 assert invite["launcher_code"] == launcher_code(body)
+
+
+@pytest.mark.parametrize("iteration", range(24))
+def test_p21_referee_lobby_publishes_actual_listener_availability(
+    engine_rig, monkeypatch, api_port, iteration
+):
+    """24 vrais démarrages, deux modes de code et chaque panne de côté, sans attendre le partage."""
+    detect(monkeypatch, LAN_ADDRESS)
+    blocked_side = (None, "A", "B")[iteration % 3]
+    check = bool(iteration % 2)
+    share_server = engine_module.ShareServer
+
+    def open_share(*args, **kwargs):
+        if kwargs["side"] == blocked_side:
+            raise OSError("port already in use")
+        return share_server(*args, **kwargs)
+
+    monkeypatch.setattr(engine_module, "ShareServer", open_share)
+    engine = engine_rig.build()
+    first = start_lobby(engine_rig, mode="referee", launcher_check=check)
+    local_port = api_port(engine)
+    current = json.loads(request(local_port, "GET", "/api/state")[2])
+    for side in ("A", "B"):
+        invite = current["invite"]["A"] if side == "A" else current["invite"]
+        initial = first["invite"]["A"] if side == "A" else first["invite"]
+        available = side != blocked_side
+        assert initial["share_available"] is available
+        assert invite["share_available"] is available
+        assert is_closed(engine._share_port(side)) is not available
+        status, _, body = request(local_port, "GET", LAUNCHER_ROUTE + f"?side={side}")
+        if available:
+            assert status == 200
+            assert body == served_by_the_link(invite) == engine.side_launcher(side)
+            assert launcher_context(body)["side"] == side
+            assert ("launcher_code" in invite) is check
+            if check:
+                assert invite["launcher_code"] == launcher_code(body)
+        else:
+            assert status == 409
+            assert invite["link"] is None and invite["qr_text"] is None
+            assert "launcher_code" not in invite
+            assert invite["launcher_refused"] in json.loads(body)["error"]
+            with pytest.raises(LauncherRefused):
+                engine.side_launcher(side)
+
+
+@pytest.mark.parametrize("read", ["snapshot", "api", "launcher"])
+def test_p21_late_binding_and_revocation_are_visible_on_the_first_read(
+    start_share, monkeypatch, api_port, read
+):
+    engine, _, _ = start_share
+    monkeypatch.setattr(engine, "_read_mod", lambda: ())
+    assert engine.set_invite_address(LAN_ADDRESS)[0]
+    engine._close_share()
+    before = engine.snapshot()["invite"]
+    assert not before["share_available"] and not before["A"]["share_available"]
+    engine._share_token, engine._share_token_a = STUB_TOKEN, "f" * 32
+    with engine.lock:
+        engine._open_share()
+    assert engine._share is not None and engine._share_a is not None
+    local_port = api_port(engine)
+
+    def current():
+        if read == "api":
+            return json.loads(request(local_port, "GET", "/api/state")[2])["invite"]
+        if read == "launcher":
+            for side in ("A", "B"):
+                engine.side_launcher(side)
+            return engine.state.invite
+        return engine.snapshot()["invite"]
+
+    # No pump pass, sleep or retry between binding and the first read.
+    invite = current()
+    for side in ("A", "B"):
+        card = invite["A"] if side == "A" else invite
+        assert card["share_available"] is True
+        assert served_by_the_link(card) == engine.side_launcher(side)
+    assert before["share_available"] is False  # Earlier snapshots remain historical values.
+
+    engine._share_a.revoke()
+    if read == "launcher":
+        with pytest.raises(LauncherRefused):
+            engine.side_launcher("A")
+        invite = engine.state.invite
+    else:
+        invite = current()
+    assert invite["A"]["share_available"] is False
+    assert invite["A"]["link"] is None and invite["A"]["qr_text"] is None
+    assert "launcher_code" not in invite["A"]
+    assert invite["share_available"] is True
+    status, _, _ = request(local_port, "GET", LAUNCHER_ROUTE + "?side=A")
+    assert status == 409
+    assert served_by_the_link(invite) == engine.side_launcher("B")
 
 
 @pytest.fixture

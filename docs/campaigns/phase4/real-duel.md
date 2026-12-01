@@ -135,14 +135,13 @@ provenance to prove when those cases were added. Its 4458 count is not evidence 
 From the repository root, with the test environment activated, run:
 
 ```sh
-python -m doctest docs/campaigns/phase4/real-duel.md
+python -m pytest -q tests/test_phase4_archive.py
 python -m pytest -q -p no:cacheprovider
 ```
 
-`pytest.ini` includes this report in default collection and enables its Markdown doctests.
-The default pytest command therefore runs both the AC17 contract and the P19 audit locally
-and in all six existing CI test jobs. The standalone doctest command remains useful for a
-focused check.
+Since P21, `pytest.ini` collects only `tests`. The AC17 contract and archive integrity checks
+are Python tests in `tests/test_phase4_archive.py`; report examples and historical caller
+enumerations no longer decide the default CI result. Run that module for a focused check.
 
 ## P17 validation record — AC15/AC16
 
@@ -311,99 +310,11 @@ claim. P19 and overall phase-4 delivery remain incomplete.
 
 <!-- AC17-AUDIT -->
 
-The following doctests are retained here because P16 permits only documentation files to change.
-When P18 records actual attempts, update the final two template assertions against the real evidence.
+P16 originally kept its checks here under its documentation-only scope. P21 moves them to
+`tests/test_phase4_archive.py`. When P18 records actual attempts, update the evidence assertions
+in that module against the real observations.
 
-```pycon
-AC17 documentation contract (run from repository root).
-
->>> import hashlib, json, re
->>> from pathlib import Path
->>> root = Path.cwd()
->>> paths = ('README.md', 'README.fr.md', 'docs/design/en/02-two-server-architecture.md', 'docs/design/fr/02-archi-deux-serveurs.md')
->>> docs = {p: ' '.join((root / p).read_text(encoding='utf-8').split()) for p in paths}
->>> runtime = json.loads((root / 'service/runtime.json').read_text(encoding='utf-8'))
->>> sources = {p: (root / p).read_text(encoding='utf-8') for p in ('service/engine.py', 'service/guest_launcher.py', 'service/share.py', 'ui/app.js')}
-
-UI/API and both launcher variants must agree with the documented flow (R1–R3, R6).
-
->>> shared = ('Ready', 'Waiting for opponent readiness', 'Starting the game', 'Continue in degraded mode', 'Cancel start', 'no_local_player', 'POST /api/action', '`ready`', '`open_game`', '`continue_start`', '`cancel`', 'POST /<token>/ready', 'GET /<token>/start', '/api/state', 'PauseEmpty=true', '+connect', 'SHA-256', 'phase-4', 'legacy')
->>> for path, doc in docs.items():
-...     for text in shared:
-...         assert text in doc, (path, text)
->>> for label in ('Ready', 'Waiting for opponent readiness', 'Starting the game', 'Continue in degraded mode', 'Cancel start'):
-...     assert label in sources['ui/app.js'], label
->>> for action in ('ready', 'open_game', 'continue_start', 'cancel'):
-...     assert f'"{action}"' in sources['service/engine.py'], action
->>> assert 'function Wait-Go' in sources['service/guest_launcher.py'] and 'POWERSHELL_DIRECT' in sources['service/guest_launcher.py']
-
-Each language must cover the same connection gate, latches, recovery and renewal cases (R1–R6, R8).
-The phrases below are checked in each README and its architecture counterpart.
-
->>> cases = (
-...     ('both players are currently observed connected', 'deux joueurs sont actuellement observés connectés'),
-...     ('before entering running', 'avant de passer en running'),
-...     ('with and without code verification', 'avec et sans vérification du code'),
-...     ('late readiness', 'préparation tardive'),
-...     ('original readiness deadline', 'échéance initiale de préparation'),
-...     ('another host decision', 'nouvelle décision de l’hôte'),
-...     ('same current-lobby file', 'même fichier du lobby courant'),
-...     ('network failure', 'erreur réseau'),
-...     ('does not recall', 'ne rappelle pas'),
-...     ('retained game credentials', 'identifiants de jeu conservés'),
-...     ('new file and optional code', 'nouveau fichier et le code optionnel'),
-...     ('no injury protection', 'aucune protection contre les blessures'),
-...     ('signal is recorded but never clears the latch or starts the game automatically', 'sans lever le verrou ni lancer automatiquement le jeu'),
-...     ('stays degraded even if everyone became ready late', 'reste dégradé même si tout le monde est devenu prêt entre-temps'),
-...     ('from that decision and restores access to the **same go**', 'depuis cette décision et redonne accès au **même go**'),
-...     ('never issues another go or repeats a service-managed client launch', "n'émet jamais un autre go et ne répète aucun lancement de client géré par le service"),
-...     ('implicitly ready only while connected', 'implicitement prêt que pendant sa connexion'),
-...     ('even with two explicit readiness signals', 'même avec deux préparations explicites'),
-...     ('any pending bypass still needs its own approval', 'tout contournement en attente exige encore son approbation propre'),
-...     ('without a new go or renewed arrival interval', "sans nouveau go ni renouvellement de l'intervalle d'arrivée"),
-...     ('cannot make loading times identical', 'sans rendre leurs temps de chargement identiques'),
-...     ('Opening a launcher later does not start a new readiness budget', 'Ouvrir le lanceur plus tard ne redonne pas un délai de préparation entier'),
-...     ('Old phase-4 files refuse the ended lobby', 'Les anciens fichiers phase-4 refusent le lobby terminé'),
-...     ('Only legacy files/manual joins can reuse', 'Seuls les fichiers legacy ou les connexions manuelles réutilisent'),
-... )
->>> for path, doc in docs.items():
-...     lang = int(path == 'README.fr.md' or '/fr/' in path)
-...     for pair in cases:
-...         assert pair[lang] in doc, (path, pair[lang])
-
-Default durations are read from runtime, including countdown; the same timeout bounds both waits.
-
->>> assert {key: runtime[key] for key in ('go_timeout_s', 'go_poll_s', 'go_request_timeout_s', 'countdown_s')} == {'go_timeout_s': 120, 'go_poll_s': 1, 'go_request_timeout_s': 5, 'countdown_s': 3}
->>> for path, doc in docs.items():
-...     for key in ('go_timeout_s', 'go_poll_s', 'go_request_timeout_s', 'countdown_s'):
-...         assert f'`{key}` = `{runtime[key]} s`' in doc, (path, key)
->>> assert runtime['managed_ini']['PauseEmpty'] == 'true'
-
-Reject superseded presence-driven UI, connected-player protection and unrestricted file reuse claims.
-
->>> stale = (r'Waiting for your opponent…', r'Open the game`', r'Starting the duel…', r'PauseEmpty=false', r'guest can simply run the same', r'invité peut simplement relancer le même', r'Typing the previous password.*keeps the old', r"Saisir l[’']ancien mot de passe.*garde l[’']ancien", r'(?:connected players?|first arrivals?) (?:is|are|remains?) (?:frozen|invisible|invulnerable|protected)', r'joueurs? connectés? (?:est|sont|restent?) (?:figés?|invisibles?|invulnérables?|protégés?)')
->>> for path, doc in docs.items():
-...     for pattern in stale:
-...         assert not re.search(pattern, doc.replace('**', ''), re.I), (path, pattern)
-
-Accepted evidence and the specification retain their exact bytes and identity. The current plan
-has a full-file hash; P19 also verifies the unchanged approved prefix and retained step ids.
-
->>> campaign = root / 'docs/campaigns/phase4'
->>> hashes = {'BRIEF.md': '260c0a4902e1e77020d95bbebe8e444cfb497a97d7f21efb82bbe3c8157aa15f', 'findings.json': '73eb152ccd5741a97e2dfc4bbf2f3fd59d84f9e66bdfaf2a971bfe34498a099d', 'spec.md': 'b092d4cabe7240acdb4fd619553e51a3dc9d71c45b3bfcba7b811297e1ea0647', 'plan.md': '4e4fca414a51a4c8e9f8821249e7a551621170051ff72a8a3c57ee2663fd1400'}
->>> for name, digest in hashes.items():
-...     assert hashlib.sha256((campaign / name).read_bytes()).hexdigest() == digest, name
->>> spec, plan = ((campaign / name).read_text(encoding='utf-8') for name in ('spec.md', 'plan.md'))
->>> assert 'name: "phase4-out-of-world-start"' in spec and 'spec: "phase4-out-of-world-start"' in plan
->>> assert 'version: "1.0"' in spec and 'version: "1.0"' in plan
->>> assert re.findall(r'^### P(\d+):', plan, re.M) == [str(n) for n in range(1, 20)]
->>> assert re.findall(r'^- R(\d+):', spec, re.M) == [str(n) for n in range(1, 9)]
->>> assert re.findall(r'^- AC(\d+) \(R\d+\):', spec, re.M) == [str(n) for n in range(1, 19)]
->>> report = (campaign / 'real-duel.md').read_text(encoding='utf-8').split('<!-- AC17-AUDIT -->', 1)[0] if (campaign / 'real-duel.md').exists() else ''
->>> assert 'AC18: INCOMPLETE' in report and 'Actual attempts executed: 0 / 3' in report
->>> assert all(label in report for label in ('R8', 'AC17', 'P16', 'P18', 'Attempt 1', 'Attempt 2', 'Attempt 3', 'health/damage', 'operator review', 'No verification-only sandbox/balance or protection changes'))
-
-```
+[Automated contract and archive checks](../../../tests/test_phase4_archive.py) run as Python tests.
 
 ## P19 combined-branch review and delivery gate
 
@@ -750,59 +661,7 @@ current plan**; an additional check preserves its approved prefix.
 }
 -->
 
-```pycon
->>> import ast, hashlib, json, re, subprocess
->>> from pathlib import Path
->>> root = Path.cwd()
->>> report = (root / 'docs/campaigns/phase4/real-duel.md').read_text(encoding='utf-8')
->>> audit = json.loads(report.split('<!-- P19-GATE\n', 1)[1].split('\n-->', 1)[0])
->>> plan = (root / 'docs/campaigns/phase4/plan.md').read_text(encoding='utf-8')
->>> assert audit['status'] == 'blocked' and 'P19: BLOCKED' in plan
->>> changed = set(subprocess.check_output(['git', 'diff', '--name-only', audit['base'], '--'], encoding='utf-8').splitlines())
->>> assert changed == set(audit['reviewed_paths']) and len(changed) == 56
->>> def tree_digest(*folders):
-...     paths = sorted(subprocess.check_output(['git', 'ls-files', '--', *folders], encoding='utf-8').splitlines())
-...     return hashlib.sha256(b''.join(p.encode() + b'\0' + (root / p).read_bytes() + b'\0' for p in paths)).hexdigest()
->>> assert tree_digest('service', 'ui', 'mods') == audit['production_sha256']
->>> assert tree_digest('tests') == audit['tests_sha256']
->>> assert {'P17', 'P18', 'P19-RUNNER', 'P19-ALLOWLIST'} <= set(audit['blockers'])
->>> assert 'AC18: INCOMPLETE' in report and 'Actual attempts executed: 0 / 3' in report
->>> assert not any(x in changed for x in subprocess.check_output(['git', 'ls-files', '.github', 'packaging', 'service/presets', 'service/effects.json'], encoding='utf-8').splitlines())
->>> def test_names(source):
-...     return {node.name for node in ast.walk(ast.parse(source)) if isinstance(node, ast.FunctionDef) and node.name.startswith('test_')}
->>> spec = (root / 'docs/campaigns/phase4/spec.md').read_text(encoding='utf-8')
->>> allowed = set(re.findall(r'^- `(tests/[^`]+)`', spec.split('## Test failure allowlist', 1)[1], re.M))
->>> missing = set()
->>> for path in sorted(changed):
-...     if path.startswith('tests/') and path.endswith('.py'):
-...         old = subprocess.run(['git', 'show', audit['base'] + ':' + path], capture_output=True, encoding='utf-8')
-...         if old.returncode == 0:
-...             missing.update(path + '::' + name for name in test_names(old.stdout) - test_names((root / path).read_text(encoding='utf-8')))
->>> assert missing - allowed == set(audit['non_allowlisted_renames'])
->>> callers = []
->>> for folder in ('service', 'tests'):
-...     for path in sorted((root / folder).rglob('*.py')):
-...         tree = ast.parse(path.read_text(encoding='utf-8'))
-...         for fn in (n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)):
-...             for call in (n for n in ast.walk(fn) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == 'build_launcher'):
-...                 if not any(k.arg in ('invitation', None) for k in call.keywords):
-...                     callers.append((str(path.relative_to(root)), fn.name))
->>> assert callers == [('tests/test_guest_launcher.py', 'test_p7_context_is_required')]
-
-Each explicit traceability selector must name a real regression, including Windows-only definitions.
-
->>> trace = report.split('### Requirement, acceptance and findings traceability', 1)[1].split('### Final caller enumeration', 1)[0]
->>> witnesses = re.findall(r'`(test_\w+\.py)::(test_\w+)`', trace)
->>> assert len(witnesses) >= 18
->>> for module, name in witnesses:
-...     assert name in test_names((root / 'tests' / module).read_text(encoding='utf-8')), (module, name)
-
->>> approved_plan = (root / 'docs/campaigns/phase4/plan.md').read_bytes().split(b'\n<!-- P19-STATUS -->', 1)[0]
->>> assert hashlib.sha256(approved_plan).hexdigest() == '5bd0de431d3bf63d19664502324669ec237d72ae48b6951a7b990a324c9c9205'
-
->>> assert hashlib.sha256(report.split('<!-- P19-BASELINE-LOG -->\n```text\n', 1)[1].split('```', 1)[0].encode('utf-8')).hexdigest() == '66f5b1df6319d2fb81bca796ec0c277487020862e8d03c57d598ee71aefdc1fa'
-
-```
+[Automated contract and archive checks](../../../tests/test_phase4_archive.py) run as Python tests.
 
 ### P19 baseline pytest transcript
 
@@ -876,3 +735,106 @@ was recorded separately by the invoking process. This transcript does not includ
 ....                                                                     [100%]
 4462 passed, 6 skipped in 847.96s (0:14:07)
 ```
+
+
+## P21 — Default CI and current share availability
+
+P21 removes Markdown doctest collection. All AC17 documentation assertions, the exact
+brief/findings/spec/plan hashes, the approved plan prefix and baseline transcript hash,
+reviewed production/test tree integrity, scope and traceability checks move to
+`tests/test_phase4_archive.py`. Digest paths use POSIX spelling on Linux and Windows.
+The report's caller list remains historical evidence and imposes no caller-count constraint.
+The P19/P20 manifest above remains historical; the P21 manifest below pins this revision.
+
+Share availability is read from the bound, unrevoked listener. State and local launcher
+reads refresh the invitation, links, refusal and optional code together when availability
+changes, reusing the cached mod. A late bind and a revocation are checked on their first
+read, without a pump pass, sleep or retry. P7 reads `/api/state` at assertion time and retains
+409/`LauncherRefused`, the other side's download and exact local/shared byte equality.
+Twenty-four referee lobby starts cover both code modes, no blocked side and either blocked
+side, comparing the initial publication and current API state with actual TCP/HTTP service.
+The test port allocator checks both adjacent referee ports; checking B alone never reserved A.
+
+Validation pending. **P21 INCOMPLETE until a green eight-job CI run is recorded here.**
+The phase-4 real-duel gate remains incomplete, 0 / 3; P21 supplies no actual-game evidence.
+
+<!-- P21-GATE
+{
+  "status": "blocked",
+  "base": "7b0386bb9c969bcd054a09c5bd2921735dd17123",
+  "reviewed_head": "7c3310de5c4e68a10545d66af4be4b10cfca4c67",
+  "production_sha256": "954e42006f3a4659f75df6ccb8b2d24bd932afb3b08068fd07a2cf8789aeba8e",
+  "tests_sha256": "2c1f2adb690dc1a1d28115ecbf630dee22303f0f705a2dce1c6a770cc0435115",
+  "blockers": [
+    "P17",
+    "P18",
+    "P19-RUNNER",
+    "P19-ALLOWLIST"
+  ],
+  "non_allowlisted_renames": [
+    "tests/test_announce.py::test_first_player_in_is_told_why_nothing_moves",
+    "tests/test_modes.py::test_open_game_waits_for_the_guest",
+    "tests/test_modes.py::test_open_game_waits_for_the_guest_in_mock_too",
+    "tests/test_setup_flow.py::test_ac29_actions_keep_their_five_names"
+  ],
+  "reviewed_paths": [
+    ".gitignore",
+    "README.fr.md",
+    "README.md",
+    "docs/campaigns/phase4/plan.md",
+    "docs/campaigns/phase4/real-duel.md",
+    "docs/campaigns/phase4/run-steps.py",
+    "docs/campaigns/phase4/steps/P10-attempt1.patch",
+    "docs/campaigns/phase4/steps/P10-spec.md",
+    "docs/campaigns/phase4/steps/P12-report.md",
+    "docs/campaigns/phase4/steps/P12-review-attempt3.md",
+    "docs/campaigns/phase4/steps/P12-spec.md",
+    "docs/campaigns/phase4/steps/P13-spec.md",
+    "docs/campaigns/phase4/steps/P15-attempt1.patch",
+    "docs/campaigns/phase4/steps/P15-review3.md",
+    "docs/campaigns/phase4/steps/P15-spec.md",
+    "docs/campaigns/phase4/steps/P20-spec.md",
+    "docs/campaigns/phase4/steps/P21-spec.md",
+    "docs/campaigns/phase4/steps/P4-spec.md",
+    "docs/campaigns/phase4/steps/P8-attempt1.patch",
+    "docs/campaigns/phase4/steps/P8-attempt2.patch",
+    "docs/campaigns/phase4/steps/P8-review-attempt2.md",
+    "docs/campaigns/phase4/steps/P8-spec.md",
+    "docs/design/en/02-two-server-architecture.md",
+    "docs/design/fr/02-archi-deux-serveurs.md",
+    "mods/duelcore/42.21/media/lua/client/DuelHud.lua",
+    "mods/duelcore/42.21/media/lua/server/DuelCore.lua",
+    "service/announce.py",
+    "service/engine.py",
+    "service/guest_launcher.py",
+    "service/rules.py",
+    "service/runtime.json",
+    "service/share.py",
+    "service/state.py",
+    "tests/conftest.py",
+    "tests/doubles/launcher_check.py",
+    "tests/test_announce.py",
+    "tests/test_api_security.py",
+    "tests/test_ci_workflows.py",
+    "tests/test_contract.py",
+    "tests/test_guest_launcher.py",
+    "tests/test_integration_pz.py",
+    "tests/test_journal.py",
+    "tests/test_match.py",
+    "tests/test_modes.py",
+    "tests/test_phase3_p9f21.py",
+    "tests/test_phase3_p9f22.py",
+    "tests/test_phase3_p9f26.py",
+    "tests/test_phase3_p9f31.py",
+    "tests/test_phase4.py",
+    "tests/test_phase4_archive.py",
+    "tests/test_platform_windows.py",
+    "tests/test_rules.py",
+    "tests/test_secrets.py",
+    "tests/test_servers.py",
+    "tests/test_setup_flow.py",
+    "tests/test_share.py",
+    "ui/app.js"
+  ]
+}
+-->
