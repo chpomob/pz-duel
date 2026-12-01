@@ -38,6 +38,13 @@ Fichiers autorisés (cette liste est la frontière de l'étape) :
 - Python **stdlib uniquement** : aucune dépendance nouvelle, `tests/test_stdlib_only.py` reste vert.
 - Aucun changement de sandbox, d'équilibrage, de packaging, de CI ni de publication Workshop.
 
+## Leçon de la tentative précédente (01/12/2026)
+
+La première tentative a été coupée par le quota hebdomadaire Codex, pas par le code. Son diff partiel est
+conservé dans `docs/campaigns/phase4/steps/P15-attempt1.patch` — **base de lecture**, pas à appliquer
+aveuglément : la suite complète doit rester verte en moins de 20 minutes et aucun test ne doit dépendre
+d'une vraie résolution DNS ou d'un vrai réseau.
+
 ## Risques identifiés
 
 Guarding only `socket.connect` leaves DNS/datagrams open; hostname resolution itself may send traffic; subprocess PowerShell bypasses Python monkeypatches; an overly broad integration exemption defeats isolation for ordinary tests.
