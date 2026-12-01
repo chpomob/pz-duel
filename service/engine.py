@@ -176,33 +176,10 @@ SECONDS_PER_MINUTE = 60
 MIN_DURATION_S = 30
 MAX_DURATION_S = 3600
 VERDICT_FAILED = "verdict_failed"
-# Tenue d'avant-match (P9F10) : le monde du joueur arrivé le premier reste figé jusqu'à l'autre.
-HOLD_KIND = "hold_time"
-RELEASE_KIND = "release_time"
-# Journalisées sous leur propre type : le rejeu ne connaît que les `command` du cœur et les
-# sondes. Elles prennent leur `seq` avant toute sonde, donc sous la réserve du cœur.
-HOLD_RECORD = "hold_command"
-# P9F21 : le mod rapporte, une fois par joueur et par tenue, les appels qu'il a posés. Ce n'est
-# ni un atome ni un intrant du match : la ligne se journalise sous son propre type, que le rejeu
-# ignore, et nourrit `hold.players`.
-HOLD_APPLIED = "hold_applied"
-# P9F26 : les quatre appels de la tenue vivent dans `service/state.py`, avec la phrase du lobby
-# qu'ils comptent (`held_player`). Une seule définition, importée ici : deux copies ont déjà
-# divergé, et le lobby annonçait alors un échec sur un appel que le mod ne posait plus.
+# Compatibilité de présentation jusqu'à la migration de l'UI en P13.
 HOLD_CALLS = _HOLD_CALLS
-# P9F26 : au-delà d'un quart de case parcouru sous tenue, le verrou fuit, et le journal le dit
-# sous ce type, avec la distance mesurée par le mod. Ni atome ni intrant : le rejeu l'ignore.
-HOLD_LEAKED = "hold_leaked"
-HOLD_LEAK_TILES = 0.25
-HOLD_OFF = "off"
-HOLD_UNSUPPORTED = "unsupported"
-HOLD_SENT = "sent"
-HOLD_HELD = "held"
 # Annonce de fin : temps laissé à la file d'annonces pour partir avant le préavis.
 END_FLUSH_S = 3.0
-HOLD_REFUSED = "refused"
-HOLD_RELEASED = "released"
-HOLD_RELEASE_REFUSED = "release_refused"
 # 128 bits (AC38).
 SHARE_TOKEN_BYTES = 16
 SCOPE_LAN = "lan"
@@ -350,40 +327,6 @@ def held_player(player: str, calls: Sequence[str], moved: float | None = None) -
     if moved is not None:
         held["moved_tiles"] = moved
     return held
-
-
-def _distance(value: Any) -> float | None:
-    """Un nombre de cases fini et positif, ou None : un booléen n'est pas une distance."""
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return None
-    value = float(value)
-    return value if math.isfinite(value) and value >= 0 else None
-
-
-def _anchor(value: Any) -> dict[str, float] | None:
-    """Le point d'entrée en tenue `{x, y}`, ou None s'il n'est pas lisible."""
-    if not isinstance(value, Mapping):
-        return None
-    point = {}
-    for axis in ("x", "y"):
-        coordinate = value.get(axis)
-        if isinstance(coordinate, bool) or not isinstance(coordinate, (int, float)):
-            return None
-        if not math.isfinite(coordinate):
-            return None
-        point[axis] = float(coordinate)
-    return point
-
-
-def _reader_catalog(effects: Mapping[str, Any]) -> dict[str, Any]:
-    """Le catalogue donné aux lecteurs de `out` : celui du match, plus `hold_applied`.
-
-    Le contrat de lecture n'admet que les lignes de contrôle et les atomes ; ce rapport du mod
-    n'est ni l'un ni l'autre. Il n'est admis qu'ici, à la lecture : le cœur, la table et le
-    rejeu gardent le catalogue du match, où il n'existe pas.
-    """
-    atoms = {**effects["atoms"], HOLD_APPLIED: {"source": "server"}}
-    return {**effects, "atoms": atoms}
 
 
 def _ipv4_literal(value: object) -> bool:
@@ -782,6 +725,11 @@ class RealMatch:
         self._probes: dict[str, _Probe] = {}
         self._last_cmd_seq = FIRST_CMD_FLOOR
         self._countdown_end_ms: int | None = None
+        self._start_lobby: str | None = None
+        self._start_wait_reason: str | None = None
+        # Entrées lues au seuil de running, conservées jusqu'au relevé complet de out.
+        # Contrôles et atomes partagent l'ordre de lecture, même si le départ est refusé.
+        self._boundary_inputs: list[tuple[str, Any, Any]] | None = None
         self._core: MatchCore | None = None
         # Morts lues avant `running` : le cœur, qui n'existait pas, les reçoit à sa naissance.
         self._early_deaths: list[Mapping[str, Any]] = []
@@ -799,29 +747,6 @@ class RealMatch:
         # Camps sans joueur ou muets : leur monde est figé (`PauseEmpty=true`), dérive suspendue.
         self._paused: set[str] = set()
         self._drift_s: float | None = None
-        # P10 : état historique inactif, retiré avec ses méthodes en P12.
-        # Tenue (P9F10). `_hold_opened` : la première passe du lobby a décidé. `_held_sides` :
-        # camps qui ont reçu `hold_time`. `_world_seqs` : `(camp, seq)` → `kind`, pour lire
-        # leurs `cmd_result`.
-        self._hold_opened = False
-        self._held_sides: list[str] = []
-        # Relâchement (P9F11) : demandé à `_release_started_ms`, il n'est confirmé — et
-        # `_released_ms`, origine de la dérive, posé — qu'une fois chaque camp tenu revenu
-        # `applied`. `_pending_release` : camps à (ré)écrire, écriture ratée ou refus du mod,
-        # relancés tous les `probe_retry_s` ; `_awaiting_release` : écrits, résultat attendu.
-        # Tant qu'il n'est pas confirmé, ni sonde ni décompte ; au-delà de `probe_timeout_s`,
-        # le lobby refuse, et le décompte ne s'achève jamais en `running` sans lui.
-        self._release_started_ms: int | None = None
-        self._released_ms: int | None = None
-        self._pending_release: list[str] = []
-        self._awaiting_release: set[str] = set()
-        self._release_retry_ms: int | None = None
-        self._world_seqs: dict[tuple[str, int], str] = {}
-        self._hold_view: dict[str, dict[str, Any]] = {
-            side: {"status": HOLD_OFF, "reason": None} for side in SIDES
-        }
-        # P9F21 : par camp, les joueurs dont le mod a rapporté la tenue, avec leurs appels.
-        self._hold_players: dict[str, list[dict[str, Any]]] = {side: [] for side in SIDES}
         self._threats: deque[float] = deque()
         # Commandes écrites sans `cmd_result` lu : ce qu'un redémarrage rendrait perdu.
         self._unresolved: dict[str, set[int]] = {side: set() for side in SIDES}
@@ -830,7 +755,7 @@ class RealMatch:
         self._anticheat_seen: set[str] = set()
         # Camps en relance ou perdus : ni sortie, ni silence, ni absence n'y sont jugés.
         self._unavailable: set[str] = set()
-        self._exits_held: set[str] = set()
+        self._deferred_exits: set[str] = set()
         # Fin de l'attente du tampon du mod, posée quand une conclusion devient due.
         self._settle_end_ms: int | None = None
         self._conclusion_aimed = False
@@ -995,8 +920,9 @@ class RealMatch:
 
         Seul ce fil écrit sur les canaux. L'absence de heartbeat n'est une panne qu'en
         `running` : un serveur vide bat toutes les 10 s, mais rien n'exige ce `beat` avant la
-        première connexion. L'entrée en `running` précède la lecture de `out` : ce que le mod
-        a écrit depuis `t0_ms` doit atteindre le cœur.
+        première connexion. Au seuil de `running`, tout `out` est relevé avant de décider.
+        Les entrées attendent cette décision : elles atteignent le tick 0 si le départ passe,
+        ou restent dans leur ordre d'origine au journal d'avant-match sinon.
 
         Les sorties se relèvent avant cette lecture, qui devient la dernière de ce serveur :
         relevées après, un `cmd_result` écrit juste avant la sortie resterait non lu, et sa
@@ -1009,19 +935,34 @@ class RealMatch:
         exited = self._exited_sides()
         if exited and self._core is None:
             return self.lost_server()
-        if self._countdown_over(now_ms):
-            self._enter_running(now_ms)
+        if self._countdown_over(now_ms) and self._boundary_inputs is None:
+            self._boundary_inputs = []
         for side in exited:
             self._readers[side].aim_at_end()
         self._poll_out(now_ms)
         self._announce(lambda announcer: announcer.poll())
+        refusal = None
+        published = False
+        if self._core is None:
+            # Au seuil, réconcilie les présences avant la garde de running.
+            # Au lobby, _advance publie après les sondes et la clôture du contrat.
+            if self._countdown_over(now_ms) and not self._reading_behind():
+                self._publish(now_ms)
+                published = True
+                refusal = self._enter_running(now_ms)
+                self._flush_boundary_inputs()
         if self._core is not None:
             self._settle_conclusion(now_ms)
             self._pump_match(now_ms, exited)
             return None
         self._poll_acks()
-        refusal = None if self._reading_behind() else self._advance(now_ms)
-        self._publish(now_ms)
+        if published and self._countdown_end_ms is not None:
+            self._tick_countdown(max(0, self._countdown_end_ms - now_ms))
+        elif not published:
+            if not self._reading_behind():
+                refusal = self._advance(now_ms)
+            else:
+                self._publish(now_ms)
         self._announce(lambda announcer: announcer.waiting(now_ms, dict(self.players)))
         if refusal is None:
             return None
@@ -1032,23 +973,62 @@ class RealMatch:
         end_ms = self._countdown_end_ms
         return self._core is None and end_ms is not None and now_ms >= end_ms
 
-    def _enter_running(self, now_ms: int) -> None:
-        """Ouvre le tick 0 : `t0_ms` est le seul relevé de l'heure murale qui règle le match.
+    def _start_allowed(self, state: MatchState, phase: str) -> bool:
+        """Dernière garde sous Engine.lock, avec la publication de la transition."""
+        return bool(
+            not self._stop.is_set() and state.phase == phase
+            and state.match_id == self.match_id
+            and self._start_lobby is not None and state.start.lobby_id == self._start_lobby
+            and all(self.players.values()) and all(state.players.values())
+            and state.start.start_eligible() and self._probes_resolved()
+        )
 
-        Il se lit ici, et non au lancement : un saut survenu au lobby ne décale pas `te`.
-        Le `state` s'écrit sans le filet de `_record_state` : sans `t0_ms`, rien ne se rejoue.
-        Une mort déjà lue passe au cœur : le match s'ouvre pour la juger, et rien d'autre.
+    def _start_refusal(self) -> _Refusal | None:
+        if failures := self.verify(self.window.caps):
+            return _Refusal(STEP_CONTRACT, "contrat refusé : " + " ; ".join(failures))
+        return self._failed_probes(self._now_ms()) or self._rules_refusal()
+
+    def _wait_for_start(self, state: MatchState, reason: str) -> None:
+        """Dit une attente une seule fois, jusqu'à sa résolution ou un nouveau motif."""
+        if not self._stop.is_set() and self._start_wait_reason != reason:
+            state.log(reason, "warn")
+            state.set_step(STEP_LOBBY, "running", reason)
+            self._start_wait_reason = reason
+
+    def _enter_running(self, now_ms: int) -> _Refusal | None:
+        """Engage running sous verrou, puis ouvre son journal et son cœur hors verrou.
+
+        La décision est atomique avec cancel et l'identité du lobby. Aucun fsync ni création
+        de cœur ne retient le verrou de /api/state. Les entrées du seuil vont au tick 0.
         """
+        if refusal := self._start_refusal():
+            return refusal
         t0_ms = int(self._clock() * MS_PER_S)
-        self._t0_shift_ms = t0_ms - now_ms
-        self._journal.write("state", {"phase": "running", "t0_ms": t0_ms}, None, FIRST_MT)
         duration_s = self.config["duration_s"]
-        self._core = MatchCore(self._played_table, self.runtime, self.effects, t0_ms, duration_s)
-        self._core.reserve_seq(self._last_cmd_seq)
-        for event in self._early_deaths:
-            self._core.submit_event(event)
+        entered = False
+        timed_out = False
+        blocked = None
 
         def change(state: MatchState) -> None:
+            nonlocal entered, timed_out, blocked
+            if not self._start_allowed(state, "countdown"):
+                if self._stop.is_set():
+                    return
+                if (state.match_id != self.match_id or state.phase != "countdown"
+                        or state.start.lobby_id != self._start_lobby or not state.start.go):
+                    blocked = _Refusal(STEP_LOBBY, "départ abandonné : lobby remplacé ou autorisation révoquée")
+                elif state.start.timeout_latched:
+                    timed_out = True
+                    state.phase = "lobby"
+                    state.clock.pop("countdown", None)
+                    self._wait_for_start(state, "départ en attente : délai dépassé, décision de l'hôte requise")
+                elif all(self.players.values()) and all(state.players.values()):
+                    blocked = _Refusal(STEP_LOBBY, "départ abandonné : conditions de départ non satisfaites")
+                else:
+                    self._wait_for_start(state, "départ en attente : présence des deux joueurs requise")
+                return
+            entered = True
+            self._start_wait_reason = None
             state.phase = "running"
             state.started_at = t0_ms / MS_PER_S
             state.clock = {"remaining_s": duration_s, "drift_s": None}
@@ -1056,9 +1036,40 @@ class RealMatch:
             state.event("le duel commence")
 
         self._on_state(change)
+        if timed_out:
+            self._countdown_end_ms = None
+            self.record_phase("lobby")
+        if not entered:
+            return blocked
+        self._t0_shift_ms = t0_ms - now_ms
+        self._journal.write("state", {"phase": "running", "t0_ms": t0_ms}, None, FIRST_MT)
+        self._core = MatchCore(self._played_table, self.runtime, self.effects, t0_ms, duration_s)
+        self._core.reserve_seq(self._last_cmd_seq)
+        for event in self._early_deaths:
+            self._core.submit_event(event)
         self._announce(
             lambda announcer: announcer.started(self._names(), duration_s, self._played_table)
         )
+        return None
+
+    def _record_input(self, event: Mapping[str, Any], now_ms: int) -> None:
+        if self._core is not None:
+            self._core.submit_event(event)
+        elif event["kind"] == PLAYER_DEATH and event["side"] is not None:
+            self._take_early_death(event, now_ms)
+        else:
+            self._write_safely(
+                CMD_RESULT if event["kind"] == CMD_RESULT else EVENT, event, event["side"], None
+            )
+
+    def _flush_boundary_inputs(self) -> None:
+        pending = self._boundary_inputs
+        self._boundary_inputs = None
+        for kind, item, now_ms in pending or ():
+            if kind == "event":
+                self._record_input(item, now_ms)
+            else:
+                self._record_anomalies([item])
 
     def _names(self) -> dict[str, str | None]:
         """Le nom de chaque camp pour les annonces : celui lié au camp, même une fois parti.
@@ -1205,7 +1216,7 @@ class RealMatch:
         self._take_relaunches(now_ms)
         core_ms = now_ms + self._t0_shift_ms
         if self._reading_behind() or self._settling():
-            self._hold_commands_to(exited)
+            self._defer_commands_to(exited)
             records = self._core.advance_short_of_end(core_ms)
         else:
             records = self._judged_tick(now_ms, core_ms, exited)
@@ -1233,11 +1244,11 @@ class RealMatch:
             self._conclusion_aimed = False
         return records
 
-    def _hold_commands_to(self, exited: Sequence[str]) -> None:
+    def _defer_commands_to(self, exited: Sequence[str]) -> None:
         """Passe en relance, pour le cœur et le journal, les camps sortis pas encore relevés."""
         for side in exited:
-            if side not in self._exits_held:
-                self._exits_held.add(side)
+            if side not in self._deferred_exits:
+                self._deferred_exits.add(side)
                 self._core.submit_state(side, RESTARTING)
 
     def _reading_behind(self) -> bool:
@@ -1277,8 +1288,8 @@ class RealMatch:
         self._last_age.pop(side, None)
         self._rebasing.add(side)
         self._on_status(side, RESTARTING, self._server_detail(side, cause))
-        if side in self._exits_held:
-            self._exits_held.discard(side)
+        if side in self._deferred_exits:
+            self._deferred_exits.discard(side)
         else:
             self._core.submit_state(side, RESTARTING)
         for anomaly in lost:
@@ -1622,6 +1633,9 @@ class RealMatch:
 
     def _record_anomalies(self, anomalies: Sequence[Anomaly]) -> None:
         for anomaly in anomalies:
+            if self._boundary_inputs is not None:
+                self._boundary_inputs.append(("anomaly", anomaly, None))
+                continue
             data = _redacted(self.redactor, anomaly.data)
             self._write_safely(anomaly.type, data, anomaly.side, self._line_mt())
 
@@ -1656,14 +1670,10 @@ class RealMatch:
             }
             self._record_anomalies([Anomaly(EVENT_REFUSED, side, refused)])
             return
-        if self._core is not None:
-            self._core.submit_event(event)
-        elif kind == PLAYER_DEATH and event["side"] is not None:
-            self._take_early_death(event, now_ms)
+        if self._boundary_inputs is not None:
+            self._boundary_inputs.append(("event", event, now_ms))
         else:
-            self._write_safely(
-                CMD_RESULT if kind == CMD_RESULT else EVENT, event, event["side"], None
-            )
+            self._record_input(event, now_ms)
         if kind == CAPS:
             self.window.on_caps(side, data)
             self._announce(lambda announcer: announcer.on_caps(side, data))
@@ -1805,16 +1815,20 @@ class RealMatch:
 
     def _advance(self, now_ms: int) -> _Refusal | None:
         if self._countdown_end_ms is not None:
-            self._tick_countdown(self._countdown_end_ms - now_ms)
+            self._tick_countdown(max(0, self._countdown_end_ms - now_ms))
+            self._publish(now_ms)
             return None
         self._send_probes(now_ms)
         if refusal := self._failed_probes(now_ms):
+            self._publish(now_ms)
             return refusal
         both_here = all(self.players.values())
         if both_here and self._probes_resolved():
             self.window.reach_lobby_ready()
         if self.window.due and (refusal := self._close_window()):
+            self._publish(now_ms)
             return refusal
+        self._publish(now_ms)
         if self.window.closed and both_here:
             return self._enter_countdown(now_ms)
         return None
@@ -1845,227 +1859,6 @@ class RealMatch:
                 self._probes[side] = _Probe(seq, deadline_ms)
             else:
                 self._probes[side] = probe._replace(seq=seq, retry_ms=None)
-
-    def _hold_or_release(self, now_ms: int) -> _Refusal | None:
-        """Tient les mondes tant qu'un joueur manque, puis les relâche ensemble, une seule fois.
-
-        La décision se prend à la première passe du lobby : un joueur absent, et chaque camp dont
-        le mod sait tenir reçoit `hold_time` ; un camp qui ne le sait pas est annoncé, jamais
-        bloqué. Le relâchement part à la passe qui voit les deux joueurs, avant leurs sondes :
-        le décompte suit leur résultat. Un départ après lui ne re-tient rien : avant `running`,
-        le décompte attend son retour ; pendant le match, la règle de déconnexion s'applique.
-
-        Le relâchement n'est confirmé qu'au `applied` de chaque camp tenu (P9F11) : une écriture
-        ratée (journal ou `in`) ou un refus du mod le laisse en attente, relancé, et les sondes
-        l'attendent. Passé `probe_timeout_s`, le lobby refuse le match plutôt que de le lancer
-        avec un joueur figé.
-        """
-        if self._release_started_ms is not None:
-            return self._retry_releases(now_ms)
-        both_here = all(self.players.values())
-        if not self._hold_opened:
-            self._hold_opened = True
-            if both_here:
-                return None
-            for side in SIDES:
-                caps = self.window.caps.get(side) or {}
-                if caps.get("hold") is True:
-                    self._send_world(side, HOLD_KIND)
-                else:
-                    self._hold_failed(side, HOLD_UNSUPPORTED, "mod sans tenue")
-            if self._held_sides:
-                message = "monde tenu en pause tant qu'un joueur manque"
-                self._on_state(lambda state: state.log(message))
-            return None
-        if not self._held_sides or not both_here:
-            return None
-        self._release_started_ms = now_ms
-        self._release_retry_ms = now_ms + self.runtime["probe_retry_s"] * MS_PER_S
-        self._pending_release = list(self._held_sides)
-        self._write_releases()
-        self._on_state(lambda state: state.log("les deux joueurs sont là : les mondes repartent"))
-        return None
-
-    def _write_releases(self) -> None:
-        """Écrit `release_time` à chaque camp en attente ; un échec y reste, pour la relance."""
-        pending = self._pending_release
-        self._pending_release = []
-        for side in pending:
-            if self._send_world(side, RELEASE_KIND):
-                self._awaiting_release.add(side)
-            else:
-                self._pending_release.append(side)
-
-    def _retry_releases(self, now_ms: int) -> _Refusal | None:
-        """Relance les `release_time` non écrits ou refusés ; refuse le match s'ils ne passent pas."""
-        if self._released_ms is not None:
-            return None
-        assert self._release_started_ms is not None and self._release_retry_ms is not None
-        if self._pending_release and now_ms >= self._release_retry_ms:
-            self._release_retry_ms = now_ms + self.runtime["probe_retry_s"] * MS_PER_S
-            self._write_releases()
-        timeout_s = self.runtime["probe_timeout_s"]
-        if now_ms < self._release_started_ms + timeout_s * MS_PER_S:
-            return None
-        named = ", ".join(self._unreleased_sides())
-        return _Refusal(
-            STEP_LOBBY,
-            f"relâchement impossible du camp {named} après {timeout_s} s : son joueur reste tenu",
-        )
-
-    def _unreleased_sides(self) -> list[str]:
-        return [
-            side
-            for side in self._held_sides
-            if side in self._pending_release or side in self._awaiting_release
-        ]
-
-    def _unreleased_refusal(self) -> _Refusal | None:
-        """Fin du décompte : un camp tenu sans relâchement confirmé annule le duel.
-
-        Mieux vaut un duel annulé qu'un duel joué contre un adversaire figé.
-        """
-        if not self._held_sides or self._released_ms is not None:
-            return None
-        named = ", ".join(self._unreleased_sides() or self._held_sides)
-        return _Refusal(
-            STEP_LOBBY, f"camp {named} encore tenu à la fin du décompte : duel annulé"
-        )
-
-    def _send_world(self, side: str, kind: str) -> bool:
-        """Écrit une commande de monde, journalisée d'abord, hors du cœur : `mt` nul.
-
-        Rend faux si elle n'est pas partie. Un échec répété ne se réannonce pas. Écrite n'est
-        pas appliquée : l'état affiché (`held`, `released`) attend le `cmd_result` du mod.
-        """
-        self._last_cmd_seq += 1
-        seq = self._last_cmd_seq
-        command = {"v": PROTOCOL_VERSION, "seq": seq, "kind": kind, "origin": {"rule": kind}}
-        failed = HOLD_REFUSED if kind == HOLD_KIND else HOLD_RELEASE_REFUSED
-        cause = None
-        if not self._write_safely(HOLD_RECORD, {COMMAND: command}, side, None):
-            cause = "journal indisponible"
-        else:
-            try:
-                self._channels[side].write(command)
-            except (OSError, ValueError) as exc:
-                cause = self.redactor.redact_exception(exc)
-        if cause is not None:
-            if self._hold_view[side]["status"] != failed:
-                self._hold_failed(side, failed, cause)
-            return False
-        self._world_seqs[side, seq] = kind
-        if kind == HOLD_KIND:
-            self._held_sides.append(side)
-            self._hold_view[side] = {"status": HOLD_SENT, "reason": None}
-            # Une tenue nouvelle : le mod rapportera de nouveau chacun de ses joueurs.
-            self._hold_players[side] = []
-        return True
-
-    def _take_hold_applied(self, side: str, data: Mapping[str, Any]) -> None:
-        """Retient ce que le mod dit avoir posé pour un joueur, et le journalise tel quel.
-
-        `calls` est réduit aux appels connus, sans doublon, dans l'ordre reçu. Le même joueur
-        rapporté de nouveau (tenue reposée, ou déplacement) remplace sa ligne. Une ligne sans
-        joueur ne dit rien et s'écarte.
-
-        P9F26 : `moved_tiles`, la distance parcourue depuis l'entrée en tenue, et `anchor`, ce
-        point d'entrée, suivent dans le journal. Au-delà de `HOLD_LEAK_TILES` sous une tenue
-        encore active, une ligne `hold_leaked` donne la valeur mesurée : le verrou fuit.
-        """
-        player, calls = data.get("player"), data.get("calls")
-        if not isinstance(player, str) or not player or not isinstance(calls, list):
-            return
-        kept: list[str] = []
-        for call in calls:
-            if call in HOLD_CALLS and call not in kept:
-                kept.append(call)
-        report: dict[str, Any] = {"player": player, "calls": kept}
-        moved = _distance(data.get("moved_tiles"))
-        if moved is not None:
-            report["moved_tiles"] = moved
-        anchor = _anchor(data.get("anchor"))
-        if anchor is not None:
-            report["anchor"] = anchor
-        self._write_safely(HOLD_APPLIED, report, side, None)
-        if moved is not None and moved > HOLD_LEAK_TILES and self._hold_active(side):
-            leak = {"player": player, "moved_tiles": moved}
-            if anchor is not None:
-                leak["anchor"] = anchor
-            self._write_safely(HOLD_LEAKED, leak, side, None)
-            LOGGER.warning(
-                "tenue %s : %s a bougé de %.2f case sous la tenue",
-                side,
-                self.redactor.redact(player),
-                moved,
-            )
-        others = [entry for entry in self._hold_players[side] if entry["player"] != player]
-        self._hold_players[side] = [*others, held_player(player, kept, moved)]
-
-    def _hold_active(self, side: str) -> bool:
-        """Vrai tant que la tenue de ce camp tient : posée, et ni tombée ni relâchée."""
-        if side not in self._held_sides or self._released_ms is not None:
-            return False
-        return self._hold_view[side]["status"] in (HOLD_SENT, HOLD_HELD)
-
-    def _take_hold_result(self, side: str, result: Mapping[str, Any], now_ms: int) -> None:
-        """Lit le résultat d'une commande de monde : un refus s'annonce, et rien n'attend.
-
-        Une tenue appliquée garde son `seq` jusqu'au relâchement : le mod la rend `refused`
-        plus tard s'il ne peut figer un joueur arrivé après elle. Après le relâchement, ce
-        refus tardif ne dit plus rien du départ et s'ignore. Un `release_time` appliqué
-        confirme son camp ; refusé, le camp repasse en attente et sera relancé.
-        """
-        key = (side, result["seq"])
-        kind = self._world_seqs.get(key)
-        if kind is None:
-            return
-        if kind == RELEASE_KIND or result["status"] != APPLIED:
-            del self._world_seqs[key]
-        if kind == RELEASE_KIND:
-            self._take_release_result(side, result, now_ms)
-            return
-        if self._release_started_ms is not None:
-            return
-        if result["status"] == APPLIED:
-            self._hold_view[side] = {"status": HOLD_HELD, "reason": None}
-            return
-        self._hold_failed(side, HOLD_REFUSED, self._world_refusal(result))
-
-    def _world_refusal(self, result: Mapping[str, Any]) -> str:
-        """`refused no_hold_api (setInvulnerable)` : statut, raison, et l'appel du jeu manquant."""
-        text = f"{result['status']} {result.get('reason') or ''}".rstrip()
-        call = result.get("call")
-        if isinstance(call, str) and call:
-            text = f"{text} ({call})"
-        return self.redactor.redact(text)
-
-    def _take_release_result(self, side: str, result: Mapping[str, Any], now_ms: int) -> None:
-        self._awaiting_release.discard(side)
-        if result["status"] != APPLIED:
-            if side not in self._pending_release:
-                self._pending_release.append(side)
-            self._hold_failed(side, HOLD_RELEASE_REFUSED, self._world_refusal(result))
-            return
-        if self._hold_view[side]["status"] != HOLD_REFUSED:
-            # Un refus reste affiché : ce départ-là n'a pas été figé, relâché ou non.
-            self._hold_view[side] = {"status": HOLD_RELEASED, "reason": None}
-        if self._released_ms is None and not self._unreleased_sides():
-            self._released_ms = now_ms
-            self._on_state(lambda state: state.log("relâchement confirmé par les deux mondes"))
-
-    def _hold_failed(self, side: str, status: str, reason: str) -> None:
-        self._hold_view[side] = {"status": status, "reason": reason}
-        if status == HOLD_RELEASE_REFUSED:
-            message = f"camp {side} : relâchement refusé ({reason}), le joueur peut rester figé"
-        else:
-            message = f"camp {side} : départ non figé ({reason}), le duel continue sans verrou"
-
-        def change(state: MatchState) -> None:
-            state.log(message, "warn")
-            state.event(message, side)
-
-        self._on_state(change)
 
     @staticmethod
     def _retry_due(probe: _Probe, now_ms: int) -> bool:
@@ -2196,10 +1989,9 @@ class RealMatch:
         return None
 
     def _enter_countdown(self, now_ms: int) -> _Refusal | None:
-        if refusal := self._rules_refusal():
+        if refusal := self._start_refusal():
             return refusal
-        # La décision se publie avant la phase : `countdown` ne se lit jamais sans elle.
-        self._publish(now_ms)
+        # _advance a publié la décision avant la phase.
         countdown_s = self.runtime["countdown_s"]
         entered = False
 
@@ -2207,9 +1999,19 @@ class RealMatch:
             # Sous le verrou du moteur, comme `Engine.claim_idle_stop` : un arrêt engagé au
             # lobby n'ouvre jamais de duel, et un duel ouvert n'est jamais tenu pour inactif.
             nonlocal entered
-            if self._stop.is_set():
+            if not self._start_allowed(state, "lobby"):
+                if state.start.timeout_latched:
+                    reason = "départ en attente : délai dépassé, décision de l'hôte requise"
+                elif state.start.pending_decision is not None:
+                    reason = "départ en attente : décision de l'hôte requise"
+                elif not state.start.go:
+                    reason = "départ en attente : préparation des joueurs et go requis"
+                else:
+                    reason = "départ en attente : conditions de départ non satisfaites"
+                self._wait_for_start(state, reason)
                 return
             entered = True
+            self._start_wait_reason = None
             state.set_step(STEP_LOBBY, "ok", "les deux joueurs sont connectés")
             state.clock = {
                 "remaining_s": self.config["duration_s"],
@@ -2311,6 +2113,7 @@ class RealMatch:
         def change(state: MatchState) -> None:
             state.phase = phase
 
+        self._flush_boundary_inputs()
         self._on_state(change)
         self.record_phase(phase)
 
@@ -2669,8 +2472,10 @@ class Engine:
         start = self.state.start
         timed_out = False
         if (
-            self.state.phase == "lobby" and not self._stop.is_set() and not self._closing
-            and start.phase in ("readiness", "arrival") and not start.timeout_latched
+            self.state.phase in ("lobby", "countdown") and not self._stop.is_set() and not self._closing
+            and (start.phase in ("readiness", "arrival")
+                 or (self.state.phase == "countdown" and start.phase == "complete"))
+            and not start.timeout_latched
         ):
             start.connected = {side: bool(self.state.players.get(side)) for side in SIDES}
             deadline = self._arrival_deadline if start.go else self._readiness_deadline
@@ -2679,6 +2484,9 @@ class Engine:
             )]
             if deadline is not None and self._monotonic() >= deadline:
                 if start.go is None or missing:
+                    # Même après une arrivée terminée, une déconnexion au décompte
+                    # reste bornée par le délai du go. Aucun go n'est remis entre-temps.
+                    start.phase = "arrival" if start.go else "readiness"
                     start.timeout_latched = True
                     start.timeout_missing = missing
                     # Continue traite le timeout en premier ; le bypass reste dans
@@ -2691,11 +2499,14 @@ class Engine:
         self._project_start()
         return timed_out
 
-    def _require_start_lobby(self, side: str, lobby_id: str) -> None:
+    def _require_start_lobby(
+        self, side: str, lobby_id: str, *, allow_started: bool = False
+    ) -> None:
         if not isinstance(side, str) or side not in SIDES:
             raise ActionRefused("invalid start side")
         if (
-            self._closing or self._stop.is_set() or self.state.phase != "lobby"
+            self._closing or self._stop.is_set()
+            or self.state.phase not in (("lobby", "countdown", "running") if allow_started else ("lobby",))
             or not isinstance(lobby_id, str) or not lobby_id
             or lobby_id != self.state.start.lobby_id
             or self.state.start.phase not in ("readiness", "arrival", "complete")
@@ -2861,8 +2672,9 @@ class Engine:
             finally:
                 self._flush_start_records(wait=True)
             with self.lock:
-                # L'écriture hors verrou peut avoir traversé une invalidation.
-                self._require_start_lobby(HOST_SIDE, lobby_id)
+                # L'écriture hors verrou peut avoir traversé une invalidation, ou le
+                # décompte autorisé par cette décision. Ce dernier reste un succès.
+                self._require_start_lobby(HOST_SIDE, lobby_id, allow_started=True)
                 self._reconcile_start()
                 result = self.state.start.to_dict()
             self._flush_start_records()
@@ -4416,7 +4228,8 @@ class Engine:
             self._reconcile_start()
             previous_phase = self.state.phase
             change(self.state)
-            if previous_phase != "lobby" and self.state.phase == "lobby":
+            # Un décompte expiré revient au même lobby pour la décision de l'hôte.
+            if previous_phase not in ("lobby", "countdown") and self.state.phase == "lobby":
                 self._open_start()
             if (self.state.start.lobby_id is not None
                     and self.state.phase in ("idle", "stopping", "over", "error")):
@@ -4468,6 +4281,7 @@ class Engine:
             # Identité, délai et écouteurs apparaissent dans une même publication.
             self.state.phase = "lobby"
             self._open_start()
+            match._start_lobby = self.state.start.lobby_id
             self._open_invite(mod)
             self.state.log("lobby ouvert, invitation prête")
         match.enter_phase("lobby")

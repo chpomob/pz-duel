@@ -285,6 +285,7 @@ class CoordinatorMatch(RealMatch):
     def __init__(self, engine, directory, wall):
         self._journal = Journal(directory, lambda: wall.now * 1000)
         self._core = None
+        self._boundary_inputs = None
         self._lost_lines = 0
         self.redactor = Redactor(())
         self._on_state = engine._change_state

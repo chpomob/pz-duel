@@ -305,9 +305,22 @@ class Lobby:
         return json.loads(mod.in_path.read_bytes().splitlines()[-1])["seq"]
 
     def join_and_resolve(self) -> None:
-        """Mène à `L` : les deux joueurs sont là et les deux sondes résolues."""
+        """Autorise le départ puis mène à `L`, joueurs présents et sondes résolues."""
+        self.authorize_start()
         for side in SIDES:
             self.mods[side].cmd_result(self.join(side), "applied", spawned=1)
+
+    def authorize_start(self) -> None:
+        """Parcours explicite du coordinateur pour les préparations des régressions."""
+        lobby = self.state()["start"]["lobby_id"]
+        if self.state()["start"]["go"] is None:
+            for side in SIDES:
+                self.engine.submit_ready(side, lobby)
+        while self.state()["start"]["pending_decision"] is not None:
+            self.engine.continue_start(lobby)
+        statuses = [self.engine.start_status(side, lobby) for side in SIDES]
+        assert statuses[0]["go"] is not None
+        assert statuses[0]["go"] == statuses[1]["go"]
 
 
 def crash(lobby: Lobby, side: str) -> None:

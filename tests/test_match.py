@@ -202,6 +202,7 @@ def test_transient_probe_refusal_is_retried(engine_rig, status, reason):
     """Deux refus passagers, puis un spawn : le lancement continue, sur les mêmes 30 s."""
     retry_s = engine_rig.runtime["probe_retry_s"]
     lobby = Lobby(engine_rig, PRESET)
+    lobby.authorize_start()
     lobby.mods["B"].cmd_result(lobby.join("B"), "applied", spawned=1)
 
     seq = lobby.join("A")
@@ -242,6 +243,7 @@ def test_retried_probe_keeps_the_first_deadline(engine_rig):
 
 def test_probe_sent_once_at_first_connection(engine_rig):
     lobby = Lobby(engine_rig, PRESET)
+    lobby.authorize_start()
     probe = engine_rig.runtime["probe_spawn"]
 
     first = lobby.join("B")
@@ -530,6 +532,7 @@ def test_atoms_left_without_any_rule_still_play(engine_rig, presets):
 def test_no_countdown_without_both_players(engine_rig):
     """Sondes résolues, joueur parti : `L` et le décompte attendent son retour."""
     lobby = Lobby(engine_rig, PRESET)
+    lobby.authorize_start()
     seq_a = lobby.join("A")
     lobby.mods["A"].cmd_result(seq_a, "applied", spawned=1)
     seq_b = lobby.join("B")
@@ -3442,3 +3445,379 @@ def test_p10_inactive_release_state_cannot_veto_probes_countdown_or_drift(engine
     assert state["phase"] == "running", state["error"]
     assert match._drift_open()
     assert all(kinds(mod) == ["probe_spawn"] for mod in duel.mods.values())
+
+
+# P12: RealMatch, with telemetry from the mod and the real coordinator/journal.
+def p12_resolve_arrivals(duel, sides=SIDES):
+    for side in sides:
+        seq = duel.join(side)
+        duel.mods[side].cmd_result(seq, "applied", spawned=1)
+    duel.sync_pump()
+
+
+def test_p12_two_manual_arrivals_need_a_host_decision(engine_rig):
+    duel = Duel(engine_rig)
+    p12_resolve_arrivals(duel)
+    assert duel.state()["players"] == PLAYERS
+    assert duel.state()["start"]["pending_decision"] is not None
+    assert duel.state()["phase"] == "lobby"
+    reason = "départ en attente : décision de l'hôte requise"
+    assert duel.step("lobby")["detail"] == reason
+    duel.sync_pump()
+    assert [entry["msg"] for entry in duel.state()["logs"]].count(reason) == 1
+    lobby = duel.state()["start"]["lobby_id"]
+    for side in SIDES:
+        duel.engine.submit_ready(side, lobby)
+    duel.sync_pump()
+    assert duel.state()["start"]["go"] is None
+    assert duel.state()["phase"] == "lobby"
+    while duel.state()["start"]["pending_decision"]:
+        duel.engine.continue_start(lobby)
+    assert engine_rig.wait("countdown", "error")["phase"] == "countdown"
+
+
+@pytest.mark.parametrize("present", [(), ("A",)])
+def test_p12_ready_and_processes_cannot_replace_current_presence(engine_rig, present):
+    duel = Duel(engine_rig)
+    authorize_no_hold_start(duel)
+    # The client may already exist; only observed players count.
+    duel.engine._client = type("RunningClient", (), {"poll": lambda self: None})()
+    p12_resolve_arrivals(duel, present)
+    assert duel.state()["servers"] == {"A": "up", "B": "up"}
+    assert duel.state()["phase"] == "lobby"
+    assert not duel.state()["start"]["start_eligible"]
+    assert "countdown" not in duel.phases()
+    duel.engine._client = None
+
+
+@pytest.mark.parametrize("expired_phase", ["readiness", "arrival"])
+def test_p12_two_late_arrivals_cannot_clear_a_timeout(engine_rig, expired_phase):
+    duel = Duel(engine_rig)
+    lobby = duel.state()["start"]["lobby_id"]
+    if expired_phase == "arrival":
+        go = authorize_no_hold_start(duel)
+    else:
+        duel.engine.submit_ready("A", lobby)
+        go = None
+    duel.at(119)
+    assert not duel.state()["start"]["timeout_latched"]
+    duel.at(120)
+    state = duel.state()["start"]
+    assert state["timeout_latched"]
+    assert state["timeout_missing"] == (["B"] if go is None else list(SIDES))
+    if go is None:
+        duel.engine.submit_ready("B", lobby)
+    p12_resolve_arrivals(duel)
+    assert duel.state()["phase"] == "lobby"
+    assert duel.state()["start"]["timeout_latched"]
+    continued = duel.engine.continue_start(lobby)
+    if go:
+        assert continued["go"] == go
+    else:
+        # Pre-go arrivals are also bypasses: timeout approval cannot approve them silently.
+        while continued["pending_decision"]:
+            continued = duel.engine.continue_start(lobby)
+        assert continued["go"] is not None
+    assert engine_rig.wait("countdown", "error")["phase"] == "countdown"
+    assert len([r for r in duel.records("state") if r["data"].get("start") == "go"]) == 1
+
+
+@pytest.mark.parametrize("backlog", [False, True])
+@pytest.mark.parametrize("disconnect", [False, True])
+def test_p12_countdown_boundary_reads_all_telemetry_before_running(
+    engine_rig, monkeypatch, backlog, disconnect,
+):
+    duel = Duel(engine_rig)
+    authorize_no_hold_start(duel)
+    p12_resolve_arrivals(duel)
+    assert engine_rig.wait("countdown", "error")["phase"] == "countdown"
+    match = duel.engine._match
+    poll = match._poll_out
+    end_ms = match._countdown_end_ms
+    injected = []
+    monkeypatch.setattr("service.transport.DRAIN_PASSES", 1)
+
+    def boundary(now_ms):
+        if now_ms >= end_ms and not injected:
+            injected.append(True)
+            if backlog:
+                duel.mods["A"].write_raw(OVER_POLL_LINE * 3)
+            duel.mods["A"].emit("zombie_kill", {"player": PLAYERS["A"], **KILL},
+                                  t_ms=int(duel.wall() * MS))
+            # Include a control line after the atom: refusal must keep mod order too.
+            duel.mods["A"].cmd_result(1, "applied", spawned=1)
+            if disconnect:
+                duel.mods["A"].beat(players=())
+        poll(now_ms)
+
+    monkeypatch.setattr(match, "_poll_out", boundary)
+    duel.t0_s = engine_rig.runtime["countdown_s"]
+    duel.at_match(0)
+    duel.read("A")
+    duel.sync_pump()
+    if disconnect:
+        assert duel.state()["phase"] == "countdown"
+        assert "running" not in duel.phases()
+        entries = [r for r in engine_rig.journal(duel.match_id)
+                   if r["data"].get("kind") in ("zombie_kill", "cmd_result")]
+        assert [r["data"]["kind"] for r in entries[-2:]] == ["zombie_kill", "cmd_result"]
+        duel.mods["A"].beat(players=(PLAYERS["A"],))
+        assert engine_rig.wait("running", "error")["phase"] == "running"
+    else:
+        assert engine_rig.wait("running", "error")["phase"] == "running"
+        assert duel.state()["score"]["A"] == 1
+        [kill] = [r for r in duel.records("event") if r["data"]["kind"] == "zombie_kill"]
+        assert kill["mt"] == 0
+        duel.at_match(duel.state()["config"]["duration_s"])
+        duel.finish()
+        assert duel.replays()
+
+
+@pytest.mark.parametrize("late_return", [False, True])
+def test_p12_disconnection_at_countdown_cannot_wait_past_arrival_deadline(
+    engine_rig, monkeypatch, late_return,
+):
+    duel = Duel(engine_rig)
+    go = authorize_no_hold_start(duel)
+    lobby = duel.state()["start"]["lobby_id"]
+    p12_resolve_arrivals(duel)
+    assert engine_rig.wait("countdown", "error")["phase"] == "countdown"
+    match = duel.engine._match
+    duel.mods["A"].beat(players=())
+    duel.read("A")
+    duel.at(engine_rig.runtime["countdown_s"])
+    assert duel.state()["phase"] == "countdown"
+    reason = "départ en attente : présence des deux joueurs requise"
+    assert duel.step("lobby")["detail"] == reason
+    deadline_s = duel.engine.go_timing["go_timeout_s"]
+    duel.at(deadline_s - 1)
+    assert duel.state()["phase"] == "countdown"
+    assert [entry["msg"] for entry in duel.state()["logs"]].count(reason) == 1
+    if late_return:
+        poll = match._poll_out
+
+        def return_at_deadline(now_ms):
+            if now_ms >= (L_S + deadline_s) * MS:
+                duel.mods["A"].beat(players=(PLAYERS["A"],))
+            poll(now_ms)
+
+        monkeypatch.setattr(match, "_poll_out", return_at_deadline)
+    duel.at(deadline_s)
+    state = engine_rig.wait("lobby", "error")
+    assert state["phase"] == "lobby", state["error"]
+    assert state["start"]["lobby_id"] == lobby
+    assert state["start"]["go"] == go
+    assert state["start"]["timeout_latched"]
+    assert "countdown" not in state["clock"]
+    assert match._countdown_end_ms is None
+    assert match._core is None
+    assert "running" not in duel.phases()
+    timeouts = [r for r in duel.records("state") if r["data"].get("start") == "timeout"]
+    assert len(timeouts) == 1
+    assert timeouts[0]["data"]["missing"] == ["A"]
+    if late_return:
+        monkeypatch.setattr(match, "_poll_out", poll)
+    for side in SIDES:
+        duel.mods[side].beat(players=(PLAYERS[side],))
+    duel.sync_pump()
+    assert duel.state()["phase"] == "lobby"
+    assert duel.state()["start"]["timeout_latched"]
+    continued = duel.engine.continue_start(lobby)
+    assert continued["go"] == go and not continued["timeout_latched"]
+    assert engine_rig.wait("countdown", "error")["phase"] == "countdown"
+    duel.t0_s = deadline_s + engine_rig.runtime["countdown_s"]
+    duel.at_match(0)
+    assert engine_rig.wait("running", "error")["phase"] == "running"
+    assert len([r for r in duel.records("state") if r["data"].get("start") == "go"]) == 1
+    duel.at_match(duel.state()["config"]["duration_s"])
+    duel.finish()
+    assert duel.replays()
+
+
+@pytest.mark.parametrize("revoked", ["replacement", "invalidation"])
+def test_p12_revoked_countdown_authority_fails_without_waiting(engine_rig, revoked):
+    duel = Duel(engine_rig)
+    authorize_no_hold_start(duel)
+    p12_resolve_arrivals(duel)
+    assert engine_rig.wait("countdown", "error")["phase"] == "countdown"
+    with duel.engine.lock:
+        if revoked == "replacement":
+            duel.engine._open_start()
+        else:
+            duel.engine._invalidate_start("revoked")
+    duel.at(engine_rig.runtime["countdown_s"])
+    state = engine_rig.wait("error")
+    assert "autorisation révoquée" in state["error"]
+    assert "running" not in duel.phases()
+    assert stopped_for_good(engine_rig)
+
+
+@pytest.mark.parametrize("barrier", ["readiness", "eligibility", "running"])
+def test_p12_cancel_delayed_real_transition_never_resumes_start(engine_rig, monkeypatch, barrier):
+    duel = Duel(engine_rig)
+    engine, match = duel.engine, duel.engine._match
+    lobby = duel.state()["start"]["lobby_id"]
+    entered, resume = threading.Event(), threading.Event()
+    errors = []
+    launches = []
+    engine._client_launcher = lambda *a, **k: launches.append((a, k))
+
+    def delayed(original):
+        def wait(*args, **kwargs):
+            entered.set()
+            assert resume.wait(WAIT_S)
+            return original(*args, **kwargs)
+        return wait
+
+    thread = None
+    try:
+        if barrier == "readiness":
+            engine.submit_ready("A", lobby)
+            def second():
+                entered.set()
+                assert resume.wait(WAIT_S)
+                try:
+                    engine.submit_ready("B", lobby)
+                except engine_module.ActionRefused as exc:
+                    errors.append(exc)
+            thread = threading.Thread(target=second)
+            thread.start()
+        else:
+            authorize_no_hold_start(duel)
+            if barrier == "eligibility":
+                advance = match._advance
+                def after_both(now_ms):
+                    if all(match.players.values()):
+                        return delayed(advance)(now_ms)
+                    return advance(now_ms)
+                monkeypatch.setattr(match, "_advance", after_both)
+                for side in SIDES:
+                    duel.mods[side].beat(players=(PLAYERS[side],))
+            else:
+                p12_resolve_arrivals(duel)
+                assert engine_rig.wait("countdown", "error")["phase"] == "countdown"
+                monkeypatch.setattr(match, "_enter_running", delayed(match._enter_running))
+                duel.clock.now = L_S + engine_rig.runtime["countdown_s"]
+        assert entered.wait(WAIT_S)
+        if barrier == "eligibility":
+            assert match.players == PLAYERS
+        before = len([r for r in duel.records("state") if r["data"].get("start") == "go"])
+        assert engine.action("cancel", {})[0]
+        resume.set()
+        if thread:
+            thread.join(WAIT_S)
+            assert not thread.is_alive() and errors
+        assert engine_rig.wait("idle", "error")["phase"] == "idle"
+        assert "running" not in duel.phases()
+        assert len([r for r in duel.records("state") if r["data"].get("start") == "go"]) == before
+        assert launches == []
+        with pytest.raises(engine_module.ActionRefused):
+            engine.start_status("A", lobby)
+    finally:
+        resume.set()
+        if thread:
+            thread.join(WAIT_S)
+
+
+def test_p12_arrival_renewals_keep_one_go_and_require_presence(engine_rig):
+    duel = Duel(engine_rig)
+    go = authorize_no_hold_start(duel)
+    lobby = duel.state()["start"]["lobby_id"]
+    p12_resolve_arrivals(duel, ("A",))
+    for seconds in (120, 240):
+        duel.at(seconds - 1)
+        assert not duel.state()["start"]["timeout_latched"]
+        duel.at(seconds)
+        assert duel.state()["start"]["timeout_missing"] == ["B"]
+        for _ in range(3):
+            assert not duel.engine.start_status("B", lobby)["launch_authorized"]
+        assert duel.state()["phase"] == "lobby"
+        continued = duel.engine.continue_start(lobby)
+        assert continued["remaining_s"] == 120
+        assert continued["go"] == go and not continued["timeout_latched"]
+        assert duel.engine.start_status("B", lobby)["go"] == go
+        duel.sync_pump()
+        assert duel.state()["phase"] == "lobby"
+    p12_resolve_arrivals(duel, ("B",))
+    assert engine_rig.wait("countdown", "error")["phase"] == "countdown"
+    assert len([r for r in duel.records("state") if r["data"].get("start") == "go"]) == 1
+    assert duel.engine._client is None
+
+
+@pytest.mark.parametrize("at_running", [False, True])
+@pytest.mark.parametrize("prerequisite", ["contract", "probe", "rules"])
+def test_p12_revalidates_prerequisites_before_each_transition(
+    engine_rig, monkeypatch, at_running, prerequisite,
+):
+    duel = Duel(engine_rig)
+    authorize_no_hold_start(duel)
+    match = duel.engine._match
+    if at_running:
+        p12_resolve_arrivals(duel)
+        assert engine_rig.wait("countdown", "error")["phase"] == "countdown"
+    if prerequisite == "contract":
+        monkeypatch.setattr(match, "verify", lambda caps: ["contrat P12 rompu"])
+    elif prerequisite == "probe":
+        monkeypatch.setattr(match, "_failed_probes",
+                            lambda now: engine_module._Refusal("lobby", "sonde P12 refusée"))
+    else:
+        monkeypatch.setattr(match, "_rules_refusal",
+                            lambda: engine_module._Refusal("lobby", "règles P12 modifiées"))
+    if at_running:
+        duel.at(engine_rig.runtime["countdown_s"])
+    elif prerequisite != "probe":
+        for side in SIDES:
+            duel.mods[side].cmd_result(duel.join(side), "applied", spawned=1)
+    assert engine_rig.wait("error")["phase"] == "error"
+    assert "running" not in duel.phases()
+    if not at_running:
+        assert "countdown" not in duel.phases()
+
+
+@pytest.mark.parametrize("phase", ["countdown", "running"])
+def test_p12_transition_fsync_leaves_state_reads_available(engine_rig, monkeypatch, phase):
+    duel = Duel(engine_rig)
+    authorize_no_hold_start(duel)
+    match = duel.engine._match
+    if phase == "running":
+        p12_resolve_arrivals(duel)
+        assert engine_rig.wait("countdown", "error")["phase"] == "countdown"
+    entered, resume, read = threading.Event(), threading.Event(), threading.Event()
+    write = match._journal.write
+
+    def slow(type_, data, side, mt):
+        if type_ == "state" and data.get("phase") == phase:
+            entered.set()
+            assert resume.wait(WAIT_S)
+        return write(type_, data, side, mt)
+
+    monkeypatch.setattr(match._journal, "write", slow)
+    reader = threading.Thread(target=lambda: (duel.engine.snapshot(), read.set()))
+    try:
+        if phase == "running":
+            duel.clock.now = L_S + engine_rig.runtime["countdown_s"]
+        else:
+            for side in SIDES:
+                duel.mods[side].cmd_result(duel.join(side), "applied", spawned=1)
+        assert entered.wait(WAIT_S)
+        reader.start()
+        assert read.wait(WAIT_S), "transition fsync held Engine.lock"
+    finally:
+        resume.set()
+        if reader.ident is not None:
+            reader.join(WAIT_S)
+    assert engine_rig.wait(phase, "error")["phase"] == phase
+
+
+def test_p12_engine_contains_only_the_retained_hold_formatters():
+    import ast
+
+    tree = ast.parse(inspect.getsource(engine_module))
+    definitions = {node.name for node in ast.walk(tree)
+                   if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))}
+    assert not any("hold" in name or "release" in name for name in definitions
+                   if name not in {"held_player", "_release_ports", "_report_release"})
+    assert {name for name in vars(engine_module) if name.startswith("HOLD")} == {"HOLD_CALLS"}
+    calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call)
+             and isinstance(node.func, ast.Name) and node.func.id == "held_player"]
+    assert calls == []
