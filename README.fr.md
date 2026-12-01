@@ -2,9 +2,9 @@
 
 *Français — [English version](README.md)*
 
-> ⚠️ **Prototype de concept — aucun duel réel n'a encore été joué.** Les serveurs, le mod et le
-> contrat sont prouvés sur le vrai jeu sous Linux ; tout ce qui demande un joueur, et Windows au-delà
-> de ses machines de CI, reste à constater.
+> ⚠️ **Prototype de concept — aucune manche phase-4 à deux joueurs n'a encore été validée.**
+> Les serveurs, le mod et le contrat ont été testés sur le vrai jeu sous Linux. Le parcours phase-4
+> complet à deux joueurs et le jeu sur un vrai bureau Windows restent à vérifier.
 
 Deux parties solo de Project Zomboid, reliées par un arbitre local : les joueurs ne se croisent
 jamais, mais **chaque action de l'un devient une pression dans le monde de l'autre**. Un zombie tué
@@ -71,8 +71,8 @@ sert de `StartServer64.bat` quand ce script existe.
    votre place. Si vous avez refermé l'invite, votre invité n'entrera pas : ouvrez *Sécurité Windows*,
    *Pare-feu et protection du réseau*, *Autoriser une application via le pare-feu*.
 6. **Invitez votre adversaire** depuis le lobby : `Copy link`, ou `Save launcher` pour obtenir
-   `pz-duel-join.bat`. Par défaut, le lanceur ne demande rien : votre invité le lance, il installe le
-   mod et ouvre le jeu sur le duel. **Ce fichier contient le mot de passe du serveur** : envoyez-le
+   `pz-duel-join.bat`. Par défaut, le lanceur ne demande rien : votre invité le lance, il prépare le
+   mod, attend le go commun, puis installe le mod et ouvre le jeu sur le duel. **Ce fichier contient le mot de passe du serveur** : envoyez-le
    par un canal privé, et supprimez-le après la partie. Rien ne le vérifie non plus : voir
    [Le code du lanceur](#le-code-du-lanceur-en-option-éteint-par-défaut) pour ce que cela laisse sans
    protection.
@@ -90,15 +90,8 @@ sert de `StartServer64.bat` quand ce script existe.
    dictez — un clic le copie), puis le lien avec `Copy link` et `Save launcher` (ce que vous envoyez).
    Le QR est replié derrière *Show the QR code (phone)* : il ne sert qu'à un téléphone. Le jeton
    d'invitation n'est plus affiché.
-   Le bouton principal indique `Waiting for your opponent…` (grisé) tant que votre adversaire n'est
-   pas connecté : chaque monde est figé tant que personne n'y joue (`PauseEmpty=true`), et rejoindre
-   le vôtre plus tôt le ferait tourner seul. Dès que l'invité est identifié, il devient
-   `Open the game` et vous connecte à votre propre serveur ; quand vous êtes tous les deux là, il
-   indique `Starting the duel…` : le duel part tout seul.
-   **Le monde du premier arrivé continue de tourner.** Le joueur déjà connecté peut bouger et
-   reste exposé aux dangers du jeu pendant l'attente. La pause des serveurs vides (`PauseEmpty=true`)
-   ne protège pas un joueur connecté. Le décompte attend que les deux joueurs soient identifiés
-   et que les vérifications de départ soient terminées.
+   Cliquez sur `Ready` pour enregistrer votre préparation et attendre le go commun ; le
+   [parcours de préparation et de reprise](#préparation-go-et-reprise-phase-4) ci-dessous vaut pour les deux joueurs.
 7. **Partez par `Quit`** dans la page. Si vous fermez simplement l'onglet du navigateur, PZ Duel se
    ferme seul quand plus personne ne l'a regardé depuis `idle_quit_s` (120 s par défaut, réglé dans
    `service/runtime.json` ; `0` le désactive) : fermer l'onglet suffit à déclencher ce compte à
@@ -139,13 +132,88 @@ dossier `matches` et le verrou d'instance unique (avec le port où il écoute).
    fichier reçu d'une personne de confiance. Par défaut, il ne demande rien. Si l'hôte a annoncé un
    code, il redemande le code : tapez-le, puis Entrée ; dans ce cas, un lanceur qui ne le demande pas
    a été remplacé.
-4. Il installe le mod, lance le jeu connecté à l'hôte, et attend quelques secondes pour vérifier que le
-   jeu tourne toujours. S'il ne trouve pas le jeu, il demande le dossier. En cas d'échec, ou si le jeu
+4. Il trouve le jeu, valide le mod dans un dossier temporaire, enregistre la préparation et affiche
+   le temps restant hors des mondes. Après go, il installe le mod, lance le jeu connecté à l’hôte
+   et attend quelques secondes pour vérifier que le jeu tourne toujours. S'il ne trouve pas le jeu, il demande le dossier. En cas d'échec, ou si le jeu
    se ferme aussitôt, votre mod existant est remis tel quel et la fenêtre reste ouverte le temps de
    lire pourquoi : 30 secondes par défaut, jusqu'à l'appui sur une touche quand le code est allumé.
    En cas de succès, le mod `duelcore` qu'il a remplacé n'est pas supprimé : il est gardé dans
    `Zomboid\duelcore.previous`, dans votre dossier utilisateur, et la fenêtre dit comment y revenir.
 5. **Supprimez `pz-duel-join.bat` après la partie** : il contient le mot de passe du serveur.
+
+### Préparation, go et reprise (phase-4)
+
+En mode hôte, cliquez sur **`Ready`** même sans invité connecté. Les contrôles du jeu local et du mod
+installé précèdent l'enregistrement de la préparation de A. Le bouton devient
+`Waiting for opponent readiness`, puis `Starting the game` après le go commun. En mode arbitre,
+l'opérateur envoie une invitation distincte à A et B, suit leurs deux préparations et prend les mêmes
+décisions de délai/contournement ; aucun lancement local n'est proposé (`no_local_player`).
+
+Les nouveaux lanceurs, **avec et sans vérification du code**, trouvent le jeu, valident le mod dans un
+dossier temporaire, signalent la préparation puis affichent l'attente hors des mondes jusqu'au go du
+service. Aucun parcours pris en charge n'exécute `+connect` avant autorisation. La vérification
+SHA-256 reste éteinte par défaut ; activée, elle refuse un code erroné avant installation, préparation
+ou lancement. Préparation, permission de lancer, processus actif et connexion observée sont distincts.
+
+Le décompte ne commence que si les **deux joueurs sont actuellement observés connectés**, le go commun
+est émis, les contrôles de contrat et les sondes réussissent et aucune décision n'est en attente.
+La présence est revérifiée **avant de passer en running**. Le go libère les deux parcours sans rendre
+leurs temps de chargement identiques. **Dès qu'un joueur se connecte, son monde tourne et peut le
+blesser avant le décompte.** `PauseEmpty=true` ne met en pause qu'un serveur vide : il n'y a **aucune
+protection contre les blessures** pour un joueur connecté, pendant l'arrivée ou le décompte.
+L'ancien maintien du mouvement, de la santé et du temps a été retiré.
+
+Valeurs par défaut dans `service/runtime.json` (le service calcule le temps restant avec son horloge
+monotone) :
+
+- `go_timeout_s` = `120 s` : préparation depuis l'ouverture du lobby jouable, puis intervalle d'arrivée
+  distinct depuis le go. Ouvrir le lanceur plus tard ne redonne pas un délai de préparation entier.
+- `go_poll_s` = `1 s` : interrogation du statut de départ.
+- `go_request_timeout_s` = `5 s` : chaque requête de préparation/statut ; distinct du délai UPnP.
+- `countdown_s` = `3 s` : décompte après les contrôles de connexion et de départ ci-dessus.
+
+À chaque expiration de 120 secondes, le lobby verrouille le dépassement et nomme les préparations ou
+connexions manquantes. Choisissez explicitement **`Cancel start`** (annuler) ou
+**`Continue in degraded mode`** (continuer en mode dégradé). Une **préparation tardive** est enregistrée
+sans lever le verrou ni lancer automatiquement le jeu. Continuer après expiration de la préparation
+permet le go même avec une préparation manquante et reste dégradé même si tout le monde est devenu prêt
+entre-temps ; tout contournement en attente exige encore son approbation propre. Continuer après
+expiration de l'arrivée ouvre un nouvel intervalle d'arrivée de 120 secondes depuis cette décision
+et redonne accès au **même go**. Toute expiration suivante exige une **nouvelle décision de l’hôte**.
+Cela n'émet jamais un autre go et ne répète aucun lancement de client géré par le service.
+Une expiration **ne rappelle pas** un lancement de client déjà autorisé. Les deux connexions restent
+nécessaires pour le décompte.
+
+Un lanceur qui voit le délai verrouillé termine son attente sans lancer le jeu. Contactez l'hôte ;
+après continuation, rouvrez le **même fichier du lobby courant** pour enregistrer la préparation de
+façon idempotente et récupérer l'autorisation actuelle. Une **erreur réseau** ou une réponse invalide
+est expliquée et n'autorise aucun lancement : vérifiez la connexion avec l'hôte, puis rouvrez ce
+fichier pour réessayer. Si le lobby a été annulé, terminé, arrêté, remplacé ou mis en erreur, demandez
+le **nouveau fichier et le code optionnel**.
+
+Une connexion manuelle ou un lanceur antérieur à la phase-4 (**legacy**) peut arriver trop tôt.
+Le service accepte la connexion sans expulsion au seul motif du contournement, marque le camp et la
+cause comme dégradés et, avant go, bloque les parcours pris en charge jusqu'à l'approbation explicite
+annuler/continuer, même avec deux préparations explicites. Approuver le contournement ne compte ce camp
+comme implicitement prêt que pendant sa connexion, sans changer sa préparation explicite ni
+l'**échéance initiale de préparation**. Un contournement observé pour la première fois après go
+consigne sa cause sans nouveau go ni renouvellement de l'intervalle d'arrivée. Les causes persistent
+pendant le match et restent dans son journal.
+
+À **chaque revanche**, téléchargez et envoyez le nouveau fichier phase-4 et son code optionnel pour
+chaque camp distant. Les anciens fichiers phase-4 refusent le lobby terminé malgré les **identifiants
+de jeu conservés** ; leurs octets et codes changent avec l'invitation. Seuls les fichiers legacy ou
+les connexions manuelles réutilisent ces identifiants si l'adresse et les ports correspondent encore,
+avec le traitement du contournement ci-dessus. Retaper l'ancien mot de passe dans un nouveau duel
+ne réactive pas l'autorité phase-4.
+
+Pour l'API : les actions locales protégées de `POST /api/action`, `ready` et la compatibilité
+`open_game`, utilisent la même autorisation de départ ; `continue_start` et `cancel` portent les
+décisions de l'opérateur. `POST /<token>/ready` et `GET /<token>/start` ne servent que le camp et le
+lobby courant de l'invitation et n'offrent jamais la continuation de l'hôte. `/api/state` expose
+préparations explicites/implicites approuvées, présence, phase, go, temps restant, verrou, décision en
+attente et causes dégradées persistantes. Préparation, go, dépassement, contournement et continuation
+sont journalisés sans secrets d'invitation ; les interrogations ne répètent pas ces transitions.
 
 ### Le code du lanceur (en option, éteint par défaut)
 
@@ -363,11 +431,22 @@ les défauts de ce preset), et `Valeurs par défaut` les remet.
 
 ### Revanche ou nouveau duel
 
-- **Revanche** (`Revanche`) : un `.bat` déjà envoyé reste valide, tant que votre adresse n'a pas changé.
-  L'ancien lien ne marche plus, mais votre invité peut simplement relancer le même `.bat`.
-- **Nouveau duel** (`Nouveau duel`) : un nouveau duel peut périmer un `.bat` déjà envoyé, car un nouveau
-  mot de passe est tiré. Dans ce cas, il faut renvoyer le nouveau `.bat`. Saisir l'ancien mot de passe
-  dans le formulaire du duel garde l'ancien `.bat` valide.
+- **Revanche** (`Revanche`) : les identifiants de jeu sont conservés, mais chaque invitation phase-4
+  est renouvelée. Téléchargez et envoyez le nouveau `.bat` et son code optionnel à chaque joueur
+  distant. L'ancien lien et le fichier phase-4 n'autorisent plus le lancement.
+- **Nouveau duel** (`Nouveau duel`) : envoyez aussi le nouveau fichier phase-4 et son code optionnel.
+  Réutiliser l'ancien mot de passe du serveur ne rétablit pas l'autorité d'un lobby terminé.
+- **Compatibilité legacy uniquement** : un fichier legacy `.bat` déjà envoyé reste valide
+  si adresse, ports et identifiants conservés correspondent encore. Pour les fichiers legacy, un
+  nouveau duel peut périmer un `.bat` déjà envoyé en changeant le mot de passe ; il faut alors
+  renvoyer le nouveau `.bat`. Les connexions manuelles peuvent aussi réutiliser les identifiants.
+  Ces contournements restent dégradés et exigent une approbation avant go.
+  Cette réutilisation ne s'applique jamais aux fichiers phase-4.
+
+Les [archives de campagne phase-4](docs/campaigns/phase4/plan.md) réunissent la spec/le plan approuvés,
+le brief et les constats inchangés et le [registre de duel réel](docs/campaigns/phase4/real-duel.md)
+(R8, AC17–AC18). AC18 reste incomplet jusqu'aux observations de deux joueurs réels en P18 ; une
+procédure ou des tests automatisés réussis ne prouvent pas une manche terminée sans blessure préalable.
 
 ## Essayer depuis les sources (sans Project Zomboid)
 
@@ -382,7 +461,8 @@ python3 -m service.main            # ouvre http://127.0.0.1:8765/
 Python **≥ 3.12**, aucune dépendance : le service est en bibliothèque standard uniquement.
 
 Parcours : `Configurer un duel` → preset **Démo 90 s** → `Launch duel` → dans le lobby,
-`Simuler l'adversaire`. Tout ce qui est simulé est annoncé comme tel.
+`Ready` et `Simuler l'adversaire` dans n'importe quel ordre → go commun → arrivées simulées et décompte.
+Tout ce qui est simulé est annoncé comme tel.
 
 ## Mode réel depuis les sources
 

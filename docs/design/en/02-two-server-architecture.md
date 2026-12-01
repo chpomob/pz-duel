@@ -2,7 +2,29 @@
 
 *English — [version française](../fr/02-archi-deux-serveurs.md)*
 
-Decision: **architecture B**, host = one of the players' machines. Two PZ dedicated servers (one world each) + a local arbiter + two clients. Solo disappears from the setup: each “match” is a dedicated server for one player.
+Decision: **architecture B**. One computer runs two dedicated PZ servers (one world per player)
+and the local referee. It may also play side A (host mode), or host two remote players (referee mode).
+The phase-4 start contract linked below describes current behavior (R1–R6, R8; AC1–AC17).
+
+### Readiness, go and recovery (phase-4)
+
+The current start contract (R1–R6, R8; AC1–AC17) is maintained in the user guide's
+[readiness, go and recovery section](../../../README.md#readiness-go-and-recovery-phase-4).
+Refer there for readiness and launch authorization, countdown conditions, timeout recovery,
+legacy bypass handling, rematch invitations and the API contract.
+
+Implementation: `service/engine.py` coordinates decisions and countdown; `service/share.py` serves
+side-bound invitations; `service/guest_launcher.py` gates both generated variants; `ui/app.js`
+renders the start projection. See the [English user guide](../../../README.md) for installation
+and network setup and the [campaign evidence record](../../campaigns/phase4/real-duel.md) for
+R8/AC17–AC18. The [approved spec](../../campaigns/phase4/spec.md),
+[plan](../../campaigns/phase4/plan.md), brief and findings remain together. AC18 is incomplete
+until actual P18 play supplies evidence; automated checks and this procedure cannot prove it.
+
+The numbered sections retain the original design exploration and estimates, except the configuration
+and clock notes updated below. Proposed pause/restart options and spike timings are historical
+planning, not implemented guarantees. Current start/recovery behavior is specified in the linked
+user guide.
 
 ---
 
@@ -11,10 +33,10 @@ Decision: **architecture B**, host = one of the players' machines. Two PZ dedica
 | Concept constraint | In solo (arch. A) | With two servers (arch. B) |
 |---|---|---|
 | Forbid time acceleration | Must be enforced by a mod (`setGameSpeed` in a loop) | **Free**: in multiplayer, the client's speed/pause UI is disabled. Proof in the installed game: `media/lua/client/ISUI/SpeedControlsHandler.lua` line 5 — `if isClient() then return; end` |
-| Synchronise the clocks | Master clock + permanent freeze/unfreeze of both games | Both servers start from the same date/time (`StartYear/Month/Day/Time`) and the same `DayLength` → same clock, advancing at the same real-world rate. No more freezing to drive |
-| Install the mod on players' machines | Mod + agent on every PC | The server declares its Workshop mods, the client subscribes and joins. Zero installer |
+| Synchronise the clocks | Master clock + permanent freeze/unfreeze of both games | Both servers start from the same date/time (`StartYear/Month/Day/Time`) and the same `DayLength` → same configured rate; arrival skew can offset clocks. Empty servers pause; see §5 |
+| Install the mod on players' machines | Mod + agent on every PC | The launcher stages the bundled mod, waits for go, installs it and connects; no Workshop publication required |
 | Prevent save editing | Impossible in solo | The host owns the saves; players do not touch them |
-| Mid-match pause | Native (menu) but must be propagated | To build (see §6) |
+| Mid-match pause | Native (menu) but must be propagated | No connected-player pause; see the phase-4 start contract above and historical options in §6 |
 | Machine powered on during the match | Two player PCs | The host PC must stay on (SPOF accepted among friends) |
 
 What it costs in exchange: two server processes to operate, the known fragility of mods in B42 multiplayer, and two new cases — server-side kill attribution and pause.
@@ -26,10 +48,10 @@ What it costs in exchange: two server processes to operate, the known fragility 
 ```
         Host PC (Ryzen 7 7700 / 31 GB / 1 Gb)                     Player 2 PC
 ┌──────────────────────────────────────────────────────┐  ┌──────────────────┐
-│  Server A  (servername=duelA, Port=16261)            │  │ PZ client        │
-│   world A ── duel mod ── duelA_status.txt            │  │ + duel HUD mod   │
+│  Server A  (servername=duelA, Port=17261)            │  │ PZ client        │
+│   world A ── duel mod ── duelA_status.txt            │  │ + duelcore       │
 │                              duelA_out.txt ◄─────────┼──┤                  │
-│  Server B  (servername=duelB, Port=16271)            │  │                  │
+│  Server B  (servername=duelB, Port=17271)            │  │                  │
 │   world B ── duel mod ── duelB_status.txt            │  │                  │
 │                              duelB_out.txt ◄─────────┼──┤                  │
 │                                                      │  │                  │
@@ -57,13 +79,13 @@ Files `~/Zomboid/Server/duelA.ini` and `duelB.ini` (created by `-servername`), w
 ```
 # duelA.ini                    # duelB.ini
 PublicName=Duel A              PublicName=Duel B
-Port=16261                     Port=16271
+Port=17261                     Port=17271
 RCONPort=27015                 RCONPort=27016
 RCONPassword=<fort, différent> RCONPassword=<fort, différent>
-PauseEmpty=false               PauseEmpty=false
+PauseEmpty=true                PauseEmpty=true
 UPnP=false                     UPnP=false
-Mods=duelcore;duelhud          Mods=duelcore;duelhud
-WorkshopItems=<ids>            WorkshopItems=<ids>
+Mods=duelcore                  Mods=duelcore
+WorkshopItems=                 WorkshopItems=
 ```
 
 `SandboxVars` (the critical point for fairness) — same values on both sides, starting with:
@@ -77,13 +99,15 @@ Worth knowing: these options are **numbered presets** (`DayLength = 4`), not fre
 Startup (Linux, SteamCMD dedicated server app 380870):
 
 ```
-./start-server.sh -servername duelA -port 16261
-./start-server.sh -servername duelB -port 16271
+./start-server.sh -servername duelA -port 17261
+./start-server.sh -servername duelB -port 17271
 ```
 
-Both must be started **together, before the match begins**: that is what guarantees the identical clock. Restarting one without the other introduces drift (see §5).
+Both servers are prepared before the playable lobby. They remain empty with `PauseEmpty=true`
+while supported clients await go. Their first connections can occur at different times; starting
+the servers together does not guarantee identical active clocks. See §5 for drift handling.
 
-Network: 4 UDP ports to open/forward (16261/16262 and 16271/16272). Behind a CGNAT you need a VPS or a tunnel; plan for that case from the documentation stage.
+Network: 4 UDP ports to open/forward (17261/17262 and 17271/17272). Behind a CGNAT you need a VPS or a tunnel; plan for that case from the documentation stage.
 
 ---
 
@@ -118,20 +142,14 @@ The mod writes compact lines into `duelX_out.txt` (one per event, buffered and f
 
 ## 5. Clock: what is guaranteed, what drifts
 
-Guaranteed by construction:
-1. same start date/time (identical SandboxVars);
-2. same `DayLength`;
-3. advance tied to real time, with no client-side acceleration possible (`isClient()` in `SpeedControlsHandler`).
+Both sides share configured start date/time and `DayLength`. With `PauseEmpty=true`, a world pauses
+while empty and runs on its first connection. Arrival skew, disconnects, server restarts and host load
+can offset their clocks; common go is not clock synchronization or injury prevention.
 
-Real sources of drift:
-- restart of a single server (crash, update, `quit`);
-- `PauseEmpty=true`: if a player disconnects, **that** world stops and the other keeps going → immediate drift. Hence `PauseEmpty=false` and a disconnection policy on the arbiter side;
-- host machine asleep / extreme load (tick slowdown).
-
-Handling:
-- the arbiter compares `worldAgeHours` on both sides every 10 s and alerts beyond ±30 s of game time;
-- fine correction possible via `GameTime:setTimeOfDay()` / `setDay/setMonth/setYear` on the lagging server (visible jump, preferably done at dawn and out of combat) — **to be validated in a spike**: it is not yet known whether a clock setter on a server mid-game is clean (queues, crops, scheduled spawns);
-- failing a clean correction, the fallback rule is: match invalidated and restarted from the last common save. That is acceptable among friends, not for a ladder.
+The referee opens the drift baseline at `running`, suspends the affected side on disconnect or
+restart and rebases it on return. It does not depend on a hold/release command and does not restore
+world time or health. The match timer and the two world clocks are separate. Historical proposals
+for clock setters or save-based rollback below are not promises of current recovery behavior.
 
 ---
 

@@ -1,6 +1,31 @@
 # Archange « deux serveurs » — conception détaillée
 
-Décision : **architecture B**, hôte = machine d'un des joueurs. Deux serveurs dédiés PZ (un monde chacun) + un arbitre local + deux clients. Le solo disparaît du montage : chaque « partie » est un serveur dédié à un joueur.
+*Français — [English version](../en/02-two-server-architecture.md)*
+
+Décision : **architecture B**. Un ordinateur héberge deux serveurs PZ dédiés (un monde par joueur)
+et l'arbitre local. Il peut aussi jouer le camp A (mode hôte) ou recevoir deux joueurs distants
+(mode arbitre). Le contrat de départ phase-4 lié ci-dessous décrit le comportement actuel
+(R1–R6, R8 ; AC1–AC17).
+
+### Préparation, go et reprise (phase-4)
+
+Le contrat de départ actuel (R1–R6, R8 ; AC1–AC17) est maintenu dans la section
+[préparation, go et reprise du guide](../../../README.fr.md#préparation-go-et-reprise-phase-4).
+Consultez-la pour la préparation et l'autorisation de lancement, les conditions du décompte,
+la reprise après expiration, les contournements legacy, les invitations de revanche et le contrat API.
+
+Implémentation : `service/engine.py` coordonne décisions et décompte ; `service/share.py` sert les
+invitations par camp ; `service/guest_launcher.py` bloque les deux variantes jusqu'au go ; `ui/app.js`
+affiche la projection de départ. Le [guide français](../../../README.fr.md) détaille installation
+et réseau ; le [registre de campagne](../../campaigns/phase4/real-duel.md) suit R8/AC17–AC18.
+La [spec approuvée](../../campaigns/phase4/spec.md), le [plan](../../campaigns/phase4/plan.md),
+le brief et les constats restent réunis. AC18 reste incomplet jusqu'aux observations réelles de P18 ;
+les tests automatisés et cette procédure ne le prouvent pas.
+
+Les sections numérotées conservent l'exploration initiale et ses estimations, sauf les notes de
+configuration et d'horloge actualisées ci-dessous. Les options de pause/reprise et les durées des
+spikes sont des propositions historiques, pas des garanties implémentées. Le départ et la reprise
+actuels sont décrits dans le guide lié ci-dessus.
 
 ---
 
@@ -9,10 +34,10 @@ Décision : **architecture B**, hôte = machine d'un des joueurs. Deux serveurs 
 | Contrainte du concept | En solo (archi A) | En deux serveurs (archi B) |
 |---|---|---|
 | Interdire l'accélération du temps | À imposer par mod (`setGameSpeed` en boucle) | **Gratuit** : en multi, l'UI vitesse/pause du client est désactivée. Preuve dans le jeu installé : `media/lua/client/ISUI/SpeedControlsHandler.lua` ligne 5 — `if isClient() then return; end` |
-| Synchroniser les horloges | Horloge maître + gel/dégel permanent des deux jeux | Les deux serveurs partent de la même date/heure (`StartYear/Month/Day/Time`) et du même `DayLength` → même horloge, avance au même rythme réel. Plus de gel à piloter |
-| Installer le mod chez les joueurs | Mod + agent sur chaque PC | Le serveur déclare ses mods Workshop, le client souscrit et rejoint. Zéro installeur |
+| Synchroniser les horloges | Horloge maître + gel/dégel permanent des deux jeux | Les deux serveurs partent de la même date/heure (`StartYear/Month/Day/Time`) et du même `DayLength` → même rythme configuré ; les arrivées décalent les horloges. Les serveurs vides se mettent en pause ; voir §5 |
+| Installer le mod chez les joueurs | Mod + agent sur chaque PC | Le lanceur prépare le mod embarqué, attend le go, l'installe puis connecte ; pas de publication Workshop nécessaire |
 | Empêcher l'édition des saves | Impossible en solo | L'hôte possède les saves ; les joueurs n'y touchent pas |
-| Pause en cours de match | Native (menu) mais à propager | À construire (voir §6) |
+| Pause en cours de match | Native (menu) mais à propager | Aucune pause du joueur connecté ; voir le contrat phase-4 ci-dessus et les options historiques en §6 |
 | Machine allumée pendant le match | Deux PC de joueurs | Le PC hôte doit rester allumé (SPOF assumé entre amis) |
 
 Ce que ça coûte en échange : deux processus serveur à opérer, la fragilité connue des mods en multi B42, et deux cas nouveaux — l'attribution des kills côté serveur et la pause.
@@ -24,10 +49,10 @@ Ce que ça coûte en échange : deux processus serveur à opérer, la fragilité
 ```
         PC hôte (Ryzen 7 7700 / 31 Go / 1 Gb)                    PC joueur 2
 ┌────────────────────────────────────────────────────┐      ┌──────────────────┐
-│  Serveur A  (servername=duelA, Port=16261)         │      │  Client PZ       │
-│   monde A ── mod duel ── duelA_status.txt          │      │  + mod HUD       │
+│  Serveur A  (servername=duelA, Port=17261)         │      │  Client PZ       │
+│   monde A ── mod duel ── duelA_status.txt          │      │  + duelcore      │
 │                                   duelA_out.txt ◄──┼──┐   └────────┬─────────┘
-│  Serveur B  (servername=duelB, Port=16271)         │  │            │
+│  Serveur B  (servername=duelB, Port=17271)         │  │            │
 │   monde B ── mod duel ── duelB_status.txt          │  │            │
 │                                   duelB_out.txt ◄──┼──┤            │
 │                                                    │  │            │
@@ -37,7 +62,7 @@ Ce que ça coûte en échange : deux processus serveur à opérer, la fragilité
 │   • RCON localhost (save, quit, createhorde…)      │  │            │
 └────────────────────────────────────────────────────┘  │            │
         ▲ Client PZ de l'hôte ───────────────────────────┘            │
-        └───────────────────── UDP 16261/16262, 16271/16272 ──────────┘
+        └───────────────────── UDP 17261/17262, 17271/17272 ──────────┘
 ```
 
 - Les deux serveurs tournent sur le même PC, dossiers de save distincts (`-servername`), ports distincts.
@@ -57,13 +82,13 @@ Fichiers `~/Zomboid/Server/duelA.ini` et `duelB.ini` (créés par `-servername`)
 ```
 # duelA.ini                    # duelB.ini
 PublicName=Duel A              PublicName=Duel B
-Port=16261                     Port=16271
+Port=17261                     Port=17271
 RCONPort=27015                 RCONPort=27016
 RCONPassword=<fort, différent> RCONPassword=<fort, différent>
-PauseEmpty=false               PauseEmpty=false
+PauseEmpty=true                PauseEmpty=true
 UPnP=false                     UPnP=false
-Mods=duelcore;duelhud          Mods=duelcore;duelhud
-WorkshopItems=<ids>            WorkshopItems=<ids>
+Mods=duelcore                  Mods=duelcore
+WorkshopItems=                 WorkshopItems=
 ```
 
 `SandboxVars` (le point critique pour l'équité) — mêmes valeurs des deux côtés, à commencer par :
@@ -77,13 +102,15 @@ WorkshopItems=<ids>            WorkshopItems=<ids>
 Démarrage (Linux, serveur dédié SteamCMD app 380870) :
 
 ```
-./start-server.sh -servername duelA -port 16261
-./start-server.sh -servername duelB -port 16271
+./start-server.sh -servername duelA -port 17261
+./start-server.sh -servername duelB -port 17271
 ```
 
-Les deux doivent être lancés **ensemble, avant le début du match** : c'est ce qui garantit l'horloge identique. Un redémarrage de l'un sans l'autre introduit une dérive (voir §5).
+Les deux serveurs sont préparés avant le lobby jouable. Ils restent vides avec `PauseEmpty=true`
+pendant l'attente du go des clients pris en charge. Leurs premières connexions peuvent être décalées ;
+lancer les serveurs ensemble ne garantit pas des horloges actives identiques. Voir §5 pour la dérive.
 
-Réseau : 4 ports UDP à ouvrir/rediriger (16261/16262 et 16271/16272). Derrière un CGNAT, il faut un VPS ou un tunnel ; prévoir ce cas dès la doc.
+Réseau : 4 ports UDP à ouvrir/rediriger (17261/17262 et 17271/17272). Derrière un CGNAT, il faut un VPS ou un tunnel ; prévoir ce cas dès la doc.
 
 ---
 
@@ -118,20 +145,16 @@ Le mod écrit des lignes compactes dans `duelX_out.txt` (une par événement, bu
 
 ## 5. Horloge : ce qui est garanti, ce qui dérive
 
-Garanti par construction :
-1. même date/heure de départ (SandboxVars identiques) ;
-2. même `DayLength` ;
-3. avance liée au temps réel, sans accélération possible côté client (`isClient()` dans `SpeedControlsHandler`).
+Les deux camps partagent date/heure de départ configurée et `DayLength`. Avec `PauseEmpty=true`, un
+monde se met en pause à vide et tourne dès sa première connexion. Décalage d'arrivée, déconnexions,
+redémarrages et charge de l'hôte peuvent décaler leurs horloges ; le go commun ne synchronise pas
+les horloges et n'empêche pas les blessures.
 
-Sources de dérive réelles :
-- redémarrage d'un seul serveur (crash, mise à jour, `quit`) ;
-- `PauseEmpty=true` : si un joueur se déconnecte, **ce** monde s'arrête et l'autre continue → dérive immédiate. D'où `PauseEmpty=false` et une politique de déconnexion côté arbitre ;
-- machine hôte en veille / charge extrême (ralentissement du tick).
-
-Traitement :
-- l'arbitre compare `worldAgeHours` des deux côtés toutes les 10 s et alerte au-delà de ±30 s de jeu ;
-- correction fine possible via `GameTime:setTimeOfDay()` / `setDay/setMonth/setYear` sur le serveur en retard (saut visible, à faire de préférence à l'aube et hors combat) — **à valider en spike** : on ne sait pas encore si un setter d'horloge sur un serveur en cours de partie est propre (files d'attente, cultures, spawns planifiés) ;
-- à défaut de correction propre, la règle de secours est : match invalidé et relancé depuis la dernière sauvegarde commune. C'est acceptable entre amis, pas pour un classement.
+L'arbitre ouvre le repère de dérive à `running`, suspend le camp affecté lors d'une déconnexion ou
+d'un redémarrage et repose le repère au retour. Il ne dépend d'aucune commande de maintien/libération
+et ne restaure ni l'heure du monde ni la santé. Le minuteur du match et les horloges des deux mondes
+sont distincts. Les propositions historiques ci-dessous de setters d'horloge ou de retour à une
+sauvegarde ne promettent pas ces comportements dans la reprise actuelle.
 
 ---
 

@@ -743,7 +743,14 @@ START_TERMS = {
         "firewall": r"Windows Firewall",
         "share port": r"share port",
         "bat ban": r"Do not post or distribute the `\.bat`",
-        "rematch keeps": r"Rematch[^\n]*\n?[^\n]*`\.bat` you already sent stays valid",
+        "rematch renews": (
+            r"game credentials are retained, but each phase-4 invitation is renewed"
+        ),
+        "old phase-4 revoked": r"The old link and phase-4 file no longer authorize launch",
+        "legacy reuse only": (
+            r"\*\*Legacy compatibility only\*\*: a legacy `\.bat` you already sent stays valid"
+            r" while its address, ports and retained credentials still match"
+        ),
         "new duel stales": r"new duel can make a `\.bat` you already sent stale",
         "send again": r"send the new `\.bat` again",
     },
@@ -752,7 +759,14 @@ START_TERMS = {
         "firewall": r"pare-feu Windows",
         "share port": r"port de partage",
         "bat ban": r"Ne publiez pas et ne diffusez pas le `\.bat`",
-        "rematch keeps": r"Revanche[^\n]*\n?[^\n]*`\.bat` déjà envoyé reste valide",
+        "rematch renews": (
+            r"les identifiants de jeu sont conservés, mais chaque invitation phase-4 est renouvelée"
+        ),
+        "old phase-4 revoked": r"L'ancien lien et le fichier phase-4 n'autorisent plus le lancement",
+        "legacy reuse only": (
+            r"\*\*Compatibilité legacy uniquement\*\* : un fichier legacy `\.bat` déjà envoyé reste valide"
+            r" si adresse, ports et identifiants conservés correspondent encore"
+        ),
         "new duel stales": r"nouveau duel peut périmer un `\.bat` déjà envoyé",
         "send again": r"renvoyer le nouveau `\.bat`",
     },

@@ -2,9 +2,9 @@
 
 *English — [version française](README.fr.md)*
 
-> ⚠️ **Concept prototype — not a single real duel has been played yet.** The servers, the mod and
-> the contract are proven against the real game on Linux; everything that needs a player, and Windows
-> beyond its CI runners, is still unverified.
+> ⚠️ **Concept prototype — no qualifying phase-4 two-player round has been verified yet.**
+> The servers, mod and contract have been tested against the real game on Linux. The complete phase-4
+> flow with two players and real Windows desktop play still require verification.
 
 Two separate Project Zomboid solo games, linked by a local referee: the players never meet, but
 **every action on one side becomes pressure in the other player's world**. One zombie killed on A
@@ -68,9 +68,10 @@ ships (`jre64\bin\java.exe`) and uses `StartServer64.bat` when that script is pr
    your guest will not get in: open *Windows Security*, *Firewall & network protection*, *Allow an app
    through firewall*.
 6. **Invite your opponent** from the lobby: `Copy link`, or `Save launcher` to get
-   `pz-duel-join.bat`. By default the launcher asks nothing: your guest runs it, it installs the mod
-   and opens the game on the duel. **That file contains the server password**: send it through a
-   private channel, and delete it after the game. Nothing checks it either: see
+   `pz-duel-join.bat`. By default the launcher asks nothing: your guest runs it, it prepares the mod,
+   waits for the common go, then installs the mod and opens the game on the duel.
+   **That file contains the server password**: send it through a private channel, and delete it
+   after the game. Nothing checks it either: see
    [The launcher code](#the-launcher-code-optional-off-by-default) for what that leaves unprotected.
    If you ticked *Check the launcher code (paranoid)* before launching, the lobby also shows a
    **verification code**: **read it aloud** to your guest, by voice, **separately from the link**,
@@ -85,15 +86,8 @@ ships (`jre64\bin\java.exe`) and uses `StartServer64.bat` when that script is pr
    click it to copy it), then the link with `Copy link` and `Save launcher` (what you send). The QR
    code is folded away behind
    *Show the QR code (phone)*: it only helps a phone. The invitation token is no longer shown.
-   The primary button reads `Waiting for your opponent…` (greyed out) until your opponent is
-   connected: each world is frozen while nobody plays in it (`PauseEmpty=true`), and joining yours
-   earlier would let it run alone. As soon as the guest is identified, it becomes `Open the game` and
-   joins your own server; once both of you are in, it reads `Starting the duel…`: the duel starts by
-   itself.
-   **The first arrival's world keeps running.** The player already connected can move and remains
-   exposed to the game's dangers while waiting. Pausing empty servers (`PauseEmpty=true`) does not
-   protect a connected player. The countdown waits until both players are identified and the start
-   checks are complete.
+   Click `Ready` to record your readiness and wait for the common go; the detailed
+   [readiness and recovery flow](#readiness-go-and-recovery-phase-4) below applies to both players.
 7. **Leave with `Quit`** in the page. If you just close the browser tab, PZ Duel closes by itself
    once nobody has looked at it for `idle_quit_s` (120 s by default, set in `service/runtime.json`;
    `0` turns it off): closing the tab is enough to start that countdown. It **never** happens during
@@ -130,13 +124,81 @@ single-instance lock (with the port it listens on).
    then **Run anyway**. Only do this for a file from someone you trust. By default it asks nothing.
    If the host announced a code, it asks for the code again: type it, then press Enter; in that
    case, a launcher that does not ask for it was replaced.
-4. It installs the mod, starts the game connected to the host, and waits a few seconds to check that
-   the game keeps running. If it cannot find the game, it asks for the folder. If anything fails, or
-   the game closes at once, your existing mod is put back as it was and the window stays open long
+4. It finds the game, validates/stages the mod, records readiness and displays the remaining wait
+   outside the worlds. After go, it installs the mod, starts the game connected to the host, and
+   waits a few seconds to check that the game keeps running. If it cannot find the game, it asks
+   for the folder. If anything fails, or the game closes at once, your existing mod is put back as
+   it was and the window stays open long
    enough to read why: 30 seconds by default, until you press a key when the code is on. When
    it succeeds, the `duelcore` mod it replaced is not deleted: it is kept in
    `Zomboid\duelcore.previous`, in your user folder, and the window says how to go back to it.
 5. **Delete `pz-duel-join.bat` after the game**: it contains the server password.
+
+### Readiness, go and recovery (phase-4)
+
+In host mode, click **`Ready`** even if the guest is not connected. It checks the local game and
+installed mod, then records side A's readiness. The button becomes `Waiting for opponent readiness`,
+then `Starting the game` after the common go. In referee mode the operator sends a separate invitation
+to A and B, watches both readiness states and makes the same timeout/bypass decisions; there is no
+local launch (`no_local_player`).
+
+New launchers, **with and without code verification**, find the game and validate/stage the mod,
+submit readiness, then visibly wait outside the worlds for the service's go. No supported path runs
+`+connect` before authorization. The optional SHA-256 check stays off by default; when enabled, a
+wrong code is refused before installation, readiness or launch. Readiness, permission to launch, a
+running process and an observed connection are separate facts.
+
+The countdown starts only when **both players are currently observed connected**, the common go is
+issued, contract/probe checks pass and no decision is pending. Presence is checked again **before
+entering running**. Go releases both paths; it cannot make loading times identical.
+**Once a player connects, their world runs and can injure them before countdown.**
+`PauseEmpty=true` pauses only an empty server: there is **no injury protection** for a connected
+player, during arrival or countdown. The old movement/health/time hold has been removed.
+
+Defaults in `service/runtime.json` (the service computes remaining time with its monotonic clock):
+
+- `go_timeout_s` = `120 s`: readiness from the opening of the playable lobby, then a separate arrival
+  interval from go. Opening a launcher later does not start a new readiness budget.
+- `go_poll_s` = `1 s`: start-status polling.
+- `go_request_timeout_s` = `5 s`: each readiness/status request; separate from UPnP's request timeout.
+- `countdown_s` = `3 s`: countdown after the connection and start checks above.
+
+At either 120-second expiry, the lobby latches the timeout and names the missing readiness or
+connections. Choose **`Cancel start`** or **`Continue in degraded mode`** explicitly. A **late readiness**
+signal is recorded but never clears the latch or starts the game automatically. A readiness-timeout
+continuation permits go even with missing readiness, and stays degraded even if everyone became ready
+late; any pending bypass still needs its own approval. An arrival-timeout continuation opens another
+120-second arrival interval from that decision and restores access to the **same go**. Each further
+expiry requires **another host decision**. It never issues another go or repeats a service-managed
+client launch. An expiry **does not recall** a client launch already authorized. Both connections are
+still required for countdown.
+
+A launcher that sees a latched timeout ends its wait without launching. Contact the host; after
+continuation, reopen the **same current-lobby file** to submit readiness idempotently and retrieve
+current authorization. On a **network failure** or invalid response, it reports failure and does not
+launch: check connectivity with the host, then reopen that file to retry. If the lobby was cancelled,
+ended, failed, shut down or replaced, ask for the **new file and optional code** instead.
+
+A manual join or pre-phase-4 (**legacy**) launcher can connect early. The service accepts the
+connection without kicking solely for bypass, marks its side/cause as degraded, and, before go,
+blocks supported launches pending explicit cancel/continue approval, even with two explicit readiness
+signals. Approving bypass counts that side as implicitly ready only while connected, leaves explicit
+readiness unchanged and does not reset the **original readiness deadline**. A bypass first observed
+after go records a degraded cause without a new go or renewed arrival interval. Causes persist through
+the match and remain in its journal.
+
+On **every rematch**, download and send the new phase-4 file and optional code for each remote side.
+Old phase-4 files refuse the ended lobby even with **retained game credentials**; their bytes and
+verification codes change with the invitation. Only legacy files/manual joins can reuse those
+credentials while address/ports still match, with the bypass handling above. Re-entering an old
+password on a new duel cannot revive phase-4 authority.
+
+For API users: protected `POST /api/action` actions `ready` and compatibility `open_game` use the same
+host gate; `continue_start` and `cancel` make the operator decisions. Invitation-scoped
+`POST /<token>/ready` and `GET /<token>/start` serve only that side/current lobby and never offer host
+continuation. `/api/state` exposes explicit/approved implicit readiness, presence, phase, go, remaining
+time, latch, pending decision and persistent degraded causes. Readiness, go, timeout, bypass and
+continuation transitions are journaled without invitation secrets; polling does not repeat them.
 
 ### The launcher code (optional, off by default)
 
@@ -348,11 +410,22 @@ defaults), and `Valeurs par défaut` puts them back.
 
 ### Rematch or new duel
 
-- **Rematch** (`Revanche`): a `.bat` you already sent stays valid, as long as your address has not
-  changed. The old link no longer works, but your guest can simply run the same `.bat` again.
-- **New duel** (`Nouveau duel`): a new duel can make a `.bat` you already sent stale, because a new
-  password is drawn. If so, send the new `.bat` again. Typing the previous password in the duel form
-  keeps the old `.bat` valid.
+- **Rematch** (`Revanche`): game credentials are retained, but each phase-4 invitation is renewed.
+  Download and send the new `.bat` and optional verification code to every remote player. The old
+  link and phase-4 file no longer authorize launch.
+- **New duel** (`Nouveau duel`): send the new phase-4 file and optional code too. Reusing the previous
+  server password does not restore an ended lobby's authority.
+- **Legacy compatibility only**: a legacy `.bat` you already sent stays valid while its
+  address, ports and retained credentials still match. For legacy files, a new duel can make a
+  `.bat` you already sent stale by changing the server password; then send the new `.bat` again.
+  Manual joins can also reuse
+  retained credentials. These bypasses stay visibly degraded and need approval before go.
+  This reuse never applies to phase-4 files.
+
+The [phase-4 campaign archive](docs/campaigns/phase4/plan.md) keeps the approved spec/plan beside the
+unchanged brief/findings and the [real-duel evidence record](docs/campaigns/phase4/real-duel.md)
+(R8, AC17–AC18). AC18 remains incomplete until P18 records actual two-human play; a procedure or
+passing automated tests cannot establish an injury-free completed round.
 
 ## Try it from source (no Project Zomboid needed)
 
@@ -367,7 +440,8 @@ python3 -m service.main            # opens http://127.0.0.1:8765/
 Python **≥ 3.12**, no dependencies: the service is standard library only.
 
 Flow: `Configurer un duel` → preset **Démo 90 s** → `Launch duel` → in the lobby,
-`Simuler l'adversaire`. Anything simulated is labelled as such.
+`Ready` and `Simuler l'adversaire` in either order → common go → simulated arrivals and countdown.
+Anything simulated is labelled as such.
 
 ## Real mode from source
 
