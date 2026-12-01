@@ -308,3 +308,31 @@ External/manual game clients, previously distributed legacy launchers, saved pha
 - R1–R8, AC1–AC18, current review findings P1–P7 and archived evidence F1–F8 map to implementation or evidence steps; `findings-input` is true.
 - API/protocol consumers are enumerated above, including unchanged constructors, tests and unknown external consumers.
 - P19 is a full-branch gate before delivery. P17 and P18 record execution evidence, never inferred success. Missing required platform or real-duel evidence leaves feature completion incomplete.
+
+<!-- P19-STATUS -->
+## Actual delivery gate — 2026-12-01
+
+**P19: BLOCKED. Phase-4 delivery/completion is not approved.** The combined review covers
+`7b0386bb9c969bcd054a09c5bd2921735dd17123` (immediately before P1) through
+`58de44417a8baf8465799c8717a8feba2d30540a`, plus this evidence-only update.
+All 54 changed paths, the final caller enumeration, R1–R8/AC1–AC18/F1–F8 evidence and
+the eleven shortcut checks are recorded in [the P19 audit](real-duel.md#p19-combined-branch-review-and-delivery-gate).
+The preceding approved plan text is retained verbatim; this section records actual execution status.
+
+- **P17 / AC15:** the current six-environment CI results must finish successfully for the reviewed
+  production/test tree. Older Linux passes and older Windows build/smoke results cannot certify it.
+  The report records each current job separately; a pending job is not a pass.
+- **P18 / AC18: BLOCKED, INCOMPLETE; 0 / 3 actual attempts.** No two-human phase-4 journal or
+  health/damage observation establishes a qualifying completed round. Stop for operator review;
+  the three-attempt limit and the injury criterion remain unchanged. No real attempt was started
+  by P19 and no verification-only sandbox/balance or protection change was made.
+- **P19-RUNNER:** `docs/campaigns/phase4/run-steps.py::suite` can report success after a failing
+  full suite. Its fix is outside this step's allowed files. Stop at this scope boundary: record
+  the reproductions in the report, leave that runner untouched and do not use it to certify delivery.
+- **P19-ALLOWLIST:** four earlier test renames outside the specification's failure allowlist remain
+  an unresolved scope discrepancy, despite their replacement coverage and plan justifications.
+  The report names each original/replacement and owner. P19 does not edit those out-of-scope tests
+  or silently extend the immutable specification's allowlist.
+
+The direct full-suite exit code and executable audit checks belong in the report. An automated
+pass supports the reviewed implementation; it cannot clear these outstanding delivery blockers.
