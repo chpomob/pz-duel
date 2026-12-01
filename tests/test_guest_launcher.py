@@ -4,14 +4,19 @@ from __future__ import annotations
 
 import base64
 import difflib
+import errno
 import hashlib
 import json
 import os
 import re
 import shutil
+import socket
+import struct
 import subprocess
 import sys
+import threading
 import time
+from contextlib import nullcontext
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -1467,8 +1472,10 @@ def test_p8_bad_response_never_launches(port, tmp_path, gate_guest, check, opera
 @pytest.mark.parametrize("part", ["headers", "body"])
 def test_p8_each_request_has_the_configured_bound(port, tmp_path, gate_guest, check, operation, part):
     service, args = gate_guest
+    stalled_calls = []
 
     def stalled():
+        stalled_calls.append(service.calls[-1])
         if part == "body":
             return DelayedBody(start_status())
         service.stopping.wait(8)
@@ -1484,7 +1491,11 @@ def test_p8_each_request_has_the_configured_bound(port, tmp_path, gate_guest, ch
                         tmp_path, service)
     assert done.returncode == 1, (done.stdout, done.stderr)
     # Measure from receipt, excluding interpreter startup on a loaded Windows runner.
-    assert 1.8 <= time.monotonic() - service.calls[-1][3] < 3.5
+    elapsed = time.monotonic() - service.calls[-1][3]
+    assert len(service.calls) == (1 if operation == "ready" else 2)
+    assert stalled_calls == [service.calls[-1]], "the timed request must reach the stalled reply"
+    assert service.ready and service.body_missing == []
+    assert 1.8 <= elapsed < 3.5, elapsed
     assert launches(args) == []
     assert b"reopen" in done.stdout.lower() and b"host" in done.stdout.lower()
 
@@ -1651,6 +1662,7 @@ def test_p8_response_request_timeout_cannot_enlarge_wait_bounds(
 
     assert done.returncode == 1, (done.stdout, done.stderr)
     assert len(service.calls) == 2 and launches(args) == []
+    assert service.ready and service.body_missing == []
     assert 0.15 <= time.monotonic() - service.calls[-1][3] < 1.2
     assert b"reopen" in done.stdout.lower() and b"host" in done.stdout.lower()
 
@@ -1688,3 +1700,141 @@ def test_p15_executed_launcher_fixture_changes_only_loopback_data(port, check):
         assert changed[0][0].startswith(b"::PZDUEL-WAIT ")
         assert context_of(original)["ready_url"].startswith(f"http://{ADDRESS}:")
         assert service.calls == []
+
+
+# P20: real peer closure on both operating systems, plus portable Windows error probes.
+def ready_request(body, *, length=None, method="POST"):
+    route = "ready" if method == "POST" else "start"
+    return (f"{method} /{'b' * 32}/{route} HTTP/1.1\r\nHost: localhost\r\n"
+            f"Content-Type: application/json\r\nContent-Length: "
+            f"{len(body) if length is None else length}\r\n\r\n").encode() + body
+
+
+READY_BODY = json.dumps({"side": "B", "lobby_id": "a" * 32}).encode()
+
+
+@pytest.mark.parametrize("method", ["POST", "GET"])
+@pytest.mark.parametrize("close", ["fin", "reset"])
+def test_p20_client_closing_without_reading_is_aborted(method, close):
+    client_closed = threading.Event()
+    reply_entered = threading.Event()
+
+    def reply():
+        reply_entered.set()
+        assert client_closed.wait(5), "client did not close"
+        return b"x" * (1024 * 1024)  # Exceed the socket buffer even after an orderly FIN.
+
+    with StartService() as service:
+        service.default = reply
+        with socket.create_connection(("127.0.0.1", service.server.server_port), timeout=5) as peer:
+            peer.sendall(ready_request(READY_BODY if method == "POST" else b"", method=method))
+            assert reply_entered.wait(5), "server did not receive the request"
+            if close == "reset":
+                linger = struct.pack("hh" if os.name == "nt" else "ii", 1, 0)
+                peer.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, linger)
+            else:
+                peer.shutdown(socket.SHUT_RDWR)
+        client_closed.set()
+
+    assert service.errors == []
+    assert service.body_missing == []
+    assert len(service.calls) == 1
+    assert len(service.aborted) == 1
+    assert service.aborted[0]["phase"] in ("response_headers", "response_body")
+    assert service.aborted[0]["reason"]
+    assert service.ready == (method == "POST")
+
+
+@pytest.mark.parametrize("body", [b"", READY_BODY[:12]])
+@pytest.mark.parametrize("end", ["eof", "timeout"])
+def test_p20_incomplete_ready_body_is_reported_without_readiness(body, end):
+    service = StartService()
+    with pytest.raises(AssertionError, match="incomplete readiness request body"):
+        with service:
+            service.posts = [start_status()]
+            with socket.create_connection(("127.0.0.1", service.server.server_port), timeout=5) as peer:
+                peer.sendall(ready_request(body, length=len(READY_BODY)))
+                if end == "eof":
+                    peer.shutdown(socket.SHUT_WR)
+                # Leave scheduling headroom beyond the server's 3 s body read timeout.
+                peer.settimeout(30)
+                assert peer.recv(1) == b""
+
+    assert service.errors == []
+    assert not service.ready and len(service.posts) == 1
+    assert len(service.aborted) == (1 if end == "eof" else 0)
+    if end == "eof":
+        assert service.aborted[0]["phase"] == "request_body"
+    reason = ("EOF before Content-Length bytes arrived" if end == "eof"
+              else "TimeoutError: timed out")
+    assert service.body_missing == [{
+        "path": "/" + "b" * 32 + "/ready", "expected": len(READY_BODY), "received": len(body),
+        "reason": reason,
+    }]
+
+
+@pytest.mark.parametrize("body", [
+    b"not json", b"",
+    json.dumps({"side": "A", "lobby_id": "a" * 32}).encode(),
+    json.dumps({"side": "B", "lobby_id": "d" * 32}).encode(),
+])
+def test_p20_ready_body_validation_is_not_swallowed(body):
+    # A complete invalid JSON document or wrong authority remains a harness failure.
+    # Empty HTTP bodies are explicitly reported as missing, never parsed as JSON.
+    service = StartService()
+    with pytest.raises(AssertionError):
+        with service:
+            with socket.create_connection(("127.0.0.1", service.server.server_port), timeout=5) as peer:
+                peer.sendall(ready_request(body))
+                assert peer.recv(1) == b""
+    assert not service.ready
+    assert service.aborted == []
+    if body:
+        assert len(service.errors) == 1 and service.body_missing == []
+    else:
+        assert service.errors == []
+        assert service.body_missing[0]["reason"] == "empty or absent Content-Length"
+
+
+@pytest.mark.parametrize("kind", ["aborted", "reset", "pipe", "winerror-10053", "winerror-10054",
+                                      "errno-10053", "errno-10054", "other-oserror", "callback"])
+@pytest.mark.parametrize("phase", ["response_headers", "response_body"])
+def test_p20_only_socket_disconnects_are_tolerated(monkeypatch, kind, phase):
+    errors = {"aborted": ConnectionAbortedError(), "reset": ConnectionResetError(),
+              "pipe": BrokenPipeError(), "callback": BrokenPipeError("reply callback bug"),
+              "other-oserror": OSError(errno.EINVAL, "bad response writer")}
+    if kind.startswith("winerror-"):
+        error = OSError("Windows peer closed")
+        error.winerror = int(kind.split("-")[1])
+    elif kind.startswith("errno-"):
+        error = OSError(int(kind.split("-")[1]), "Windows peer closed")
+    else:
+        error = errors[kind]
+    sendall = socket.socket.sendall
+
+    def fail_response(sock, data, *args, **kwargs):
+        if data.startswith(b"HTTP/" if phase == "response_headers" else b'{"side":'):
+            raise error
+        return sendall(sock, data, *args, **kwargs)
+
+    def broken_reply():
+        raise error
+
+    monkeypatch.setattr(socket.socket, "sendall", fail_response)
+    service = StartService()
+    if kind == "callback":
+        service.default = broken_reply
+    fails = kind in ("other-oserror", "callback")
+    with pytest.raises(AssertionError) if fails else nullcontext():
+        with service:
+            with socket.create_connection(("127.0.0.1", service.server.server_port), timeout=5) as peer:
+                peer.sendall(ready_request(READY_BODY))
+                received = b""
+                while chunk := peer.recv(4096):
+                    received += chunk
+                assert b'{"side":' not in received
+    assert service.ready and service.body_missing == []
+    assert len(service.errors) == int(fails)
+    assert len(service.aborted) == int(not fails)
+    if not fails:
+        assert service.aborted[0]["phase"] == phase

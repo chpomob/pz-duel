@@ -578,7 +578,8 @@ The direct local full default gate completed with **4462 passed, 6 skipped in 84
 
 Environment: Linux x86_64, glibc 2.39, CPython **3.14.7** (Clang 22.1.3), pytest **9.2.0**,
 PyYAML **6.0.3**, PowerShell **7.4.6**. The production/test tree is exactly that of `58de444`;
-its content digests are recorded below. Only the two evidence documents changed during the run.
+its production digest is recorded below. The test digest below was refreshed for P20 as
+described in the audit update. Only the two evidence documents changed during the baseline run.
 The six skips are the existing real-game opt-ins; no generated PowerShell test was skipped locally.
 This full run includes the stdlib, workflow, frozen/mod-package, security, replay, recovery and
 network-isolation checks. The complete captured stdout/stderr is retained in the
@@ -645,6 +646,23 @@ suite was not rerun in this fix round; the production and test-source digests ar
 
 ### Executable P19 evidence audit
 
+P20 audit update: the reviewed revision is now `35e8010`, including P20 and its first fix round.
+Review of the changes since `58de444` found no production edits. The test changes classify peer
+disconnects, retain invalid-body and callback failures, and require complete readiness bodies
+before measuring request bounds. A1 is enforced by `StartService.__exit__` for every caller;
+A2 has a 30 s client receive timeout beyond the 3 s server body timeout. The P20 socket
+regressions passed (30 cases). The refreshed manifest includes `steps/P20-spec.md` (56 paths),
+and the test digest pins these reviewed changes. The baseline transcript and its digest remain
+historical evidence. P17, P18, P19-RUNNER and P19-ALLOWLIST remain blockers; this update does
+not establish Windows CI success or real-game acceptance. In a disposable checkout, the
+refreshed audit passed on the clean tree and failed separately after a test-source edit, a
+production-source edit and a baseline-transcript edit. The integrity checks remain active.
+
+P20 fix-round verification: `.venv/bin/python -m pytest -q -p no:cacheprovider` completed
+with **4493 passed, 6 skipped in 861.90 s (0:14:21)**, **exit 0**. This includes the
+refreshed evidence doctest and all 30 P20 socket cases. The six skips remain the existing
+real-game opt-ins; no generated PowerShell case was skipped locally.
+
 The embedded record pins all production and test files, with relative paths and NUL separators in
 the SHA-256 input. A later code/test edit invalidates this review and requires the relevant checks
 and combined review again. The manifest includes P19's two evidence documents and `pytest.ini`,
@@ -656,9 +674,9 @@ current plan**; an additional check preserves its approved prefix.
 {
   "status": "blocked",
   "base": "7b0386bb9c969bcd054a09c5bd2921735dd17123",
-  "reviewed_head": "58de44417a8baf8465799c8717a8feba2d30540a",
+  "reviewed_head": "35e80104fcf5c11eb7f837decdd8f568ee0d519a",
   "production_sha256": "87a9e661c1886d45f1e79a78ea6f3a061d1a295e34042d29913d553f2e7ad334",
-  "tests_sha256": "63e33622a7a0b1048a2aa660bcb807f52d35662dd8c1a6dd41aa2d2f0034b3ac",
+  "tests_sha256": "ad7ef54ea17623047ce7b9eb8dc9942e317c6f5bb77cb2ad8beb4a05bbd94400",
   "blockers": [
     "P17",
     "P18",
@@ -687,6 +705,7 @@ current plan**; an additional check preserves its approved prefix.
     "docs/campaigns/phase4/steps/P15-attempt1.patch",
     "docs/campaigns/phase4/steps/P15-review3.md",
     "docs/campaigns/phase4/steps/P15-spec.md",
+    "docs/campaigns/phase4/steps/P20-spec.md",
     "docs/campaigns/phase4/steps/P4-spec.md",
     "docs/campaigns/phase4/steps/P8-attempt1.patch",
     "docs/campaigns/phase4/steps/P8-attempt2.patch",
@@ -740,7 +759,7 @@ current plan**; an additional check preserves its approved prefix.
 >>> plan = (root / 'docs/campaigns/phase4/plan.md').read_text(encoding='utf-8')
 >>> assert audit['status'] == 'blocked' and 'P19: BLOCKED' in plan
 >>> changed = set(subprocess.check_output(['git', 'diff', '--name-only', audit['base'], '--'], encoding='utf-8').splitlines())
->>> assert changed == set(audit['reviewed_paths']) and len(changed) == 55
+>>> assert changed == set(audit['reviewed_paths']) and len(changed) == 56
 >>> def tree_digest(*folders):
 ...     paths = sorted(subprocess.check_output(['git', 'ls-files', '--', *folders], encoding='utf-8').splitlines())
 ...     return hashlib.sha256(b''.join(p.encode() + b'\0' + (root / p).read_bytes() + b'\0' for p in paths)).hexdigest()

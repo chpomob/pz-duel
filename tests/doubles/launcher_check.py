@@ -27,6 +27,14 @@ COMMAND = re.compile(rb'-Command "(.*)"\r\n')
 RUN_TIMEOUT_S = 60
 
 
+def client_aborted(error):
+    """Only peer disconnects, including Windows errors exposed as plain OSError."""
+    return isinstance(error, (ConnectionAbortedError, ConnectionResetError, BrokenPipeError)) or (
+        isinstance(error, OSError) and
+        (getattr(error, "winerror", None) in (10053, 10054) or error.errno in (10053, 10054))
+    )
+
+
 def offset_wall_clock(command, seconds):
     """Instrument wall-clock reads at evaluation, leaving the served/hash-checked bytes intact.
 
@@ -126,6 +134,8 @@ class StartService:
         self.gets = []
         self.calls = []
         self.errors = []
+        self.aborted = []
+        self.body_missing = []
         self.workers = []
         self.default = start_status(side=side, lobby_id=lobby_id)
         self.ready = False
@@ -142,20 +152,49 @@ class StartService:
             def do_GET(self):
                 self.respond(owner.gets)
 
+            def record_abort(self, phase, reason):
+                owner.aborted.append({"method": self.command, "path": self.path,
+                                      "phase": phase, "reason": str(reason)})
+
             def respond(self, queue):
                 owner.workers.append(threading.current_thread())
                 self.connection.settimeout(3)
                 try:
-                    body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
-                    owner.calls.append((self.command, self.path, body, time.monotonic()))
+                    received_at = time.monotonic()
+                    expected = int(self.headers.get("Content-Length", "0"))
+                    body = b""
+                    missing_reason = None
+                    while len(body) < expected:
+                        try:
+                            chunk = self.rfile.read1(expected - len(body))
+                        except OSError as error:
+                            missing_reason = f"{type(error).__name__}: {error}"
+                            if isinstance(error, TimeoutError):
+                                break
+                            if not client_aborted(error):
+                                raise
+                            self.record_abort("request_body", error)
+                            break
+                        if not chunk:
+                            missing_reason = "EOF before Content-Length bytes arrived"
+                            self.record_abort("request_body", missing_reason)
+                            break
+                        body += chunk
+                    owner.calls.append((self.command, self.path, body, received_at))
                     route = "ready" if self.command == "POST" else "start"
                     assert self.path == "/" + token + "/" + route
+                    assert len(owner.calls) <= 32, "launcher exceeded the double request budget"
                     if self.command == "POST":
                         assert self.headers.get("Expect", "").lower() != "100-continue"
+                        if len(body) != expected or expected == 0:
+                            owner.body_missing.append({
+                                "path": self.path, "expected": expected, "received": len(body),
+                                "reason": missing_reason or "empty or absent Content-Length",
+                            })
+                            return  # Never grant readiness or consume a reply for a partial body.
                         assert json.loads(body) == {"side": side, "lobby_id": lobby_id}
                         assert self.headers.get_content_type() == "application/json"
                         owner.ready = True
-                    assert len(owner.calls) <= 32, "launcher exceeded the double request budget"
                     reply = queue.pop(0) if queue else owner.default
                     if callable(reply):
                         reply = reply()
@@ -165,18 +204,23 @@ class StartService:
                     if delayed:
                         payload = payload.value
                     raw = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
-                    self.send_response(code)
-                    self.send_header("Content-Length", str(len(raw)))
-                    headers = {"Content-Type": "application/json"}
-                    headers.update(parts[2] if len(parts) == 3 else {})
-                    for key, value in headers.items():
-                        self.send_header(key, value)
-                    self.end_headers()
-                    if delayed:
-                        owner.stopping.wait(8)
-                    self.wfile.write(raw)
-                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
-                    pass  # A request deadline deliberately closes the peer.
+                    phase = "response_headers"
+                    try:
+                        self.send_response(code)
+                        self.send_header("Content-Length", str(len(raw)))
+                        headers = {"Content-Type": "application/json"}
+                        headers.update(parts[2] if len(parts) == 3 else {})
+                        for key, value in headers.items():
+                            self.send_header(key, value)
+                        self.end_headers()
+                        phase = "response_body"
+                        if delayed:
+                            owner.stopping.wait(8)
+                        self.wfile.write(raw)
+                    except OSError as error:
+                        if not client_aborted(error):
+                            raise
+                        self.record_abort(phase, error)
                 except Exception:
                     owner.errors.append(traceback.format_exc())
 
@@ -203,6 +247,7 @@ class StartService:
             worker.join(timeout=max(0, end - time.monotonic()))
             assert not worker.is_alive(), "loopback response handler did not finish"
         assert not self.errors, self.errors
+        assert not self.body_missing, f"incomplete readiness request body: {self.body_missing}"
 
     def launcher(self, launcher):
         """Retain JOIN and all code; substitute only the test listener's origin in WAIT."""
