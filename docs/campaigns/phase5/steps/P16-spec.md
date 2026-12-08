@@ -1,0 +1,54 @@
+---
+name: phase5-p16
+step: P16
+based-on: docs/campaigns/phase5/plan.md
+spec: docs/campaigns/phase5/spec.md
+---
+# P16 — Update bilingual operational documentation consistently
+## Problème
+Describe readiness from lobby opening and independent arrival from the unique go as 120-second informative windows, automatic late progression, readiness-only forcing and persistent real degradation. Explain per-side pre-go bypass approval and post-go bypass recording without approval, no arrival continuation and current presence/contract/probe checks. Document 900-second default/3600-second maximum independent guest attempt, fractional configuration, saved cadence, both code modes and contract selection. Explain old-file fast-path/expired-window refusal, eligibility in a fresh arrival window after late go, no automatic resurrection of an exited invocation, current-file retry versus replacement-file/new-code recovery, rematch refresh and retained game credentials. Preserve world injury warnings, `PauseEmpty=true`, no identical-loading guarantee and existing evidence limitations. Update only the allowlisted `test_ac17_both_languages_cover_recovery_and_renewal` behavioral phrase expectations; add positive checks for the new contract without loosening unrelated documentation assertions.
+## Exigences de la spec couvertes
+- **R3** — Host continuation represents an actual exceptional approval. A readiness force is available only in the current lobby, after its readiness deadline expires, while effective readiness is still missing; record `continue` with the existing `timeout_continuation` cause, `phase: readiness` and the sides missing at the decision, retain that degraded cause, and permit go without fabricating explicit readiness. Existing pre-go manual/legacy bypasses still require their own per-side approval and persistent cause, independently of expiration; resolve pending bypass approvals before a separate missing-readiness force. Preserve the existing post-go distinction: a side observed connected without actual go delivery records a per-side `legacy_bypass` fact and persistent degraded cause, but creates no pending decision and requires no approval. It preserves the same go and arrival deadline, does not suppress other current invitation authority or connection-based progression, and cannot authorize a duplicate local launch; arrival expiration does not change this treatment. A connection after actual go delivery is not a new bypass. No continuation can force or renew arrival, bypass the two-connection prerequisite, or emit a second go. Reject non-applicable and stale continuation without a continuation fact or other decision mutation. Cancellation remains available while waiting in either phase.
+- **R4** — A newly generated guest launcher waits independently of the service's informative windows. Add `guest_wait_s` to `runtime.json`, default 900 seconds when absent, accepting finite numeric values strictly greater than 0 and at most 3600 seconds, including fractional seconds, and rejecting booleans and nonnumeric values in both loaded and injected configuration. Save this budget in the generated invitation context. The single attempt's elapsed-time budget starts immediately before readiness submission, after successful local preparation and any optional code verification, and covers the POST, status requests and intervening waits. Neither service `remaining_s`, response timing, polling count nor guest wall-clock changes may extend it. The first status GET follows a successful readiness response immediately if budget remains; each subsequent GET waits at least the saved polling interval after the preceding status response. Every request is bounded by both the saved request timeout and the remaining attempt budget. Continue through valid expired-but-pending replies; launch once only on current valid authorization received before the local limit. On limit exhaustion, network/HTTP/validation failure, cancellation or replacement, do not launch; report a clear reason and distinguish retrying the current file from requesting a new file. Preserve existing local installation, failure recovery, optional-code and secret-redaction guarantees.
+- **R5** — Expose the exact public and guest status contract below. The new launcher explicitly requests contract 2 on both readiness and status operations; callers omitting selection receive the legacy shape. Preserve legacy fast-path usability and fail-closed behavior while the active window is expired or invitation authority is invalid. Legacy expiration is assessed against the currently active phase, not retained as an invitation-wide failure: a late automatic go opens a fresh arrival window, within which a still-polling or retried old file may launch on valid authority. A terminated old launcher invocation is not resumed automatically. New launchers accept valid arrival authorization with service `remaining_s = 0`, and reject inconsistent identity, shape, types and authority. Contract selection grants no extra authority: invitation token, side, lobby, route, HTTP method/body limits and cancellation/replacement checks remain mandatory. A rematch refreshes invitation authority, generated file and optional verification code as today; old lobby files cannot authorize a launch for the replacement lobby.
+- **R7** — The UI describes informative waiting truthfully. Display the service's remaining time while a window is active, its expiration as “Still waiting” with the current missing readiness/connections, and the difference between an ordinary delay and a genuinely degraded start. Offer readiness force only when R3 permits it and show bypass approval only when one is pending; omit arrival continuation. Keep cancellation visible throughout readiness and arrival, including before expiration. Normal late readiness/arrival cannot display a requirement for a host decision. Retain the warning that a connected player's world runs and can injure them; no UI or documentation may claim connected players are frozen or protected.
+- **R8** — Deliver regression coverage and consistent English/French operational documentation for this contract. The default suite must pass on Linux and Windows with Python 3.12, 3.13 and 3.14, retaining the existing six CI combinations and build gates. Production remains standard-library-only; default tests use doubles and loopback, with no external network or real game, and preserve explicit real-game integration opt-in. Replace only the obsolete behavioral assertions identified in the allowlist with meaningful new coverage, preserving their unrelated security, race and lifecycle guarantees. Keep archived phase-4 artifacts and recorded hashes unchanged; historical tree-integrity checks must evaluate the frozen historical revision instead of requiring today's production/tests to equal the historical tree. Update the READMEs and both live architecture documents to describe service windows, forcing, guest waiting, recovery, rematch and legacy compatibility consistently; do not claim new real-duel evidence or change `PauseEmpty=true`, in-game announcements or game balance.
+
+## Critères d'acceptation de cette étape
+Le plan demande exactement ceci (à couvrir par des tests qui échouent avant le code) :
+AC19/AC21: require all four live documents to express the same new behavior and numeric settings, recovery, rematch and legacy limitations. Retain `test_ac17_documented_flow_matches_ui_api_and_launchers`, existing timing/empty-server, forbidden-protection and archive-byte checks; adding guest budget assertions must not remove original checks. Compare rendered controls to documented action labels/routes. No new real-duel execution claim, altered announcements, balance or historical campaign content.
+
+Critères de la spec cités, texte intégral :
+- **AC19** — Actual forced/bypassed start snapshots retain their degraded causes and escaped user content in the UI, including under the existing Windows locale test. Every readiness/arrival rendering retains the connected-world injury warning; the rendered UI and updated operational docs contain 0 claims of freezing, invisibility, invulnerability or injury protection for connected players. Existing in-game waiting announcements and `PauseEmpty=true` remain unchanged.
+- **AC21** — Both READMEs and both live architecture documents agree on the 120-second informative windows, 900-second default/3600-second maximum guest attempt, readiness-only forcing, per-side pre-go bypass approval, post-go bypass recording without approval, absence of arrival continuation, old-file eligibility within a fresh arrival window after late go, current-file retry versus new-file recovery, and rematch refresh. None instructs normal late arrivals to obtain continuation or presents pre-phase-5 files as supporting the extended wait. Historical campaign spec/evidence bytes and recorded hashes remain unchanged; historical scope/hash tests pass against their frozen revision and still detect altered historical bytes.
+
+## Risques
+Literal old phrases may survive in another language or prescribe arrival continuation. Describing pre-phase-5 files as supporting the extended budget is incorrect. Passing docs tests by deleting unrelated expectations is prohibited.
+
+## Dépendances
+[P15]
+
+## Périmètre
+
+Fichiers autorisés (cette liste est la frontière de l'étape) :
+
+    README.md, README.fr.md, docs/design/en/02-two-server-architecture.md, docs/design/fr/02-archi-deux-serveurs.md, tests/test_phase4_archive.py
+
+- Ne modifier aucun autre fichier. Si un fichier hors liste doit changer, tu t'arrêtes et tu l'écris
+  dans le rapport plutôt que de l'éditer.
+- Ne supprimer ni affaiblir un test existant. Seuls les sélecteurs listés dans la « Test failure
+  allowlist » de `docs/campaigns/phase5/spec.md` peuvent être remplacés, par la garantie de
+  remplacement décrite dans la table d'appropriation (`docs/campaigns/phase5/plan.md`).
+- **`MatchCore` ne change pas** : aucun fichier de `service/rules.py` hors la validation
+  `guest_wait_s` de P1, aucun changement de protocole de jeu, d'intégration ou de rejeu.
+- Python **stdlib uniquement** : aucune dépendance nouvelle, `tests/test_stdlib_only.py` reste vert.
+- Aucune connexion réseau réelle dans la suite par défaut ; les doubles et la boucle locale suffisent.
+- Les documents bilingues se mettent à jour dans les deux langues, sans affirmer qu'un joueur
+  connecté est figé, invisible, invulnérable ou protégé.
+- Avant de rendre : suite complète `/home/chpo/pz-duel/.venv/bin/python -m pytest -q` verte, ou l'échec nommé dans le rapport.
+
+## Rappel de campagne
+
+- Spec : `docs/campaigns/phase5/spec.md` (amendement A1 inclus). Plan : `docs/campaigns/phase5/plan.md`.
+- L'étape est approuvée par la revue adversariale ; un APPROVE ne remplace pas la suite complète.
+- Journal de campagne : `docs/campaigns/phase5/campaign.log`.

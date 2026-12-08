@@ -1,0 +1,53 @@
+---
+name: phase5-p8
+step: P8
+based-on: docs/campaigns/phase5/plan.md
+spec: docs/campaigns/phase5/spec.md
+---
+# P8 — Save and validate the guest budget in new launcher contexts
+## Problème
+Pass the already validated engine guest budget as `guest_wait_s` from `Engine._side_invite` into `build_launcher`. Extend Python `_invitation_line` and embedded `Read-Context` to require exactly the existing eight keys plus this one finite, positive, at-most-3600 numeric field; no embedded selector field is needed. Combine the unchanged three-key go-timing mapping with the separately saved guest budget to produce this exact context and no unrelated keys. Retain deterministic bytes, inert encoded data, same-origin/token/path/side restrictions, join-host validation, size/line limits, optional-code computation from the served bytes and secret-safe refusal. Update valid shared `INVITATION` fixtures and engine-context checks without changing hostile-input assertions.
+## Exigences de la spec couvertes
+- **R4** — A newly generated guest launcher waits independently of the service's informative windows. Add `guest_wait_s` to `runtime.json`, default 900 seconds when absent, accepting finite numeric values strictly greater than 0 and at most 3600 seconds, including fractional seconds, and rejecting booleans and nonnumeric values in both loaded and injected configuration. Save this budget in the generated invitation context. The single attempt's elapsed-time budget starts immediately before readiness submission, after successful local preparation and any optional code verification, and covers the POST, status requests and intervening waits. Neither service `remaining_s`, response timing, polling count nor guest wall-clock changes may extend it. The first status GET follows a successful readiness response immediately if budget remains; each subsequent GET waits at least the saved polling interval after the preceding status response. Every request is bounded by both the saved request timeout and the remaining attempt budget. Continue through valid expired-but-pending replies; launch once only on current valid authorization received before the local limit. On limit exhaustion, network/HTTP/validation failure, cancellation or replacement, do not launch; report a clear reason and distinguish retrying the current file from requesting a new file. Preserve existing local installation, failure recovery, optional-code and secret-redaction guarantees.
+- **R5** — Expose the exact public and guest status contract below. The new launcher explicitly requests contract 2 on both readiness and status operations; callers omitting selection receive the legacy shape. Preserve legacy fast-path usability and fail-closed behavior while the active window is expired or invitation authority is invalid. Legacy expiration is assessed against the currently active phase, not retained as an invitation-wide failure: a late automatic go opens a fresh arrival window, within which a still-polling or retried old file may launch on valid authority. A terminated old launcher invocation is not resumed automatically. New launchers accept valid arrival authorization with service `remaining_s = 0`, and reject inconsistent identity, shape, types and authority. Contract selection grants no extra authority: invitation token, side, lobby, route, HTTP method/body limits and cancellation/replacement checks remain mandatory. A rematch refreshes invitation authority, generated file and optional verification code as today; old lobby files cannot authorize a launch for the replacement lobby.
+- **R8** — Deliver regression coverage and consistent English/French operational documentation for this contract. The default suite must pass on Linux and Windows with Python 3.12, 3.13 and 3.14, retaining the existing six CI combinations and build gates. Production remains standard-library-only; default tests use doubles and loopback, with no external network or real game, and preserve explicit real-game integration opt-in. Replace only the obsolete behavioral assertions identified in the allowlist with meaningful new coverage, preserving their unrelated security, race and lifecycle guarantees. Keep archived phase-4 artifacts and recorded hashes unchanged; historical tree-integrity checks must evaluate the frozen historical revision instead of requiring today's production/tests to equal the historical tree. Update the READMEs and both live architecture documents to describe service windows, forcing, guest waiting, recovery, rematch and legacy compatibility consistently; do not claim new real-duel evidence or change `PauseEmpty=true`, in-game announcements or game balance.
+
+## Critères d'acceptation de cette étape
+Le plan demande exactement ceci (à couvrir par des tests qui échouent avant le code) :
+AC8/AC12/AC14: generation and context decoding for default, fractional and maximum budgets; invalid or missing/extra context keys fail without echoing values. Changing budget changes generated bytes and optional code in both code modes; repeated identical input stays identical. Rematch refreshes lobby, token, generated bytes and matching code while retained credentials cannot authorize old files. Preserve `test_p14_shared_start_fixture_uses_current_invitation_authority` and all context/format/provenance checks except the one specifically allowlisted byte-wide word ban migrated in P9; keep that test's other assertions intact. Run launcher context and real-match invitation subsets.
+
+Critères de la spec cités, texte intégral :
+- **AC8** — Missing `guest_wait_s` resolves to 900 seconds without mutating injected configuration; 0.05, 900 and 3600 are accepted. Values 0, -1, 3600.01, true, false, null, numeric strings, NaN, either infinity and integers too large to represent finitely are rejected with an error naming the configuration key but no secret value. Existing defaults remain `go_timeout_s = 120`, `go_poll_s = 1`, `go_request_timeout_s = 5` and `countdown_s = 3`.
+- **AC12** — For each live side-specific ready/status operation, contract 2 returns exactly the 19 keys below with the stated types and relationships; the public start view uses side maps and adds no secrets. Missing, unknown and duplicate JSON keys, booleans masquerading as numbers, NaN/infinity, unknown phases, invalid causes, changed identity and contradictory go/authorization/expiration combinations are rejected before launch. A valid expired arrival response can carry authorization and the same 32-character hexadecimal go at `remaining_s = 0`.
+- **AC14** — Contract selection is absent or exactly one `X-PZDuel-Start-Contract: 2` request header; duplicates or any other value receive HTTP 400 `invalid_contract` without readiness mutation. Selection does not weaken existing strict route, verb, token, body, side/lobby, peer-cap or request-timeout tests. A rematch changes lobby authority and generated file bytes, refreshes the optional code from those bytes, and rejects an old file even when game credentials are retained.
+
+## Risques
+Extending only Python validation leaves tampered saved contexts accepted in PowerShell. Shared new-context fixtures must not accidentally migrate the immutable old launcher fixture. Generating different bytes than those used for the displayed code breaks optional verification.
+
+## Dépendances
+[P7]
+
+## Périmètre
+
+Fichiers autorisés (cette liste est la frontière de l'étape) :
+
+    service/engine.py, service/guest_launcher.py, tests/test_guest_launcher.py, tests/test_match.py
+
+- Ne modifier aucun autre fichier. Si un fichier hors liste doit changer, tu t'arrêtes et tu l'écris
+  dans le rapport plutôt que de l'éditer.
+- Ne supprimer ni affaiblir un test existant. Seuls les sélecteurs listés dans la « Test failure
+  allowlist » de `docs/campaigns/phase5/spec.md` peuvent être remplacés, par la garantie de
+  remplacement décrite dans la table d'appropriation (`docs/campaigns/phase5/plan.md`).
+- **`MatchCore` ne change pas** : aucun fichier de `service/rules.py` hors la validation
+  `guest_wait_s` de P1, aucun changement de protocole de jeu, d'intégration ou de rejeu.
+- Python **stdlib uniquement** : aucune dépendance nouvelle, `tests/test_stdlib_only.py` reste vert.
+- Aucune connexion réseau réelle dans la suite par défaut ; les doubles et la boucle locale suffisent.
+- Les documents bilingues se mettent à jour dans les deux langues, sans affirmer qu'un joueur
+  connecté est figé, invisible, invulnérable ou protégé.
+- Avant de rendre : suite complète `/home/chpo/pz-duel/.venv/bin/python -m pytest -q` verte, ou l'échec nommé dans le rapport.
+
+## Rappel de campagne
+
+- Spec : `docs/campaigns/phase5/spec.md` (amendement A1 inclus). Plan : `docs/campaigns/phase5/plan.md`.
+- L'étape est approuvée par la revue adversariale ; un APPROVE ne remplace pas la suite complète.
+- Journal de campagne : `docs/campaigns/phase5/campaign.log`.
