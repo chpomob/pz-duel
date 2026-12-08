@@ -20,3 +20,9 @@ docs/campaigns/**/campaign.log
 /docs/campaigns/phase4/plan-run*.log
 /docs/campaigns/phase4/verify-plan/
 /docs/campaigns/phase4/runner.log
+/docs/campaigns/phase5/spec-run/
+/docs/campaigns/phase5/spec-run.log
+/docs/campaigns/phase5/plan-run*
+/docs/campaigns/phase5/plan-run*.log
+/docs/campaigns/phase5/verify-plan/
+/docs/campaigns/phase5/runner.log
