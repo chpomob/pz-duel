@@ -233,3 +233,12 @@ These baseline assertions intentionally conflict with this specification. Entrie
 - `tests/test_phase3_p9f21.py::test_timeout_label_follows_the_service_phase` — existing assertion contradicts R1/R7: requires phase-specific Timeout latched labels; retain phase-specific missing readiness/connections in Still waiting output.
 - `tests/test_phase4_archive.py::test_ac17_both_languages_cover_recovery_and_renewal` — existing assertion contradicts R8: requires live operational docs to prescribe latching, late-readiness blocking and repeated arrival decisions; replace those stale phrases with the new bilingual contract.
 - `tests/test_phase4_archive.py::test_p21_reviewed_tree_integrity_and_scope` — existing assertion contradicts R8: requires the current working tree to equal frozen phase-4 reviewed paths/hashes; check those exact historical values against the frozen revision instead, without changing recorded evidence.
+
+## Amendment A1 — un fichier de fixture ajouté aux cibles (08/12/2026)
+
+Le plan (P13) ajoute `tests/fixtures/phase4_start_coordinator.jsonl`, qui ne figure pas dans
+`targets` : c'est la copie octet pour octet d'un journal d'avant la phase 5 (un départ réel avec
+`timeout` et continuation), figée depuis la révision `aa8681f883b7e640a14388a164acd2dd0f1d6c5e`,
+pour que R6/AC17 prouve le rejeu identique sans réécrire un journal historique ni dépendre du dépôt
+vivant. Raison mécanique, pas élargissement de périmètre : aucun autre fichier ne s'ajoute sans un
+nouvel amendement.
