@@ -1354,11 +1354,11 @@ class LauncherOnly:
     def guest_launcher(self) -> bytes:
         return b"launcher"
 
-    def submit_ready(self) -> dict:
+    def submit_ready(self, *, start_contract: int = 1) -> dict:
         self.touched.append("ready")
-        return self.start_status()
+        return self.start_status(start_contract=start_contract)
 
-    def start_status(self) -> dict:
+    def start_status(self, *, start_contract: int = 1) -> dict:
         return {"side": "B", "lobby_id": SHARE_LOBBY, "launch_authorized": False, "go": None}
 
     def __getattr__(self, name: str):
@@ -1386,6 +1386,39 @@ def share_answer(port: int, method: str, path: str, **headers: str) -> tuple[int
         return response.status, response.read()
     finally:
         conn.close()
+
+
+@pytest.mark.parametrize("contract", [1, 2])
+@pytest.mark.parametrize("method,suffix,operation", [
+    ("GET", "start", "start_status"), ("POST", "ready", "submit_ready"),
+])
+def test_share_start_routes_pass_only_the_selected_contract(
+    share, monkeypatch, contract, method, suffix, operation,
+):
+    port, engine = share
+    original = getattr(engine, operation)
+    selections = []
+
+    def selected(*, start_contract=1):
+        selections.append(start_contract)
+        return original(start_contract=start_contract)
+
+    monkeypatch.setattr(engine, operation, selected)
+    body = json.dumps({"side": "B", "lobby_id": SHARE_LOBBY}) if method == "POST" else None
+    headers = {"Content-Type": JSON_TYPE}
+    if contract == 2:
+        headers["X-PZDuel-Start-Contract"] = "2"
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=WAIT_S)
+    try:
+        conn.request(method, f"/{SHARE_TOKEN}/{suffix}", body, headers)
+        response = conn.getresponse()
+        assert response.status == 200
+        assert json.loads(response.read()) == {
+            "side": "B", "lobby_id": SHARE_LOBBY, "launch_authorized": False, "go": None}
+    finally:
+        conn.close()
+    assert selections == [contract]
+    assert engine.touched == (["ready"] if method == "POST" else [])
 
 
 @pytest.mark.parametrize("path", [*GET_ROUTES, "/", *(f"/{name}" for name in UI_FILES)])

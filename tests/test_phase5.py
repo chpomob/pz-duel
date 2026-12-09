@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import base64
 import json
+import math
+import re
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from threading import Barrier, Event
@@ -24,7 +26,7 @@ from test_phase4 import (  # noqa: F401
     start_records, start_timing,
 )
 from test_share import (  # noqa: F401
-    port_of, ready_body, start_json, start_request, start_share,
+    port_of, raw, ready_body, split_answer, start_json, start_request, start_share,
 )
 
 
@@ -36,6 +38,225 @@ PUBLIC_KEYS = {
 }
 SIDE_KEYS = PUBLIC_KEYS | {"side", "launch_authorized"}
 LEGACY_KEYS = SIDE_KEYS - {"deadline_expired"}
+
+
+@pytest.mark.parametrize("contract", [1, 2])
+@pytest.mark.parametrize("side", ["A", "B"])
+@pytest.mark.parametrize("method", ["GET", "POST"])
+@pytest.mark.parametrize("phase", ["readiness", "arrival", "complete"])
+def test_p7_http_exact_selected_fields_and_types(start_share, contract, side, method, phase):
+    engine, _, match = start_share
+    lobby = engine.state.start.lobby_id
+    if phase != "readiness":
+        engine.submit_ready("A", lobby)
+        engine.submit_ready("B", lobby)
+    if phase == "complete":
+        engine.start_status("A", lobby)
+        match.observe(A="arrived-A", B="arrived-B")
+    headers = {} if contract == 1 else {"x-pzduel-start-contract": "2"}
+    reply = start_json(start_request(
+        engine, side, method, headers=headers,
+        body=ready_body(engine, side) if method == "POST" else None))
+    assert set(reply) == (LEGACY_KEYS if contract == 1 else SIDE_KEYS)
+    assert len(reply) == (18 if contract == 1 else 19)
+    assert reply["side"] == side and reply["lobby_id"] == lobby
+    assert re.fullmatch("[0-9a-f]{32}", reply["lobby_id"])
+    assert reply["phase"] == phase
+    for key in ("explicit_ready", "implicit_ready", "connected", "timeout_latched",
+                "degraded", "start_eligible", "launch_authorized"):
+        assert type(reply[key]) is bool
+    assert reply["explicit_ready"] is (method == "POST" or phase != "readiness")
+    assert reply["connected"] is (phase == "complete")
+    assert reply["implicit_ready"] is False and reply["timeout_latched"] is False
+    assert reply["start_eligible"] is (phase == "complete")
+    assert reply["launch_authorized"] is (phase == "arrival")
+    if phase == "arrival":
+        assert reply["go"] == engine.state.start.go
+        assert re.fullmatch("[0-9a-f]{32}", reply["go"])
+    else:
+        assert reply["go"] is None
+    for key in ("go_poll_s", "go_request_timeout_s"):
+        assert type(reply[key]) in (int, float) and math.isfinite(reply[key]) and reply[key] > 0
+        assert reply[key] == engine.go_timing[key]
+    for key in ("deadline", "remaining_s"):
+        if phase == "complete":
+            assert reply[key] is None
+        else:
+            assert type(reply[key]) in (int, float) and math.isfinite(reply[key]) and reply[key] > 0
+    assert reply["timeout_missing"] == [] and reply["degraded_causes"] == []
+    assert reply["pending_decision"] is None and reply["degraded"] is False
+    if contract == 2:
+        assert reply["deadline_expired"] is False
+    public = engine.snapshot()["start"]
+    assert set(public) == PUBLIC_KEYS
+    for key in ("explicit_ready", "implicit_ready", "connected"):
+        assert set(public[key]) == {"A", "B"}
+        assert all(type(value) is bool for value in public[key].values())
+        assert public[key][side] is reply[key]
+
+
+@pytest.mark.parametrize("selection", [
+    "", "1", "3", "02", "+2", "2.0", "two", "2, 2", "2 ",
+    "2\r\nX-PZDuel-Start-Contract: 2", "2\r\nx-pzduel-start-contract: 1",
+])
+@pytest.mark.parametrize("side", ["A", "B"])
+@pytest.mark.parametrize("phase", ["readiness", "arrival"])
+@pytest.mark.parametrize("method,suffix,operation", [
+    ("GET", "start", "start_status"), ("POST", "ready", "submit_ready"),
+])
+def test_p7_invalid_http_contract_never_calls_engine(
+    start_share, monkeypatch, selection, side, phase, method, suffix, operation,
+):
+    engine, mono, match = start_share
+    if phase == "arrival":
+        lobby = engine.state.start.lobby_id
+        engine.submit_ready("A", lobby)
+        engine.submit_ready("B", lobby)
+        engine._go_delivered.clear()
+    # Even an expired window must remain unreconciled by a rejected selection.
+    mono.now += engine.go_timing["go_timeout_s"]
+    before = engine.state.start.to_dict()
+    facts = start_records(match._journal.path)
+    calls = []
+    original = getattr(engine, operation)
+
+    def watched(*args, **kwargs):
+        calls.append((args, kwargs))
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(engine, operation, watched)
+    token = engine._share_token_a if side == "A" else engine._share_token
+    listener = engine._share_a if side == "A" else engine._share
+    body = json.dumps(ready_body(engine, side)).encode() if method == "POST" else b""
+    head = (f"{method} /{token}/{suffix} HTTP/1.1\r\nHost: x\r\n"
+            f"X-PZDuel-Start-Contract: {selection}\r\n"
+            f"Content-Type: application/json\r\nContent-Length: {len(body)}\r\n\r\n").encode()
+    answer = raw(port_of(listener), head + body)
+    code, headers, response = split_answer(answer)
+    assert code == 400
+    assert b"Cache-Control: no-store" in headers and b"Content-Type: application/json" in headers
+    assert json.loads(response) == {"ok": False, "error": "invalid_contract"}
+    assert calls == []
+    assert engine.state.start.to_dict() == before
+    assert start_records(match._journal.path) == facts
+    assert engine._go_delivered == set()
+    assert token.encode() not in answer
+
+
+@pytest.mark.parametrize("side", ["A", "B"])
+@pytest.mark.parametrize("method", ["GET", "POST"])
+def test_p7_concealed_legacy_go_preserves_post_go_bypass(start_share, side, method):
+    engine, mono, match = start_share
+    other = "B" if side == "A" else "A"
+    selected = {"X-PZDuel-Start-Contract": "2"}
+    start_json(start_request(engine, side, "POST", body=ready_body(engine, side)))
+    issued = start_json(start_request(
+        engine, other, "POST", body=ready_body(engine, other), headers=selected))
+    go, deadline = issued["go"], issued["deadline"]
+    assert engine._go_delivered == {other}
+    mono.now += engine.go_timing["go_timeout_s"] + 10
+    hidden = start_json(start_request(
+        engine, side, method, body=ready_body(engine, side) if method == "POST" else None))
+    assert hidden["remaining_s"] == 0 and hidden["go"] is None
+    assert not hidden["launch_authorized"] and engine._go_delivered == {other}
+    for _ in range(3):
+        match.observe(**{side: "manual-arrival"})
+    current = start_json(start_request(engine, other, headers=selected))
+    assert set(current) == SIDE_KEYS and current["deadline_expired"] is True
+    assert current["launch_authorized"] and current["go"] == go
+    assert current["deadline"] == deadline and current["remaining_s"] == 0
+    assert current["pending_decision"] is None and current["degraded"] is True
+    assert current["degraded_causes"] == [{"cause": "legacy_bypass", "side": side}]
+    facts = start_records(match._journal.path)
+    bypasses = [r for r in facts if r["data"]["start"] == "bypass"]
+    assert len(bypasses) == 1 and bypasses[0]["side"] == side
+    assert bypasses[0]["data"]["cause"] == "legacy_bypass"
+    with pytest.raises(ActionRefused):
+        engine.continue_start(engine.state.start.lobby_id)
+    assert start_records(match._journal.path) == facts
+    assert engine._local_launch_go is None
+    match.observe(**{other: "other-arrival"})
+    assert engine.state.start.phase == "complete" and engine.state.start.start_eligible()
+
+
+@pytest.mark.parametrize("contract", [1, 2])
+@pytest.mark.parametrize("operation", ["submit_ready", "start_status"])
+@pytest.mark.parametrize("termination", ["expiry", "cancel", "rematch", "shutdown"])
+def test_p7_http_journal_wait_rechecks_selection_and_current_authority(
+    start_share, monkeypatch, contract, operation, termination,
+):
+    engine, mono, match = start_share
+    lobby = engine.state.start.lobby_id
+    engine.submit_ready("A", lobby)
+    if operation == "start_status":
+        engine.submit_ready("B", lobby)
+        mono.now += engine.go_timing["go_timeout_s"]
+    engine._go_delivered.clear()
+    entered, release = Event(), Event()
+    record = match._record_state
+    target_fact = "go" if operation == "submit_ready" else "timeout"
+
+    def delayed(data, side=None):
+        if data.get("start") == target_fact:
+            entered.set()
+            assert release.wait(WAIT_S)
+        record(data, side)
+
+    monkeypatch.setattr(match, "_record_state", delayed)
+    method = "POST" if operation == "submit_ready" else "GET"
+    headers = {} if contract == 1 else {"X-PZDuel-Start-Contract": "2"}
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(start_request, engine, "B", method, headers=headers,
+                              body=ready_body(engine) if method == "POST" else None)
+        try:
+            assert entered.wait(WAIT_S)
+            assert not pending.done()
+            # A disk writer cannot prevent reading the admitted current state.
+            public = engine.snapshot()["start"]
+            assert public["lobby_id"] == lobby and public["go"]
+            assert engine._go_delivered == set()
+            if termination == "expiry":
+                mono.now = engine._arrival_deadline
+            elif termination == "cancel":
+                engine._cancel_state()
+                engine._cancel_state()
+            elif termination == "shutdown":
+                assert engine.shutdown()
+            else:
+                engine._close_share()
+                with engine.lock:
+                    engine._invalidate_start("rematch")
+                match.enter_phase("contract")
+                match.enter_phase("lobby")
+                engine._share_token, engine._share_token_a = "e" * 32, "d" * 32
+                engine._open_share()
+        finally:
+            release.set()
+        result = start_json(pending.result(timeout=WAIT_S), 200 if termination == "expiry" else 410)
+    if termination == "expiry":
+        assert set(result) == (LEGACY_KEYS if contract == 1 else SIDE_KEYS)
+        assert result["remaining_s"] == 0
+        assert result["launch_authorized"] is (contract == 2)
+        assert result["go"] == (public["go"] if contract == 2 else None)
+        assert engine._go_delivered == ({"B"} if contract == 2 else set())
+        assert result["timeout_missing"] == (["A", "B"] if contract == 2 else [])
+        if contract == 2:
+            assert result["deadline_expired"] is True
+    else:
+        assert result == {"ok": False, "error": "invitation_expired"}
+        assert engine._go_delivered == set()
+        assert not any(engine.state.start.explicit_ready.values())
+        assert engine.state.start.go is None and not engine.state.start.deadline_expired
+        assert engine.state.start.degraded_causes == []
+        assert engine._local_launch_go is None
+        all_facts = [json.loads(line) for line in match._journal.path.read_text().splitlines()]
+        invalidations = [r for r in all_facts if r.get("data", {}).get("start_invalidated")]
+        assert len(invalidations) == 1 and invalidations[0]["data"]["lobby_id"] == lobby
+        if termination == "rematch":
+            assert engine.state.start.lobby_id != lobby
+            fresh = start_json(start_request(engine, headers=headers))
+            assert fresh["go"] is None and not fresh["explicit_ready"]
+    assert all(r["data"]["lobby_id"] == lobby for r in start_records(match._journal.path))
 
 
 @pytest.mark.parametrize("phase", ["idle", "terminated"])

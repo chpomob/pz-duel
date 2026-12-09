@@ -224,8 +224,14 @@ class ShareHandler(BaseHTTPRequestHandler):
         if time.monotonic() >= self.head_reader.deadline:
             self._start_error(408, "request_timeout")
             return
+        contracts = self.headers.get_all("X-PZDuel-Start-Contract", [])
+        if contracts not in ([], ["2"]):
+            self._start_error(400, "invalid_contract")
+            return
+        # Select before the callback: only the final selected projection can deliver go.
+        start_contract = 2 if contracts else 1
         try:
-            status = getattr(self.server.engine, operation)()
+            status = getattr(self.server.engine, operation)(start_contract=start_contract)
         except LauncherRefused:
             self._start_error(410, "invitation_expired")
             return
