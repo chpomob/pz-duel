@@ -16,6 +16,7 @@ import pytest
 
 from doubles.start_projection import LaggingStartProjection
 from service.engine import ActionRefused, Engine, _SideShare
+from service.journal import read_journal
 from service.state import MatchState, StartView
 from service.servers import write_ini
 from test_contract import Lobby
@@ -39,6 +40,369 @@ PUBLIC_KEYS = {
 }
 SIDE_KEYS = PUBLIC_KEYS | {"side", "launch_authorized"}
 LEGACY_KEYS = SIDE_KEYS - {"deadline_expired"}
+
+
+@pytest.mark.parametrize("coordinator", [("mock", "host"), ("mock", "referee")], indirect=True)
+@pytest.mark.parametrize("completed", [False, True])
+def test_p14_deferred_mock_arrival_preserves_current_presence(coordinator, monkeypatch, completed):
+    engine, wall, mono, path = coordinator
+    lobby = open_coordinator(engine)
+    engine._mock_participants.update(("A", "B"))
+    engine.submit_ready("A", lobby)
+    go = engine.submit_ready("B", lobby)["go"]
+    entered, release = Event(), Event()
+    change_state = engine._change_state
+
+    def delayed(change, **scope):
+        if scope.get("lobby_id") == lobby:
+            entered.set()
+            assert release.wait(WAIT_S)
+        return change_state(change, **scope)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(engine, "_change_state", delayed)
+        with ThreadPoolExecutor(1) as pool:
+            arrival = pool.submit(engine._advance_mock_start, lobby)
+            try:
+                assert entered.wait(WAIT_S)
+                engine._match.observe(A="current-A", **({"B": "current-B"} if completed else {}))
+                if completed:
+                    engine._match.observe(B=None)
+                mono.now += 130
+                assert engine.snapshot()["players"]["A"] == "current-A"
+            finally:
+                release.set()
+            arrival.result(WAIT_S)
+    public = engine.snapshot()
+    assert public["players"]["A"] == "current-A"
+    assert public["players"]["B"] == (None if completed else "joueur B (sim)")
+    assert public["start"]["go"] == go
+    assert public["start"]["phase"] == "complete"
+    assert public["start"]["deadline"] is None
+    assert not public["start"]["deadline_expired"]
+    facts = start_records(path)
+    assert sum(r["data"]["start"] == "timeout" for r in facts) == (0 if completed else 1)
+    for _ in range(12):
+        engine._advance_mock_start(lobby)
+    assert engine.snapshot()["players"] == public["players"]
+    assert engine._mock_launched == {"A", "B"}
+    assert len([r for r in engine.state.logs if "après go (simulé)" in r["msg"]]) == 2
+    dropped = [r for r in engine.state.logs if "arrivée simulée de" in r["msg"]]
+    assert len(dropped) == int(completed)
+    if completed:
+        assert dropped[0]["level"] == "warn"
+        assert "arrivée simulée de B ignorée" in dropped[0]["msg"]
+        assert "reconnexion manuelle ou annulation requise" in dropped[0]["msg"]
+
+
+@pytest.mark.parametrize("coordinator", [("mock", "host"), ("mock", "referee")], indirect=True)
+@pytest.mark.parametrize("boundary", ["before_advance", "after_advance"])
+def test_p14_old_mock_pump_cannot_cancel_or_advance_rematch(coordinator, monkeypatch, boundary):
+    engine, wall, mono, path = coordinator
+    entered, release = Event(), Event()
+    advance = engine._advance_mock_start
+    running = []
+    monkeypatch.setattr(engine, "_open_invite", lambda _: None)
+    for phase in ("_phase_preflight", "_phase_starting", "_phase_contract"):
+        monkeypatch.setattr(engine, phase, lambda: None)
+    monkeypatch.setattr(engine, "_phase_running", lambda *args: running.append(args))
+    monkeypatch.setattr(engine, "_sleep", lambda seconds: True)
+
+    def delayed(lobby):
+        if boundary == "after_advance":
+            advance(lobby)
+        entered.set()
+        assert release.wait(WAIT_S)
+        if boundary == "before_advance":
+            advance(lobby)
+
+    monkeypatch.setattr(engine, "_advance_mock_start", delayed)
+    with ThreadPoolExecutor(1) as pool:
+        pump = pool.submit(engine._run)
+        try:
+            assert entered.wait(WAIT_S)
+            old = engine.state.start.lobby_id
+            engine._match.enter_phase("over")
+            new = restart_coordinator(engine, monkeypatch, rematch=True)
+            assert new != old
+            mono.now += 120
+            fresh = engine.state.start.to_dict()
+            # Stop an obsolete loop deterministically if it tries a second pump pass.
+            monkeypatch.setattr(engine, "_sleep", lambda seconds: False)
+        finally:
+            release.set()
+        pump.result(WAIT_S)
+    assert engine.state.start.to_dict() == fresh
+    assert engine.state.phase == "lobby" and running == []
+    assert engine._mock_participants == engine._mock_launched == set()
+    assert engine._local_launch_go is None
+    assert not any(r["data"]["lobby_id"] == new for r in start_records(path))
+
+
+@pytest.mark.parametrize("coordinator", [("mock", "host"), ("mock", "referee")], indirect=True)
+def test_p14_old_mock_cleanup_waiting_for_journal_preserves_new_invitation(coordinator, monkeypatch):
+    engine, wall, mono, path = coordinator
+    old = open_coordinator(engine)
+    entered, release = Event(), Event()
+    flush = engine._flush_start_records
+
+    def delayed_flush(*, wait=False):
+        if not entered.is_set():
+            entered.set()
+            assert release.wait(WAIT_S)
+        return flush(wait=wait)
+
+    monkeypatch.setattr(engine, "_flush_start_records", delayed_flush)
+    with ThreadPoolExecutor(1) as pool:
+        cleanup = pool.submit(engine._cancel_state, lobby_id=old)
+        try:
+            assert entered.wait(WAIT_S)
+            new = restart_coordinator(engine, monkeypatch)
+            assert new != old
+            tokens = (engine._share_token_a, engine._share_token)
+            assert tokens[1]
+            fresh = engine.snapshot()
+        finally:
+            release.set()
+        cleanup.result(WAIT_S)
+    assert (engine._share_token_a, engine._share_token) == tokens
+    assert engine.snapshot() == fresh
+    assert engine.start_status("B", new, invitation_token=tokens[1])["lobby_id"] == new
+
+
+@pytest.mark.parametrize("coordinator", [("mock", "host"), ("mock", "referee")], indirect=True)
+@pytest.mark.parametrize("start_timing", [{"go_poll_s": 0.25}], indirect=True)
+def test_p14_mock_countdown_waits_for_current_presence_without_reopening_arrival(coordinator, monkeypatch):
+    from queue import Queue
+
+    engine, wall, mono, path = coordinator
+    engine._change_state(lambda current: current.config.update(duration_s=60))
+    ticks, waits = Queue(), Queue()
+    monkeypatch.setattr(engine, "_open_invite", lambda _: None)
+
+    def sleep(seconds):
+        waits.put(seconds)
+        return ticks.get(timeout=WAIT_S)
+
+    monkeypatch.setattr(engine, "_sleep", sleep)
+    with ThreadPoolExecutor(1) as pool:
+        pump = pool.submit(engine._phase_lobby)
+        try:
+            assert waits.get(timeout=WAIT_S) == engine.go_timing["go_poll_s"]
+            lobby = engine.state.start.lobby_id
+            assert engine.action("simulate_join" if engine._referee() else "ready")[0]
+            assert engine.action("simulate_join")[0]
+            go = engine.state.start.go
+            ticks.put(True)
+            assert waits.get(timeout=WAIT_S) == 1
+            assert engine.state.phase == "countdown"
+            assert engine.snapshot()["clock"]["countdown"] == 3
+            name = engine.state.players["B"]
+            engine._match.observe(A=engine.state.players["A"], B=None)
+            mono.now += 130
+            ticks.put(True)
+            assert waits.get(timeout=WAIT_S) == engine.go_timing["go_poll_s"]
+            start = engine.snapshot()["start"]
+            assert start["phase"] == "complete" and start["deadline"] is None
+            assert not start["deadline_expired"] and not start["start_eligible"]
+            assert start["go"] == go
+            assert engine.snapshot()["clock"]["countdown"] == 3
+            assert not any(r["data"]["start"] == "timeout" for r in start_records(path))
+            engine._match.observe(B=name)
+            ticks.put(True)
+            assert waits.get(timeout=WAIT_S) == 1
+            assert engine.snapshot()["clock"]["countdown"] == 2
+            ticks.put(True)
+            assert waits.get(timeout=WAIT_S) == 1
+            assert engine.snapshot()["clock"]["countdown"] == 1
+            ticks.put(True)
+            assert pump.result(WAIT_S) == lobby
+
+            # A disconnect after the final countdown tick must also hold running.
+            engine._match.observe(A=engine.state.players["A"], B=None)
+            run = pool.submit(engine._phase_running, lobby)
+            assert waits.get(timeout=WAIT_S) == engine.go_timing["go_poll_s"]
+            assert engine.state.phase == "countdown"
+            engine._match.observe(B=name)
+            ticks.put(True)
+            assert waits.get(timeout=WAIT_S) == 1
+            assert engine.state.phase == "running"
+            assert engine._mock_launched == {"A", "B"}
+            assert engine._local_launch_go == (None if engine._referee() else go)
+        finally:
+            ticks.put(False)
+            pump.result(WAIT_S)
+            if "run" in locals():
+                run.result(WAIT_S)
+
+
+@pytest.mark.parametrize("coordinator", [("mock", "host"), ("mock", "referee")], indirect=True)
+def test_p14_mock_pump_journals_expiration_without_participants(coordinator, monkeypatch):
+    from queue import Queue
+
+    engine, wall, mono, path = coordinator
+    ticks, waits = Queue(), Queue()
+    monkeypatch.setattr(engine, "_open_invite", lambda _: None)
+
+    def sleep(seconds):
+        waits.put(seconds)
+        return ticks.get(timeout=WAIT_S)
+
+    monkeypatch.setattr(engine, "_sleep", sleep)
+    with ThreadPoolExecutor(1) as pool:
+        pump = pool.submit(engine._phase_lobby)
+        try:
+            assert waits.get(timeout=WAIT_S) == engine.go_timing["go_poll_s"]
+            lobby = engine.state.start.lobby_id
+            mono.now += 130
+            ticks.put(True)
+            assert waits.get(timeout=WAIT_S) == engine.go_timing["go_poll_s"]
+            # Inspect disk before any read/action can flush the pump's pending facts.
+            facts = start_records(path)
+            assert [r["data"] for r in facts] == [{
+                "start": "timeout", "lobby_id": lobby, "phase": "readiness", "missing": ["A", "B"],
+            }]
+            assert engine.state.start.deadline_expired
+            assert engine.state.start.pending_decision is None
+            assert not engine.state.start.degraded and not engine._mock_launched
+        finally:
+            ticks.put(False)
+            pump.result(WAIT_S)
+
+
+@pytest.mark.parametrize("coordinator", [("mock", "host"), ("mock", "referee")], indirect=True)
+@pytest.mark.parametrize("termination", ["cancel", "rematch", "shutdown"])
+def test_p14_mock_final_countdown_tick_rechecks_lifecycle(coordinator, monkeypatch, termination):
+    from queue import Queue
+
+    engine, wall, mono, path = coordinator
+    engine._change_state(lambda current: current.config.update(duration_s=60))
+    ticks, waits = Queue(), Queue()
+    monkeypatch.setattr(engine, "_open_invite", lambda _: None)
+    monkeypatch.setattr(engine._match, "shutdown", lambda: True)
+
+    def sleep(seconds):
+        waits.put(seconds)
+        return ticks.get(timeout=WAIT_S)
+
+    monkeypatch.setattr(engine, "_sleep", sleep)
+    with ThreadPoolExecutor(1) as pool:
+        pump = pool.submit(engine._phase_lobby)
+        try:
+            assert waits.get(timeout=WAIT_S) == engine.go_timing["go_poll_s"]
+            old = engine.state.start.lobby_id
+            assert engine.action("simulate_join" if engine._referee() else "ready")[0]
+            assert engine.action("simulate_join")[0]
+            for _ in range(3):
+                ticks.put(True)
+                assert waits.get(timeout=WAIT_S) == 1
+            if termination == "rematch":
+                engine._match.enter_phase("over")
+                restart_coordinator(engine, monkeypatch, rematch=True)
+                fresh = engine.state.to_dict()
+            elif termination == "shutdown":
+                assert engine.shutdown()
+            else:
+                for _ in range(12):
+                    assert engine.action("cancel")[0]
+        finally:
+            # A completed sleep can race with invalidation at its last instant.
+            ticks.put(True)
+            assert pump.result(WAIT_S) is None
+    if termination == "rematch":
+        assert engine.state.to_dict() == fresh
+    else:
+        assert engine.state.phase == "idle"
+        assert engine.state.start.lobby_id is None
+    invalidations = [r for r in read_journal(path).records
+                     if r["data"].get("start_invalidated") and r["data"]["lobby_id"] == old]
+    assert len(invalidations) == 1
+    assert engine._mock_launched == engine._mock_participants == set()
+    assert engine._local_launch_go is None
+
+
+@pytest.mark.parametrize("coordinator", [("mock", "host"), ("mock", "referee")], indirect=True)
+@pytest.mark.parametrize("manual_sides", [("A",), ("A", "B")])
+def test_p14_mock_late_readiness_still_requires_each_real_bypass_approval(coordinator, manual_sides):
+    engine, wall, mono, path = coordinator
+    lobby = open_coordinator(engine)
+    players = {side: f"manual-{side}" for side in manual_sides}
+    engine._match.observe(**players)
+    mono.now += 130
+    assert engine.action("simulate_join" if engine._referee() else "ready")[0]
+    assert engine.action("simulate_join")[0]
+    waiting = engine.snapshot()["start"]
+    assert waiting["deadline_expired"] and waiting["explicit_ready"] == {"A": True, "B": True}
+    assert waiting["go"] is None and not engine._mock_launched
+    assert waiting["pending_decision"] == {"cause": "legacy_bypass", "side": "A"}
+    barrier = Barrier(12)
+
+    def approve(_):
+        barrier.wait(WAIT_S)
+        return engine.action("continue_start")[0]
+
+    with ThreadPoolExecutor(12) as pool:
+        results = list(pool.map(approve, range(12)))
+    assert sum(results) == len(manual_sides)
+    public = engine.snapshot()
+    assert public["start"]["go"] and public["start"]["start_eligible"]
+    assert public["start"]["pending_decision"] is None
+    assert public["start"]["degraded_causes"] == [
+        {"cause": "legacy_bypass", "side": side} for side in manual_sides]
+    assert all(public["players"][side] == players[side] for side in manual_sides)
+    assert engine._mock_launched == set(("A", "B")) - set(manual_sides)
+    assert engine._local_launch_go is None and engine._client is None
+    facts = start_records(path)
+    assert [(r["side"], r["data"]["cause"]) for r in facts if r["data"]["start"] == "continue"] == [
+        (side, "bypass_continuation") for side in manual_sides]
+    assert sum(r["data"]["start"] == "go" for r in facts) == 1
+    assert sum(r["data"]["start"] == "timeout" for r in facts) == 1
+
+
+@pytest.mark.parametrize("coordinator", [("mock", "host"), ("mock", "referee")], indirect=True)
+@pytest.mark.parametrize("elapsed", [10, 130])
+@pytest.mark.parametrize("actual_delivery", [False, True])
+def test_p14_mock_post_go_manual_arrival_keeps_guest_authority_and_never_relaunches_host(
+    coordinator, elapsed, actual_delivery,
+):
+    engine, wall, mono, path = coordinator
+    lobby = open_coordinator(engine)
+    if not engine._referee():
+        engine._prepare_local(lobby)
+    engine.submit_ready("A", lobby)
+    issued = engine.submit_ready("B", lobby)
+    go, deadline = issued["go"], issued["deadline"]
+    if actual_delivery:
+        engine.start_status("A", lobby)
+    mono.now += elapsed
+    engine._match.observe(A="manual-A")
+    public = engine.snapshot()["start"]
+    assert public["pending_decision"] is None
+    assert public["deadline"] == deadline and public["remaining_s"] == max(0, 120 - elapsed)
+    assert public["deadline_expired"] is (elapsed >= 120)
+    causes = [] if actual_delivery else [{"cause": "legacy_bypass", "side": "A"}]
+    assert public["degraded_causes"] == causes
+    assert engine.start_status("B", lobby)["go"] == go
+    assert engine.start_status("B", lobby)["launch_authorized"]
+    for _ in range(12):
+        engine._match.observe(A="manual-A")
+        engine._advance_mock_start(lobby)
+        assert not engine.action("continue_start")[0]
+    assert not engine._mock_launched and engine._local_launch_go is None
+    # In referee mode A is already present; the first simulated participant is
+    # admitted for A, then B, without replacing or launching the manual player.
+    assert engine.action("simulate_join")[0]
+    if engine._referee():
+        assert engine.action("simulate_join")[0]
+    public = engine.snapshot()
+    assert public["start"]["go"] == go and public["start"]["start_eligible"]
+    assert public["start"]["degraded_causes"] == causes
+    assert public["players"]["A"] == "manual-A"
+    assert engine._mock_launched == {"B"} and engine._local_launch_go is None
+    facts = start_records(path)
+    assert sum(r["data"]["start"] == "bypass" for r in facts) == (0 if actual_delivery else 1)
+    assert not any(r["data"]["start"] == "continue" for r in facts)
+    assert sum(r["data"]["start"] == "go" for r in facts) == 1
 
 
 @pytest.mark.parametrize("contract", [1, 2])

@@ -18,7 +18,7 @@ from types import SimpleNamespace
 import pytest
 from doubles.fake_server import compile_windows_client, plan_windows_client, write_script
 from doubles.waiting import WAIT_S, wait_until
-from test_phase4 import CoordinatorMatch, initial_start
+from test_phase4 import CoordinatorMatch, initial_start, start_records
 from test_preflight import free_ports, make_install, zomboid_home  # noqa: F401
 from test_snapshots import engine_rig  # noqa: F401
 
@@ -1235,42 +1235,91 @@ def test_p9_mock_manual_connections_are_preserved_without_simulated_relaunch(run
 
 
 @pytest.mark.parametrize("play_mode", ["host", "referee"])
-def test_p9_mock_protected_continuations_keep_go_and_launch_each_side_once(runtime, play_mode):
-    runtime.update(go_timeout_s=12, go_poll_s=0.25, go_request_timeout_s=2)
+@pytest.mark.parametrize("first", ["A", "B"])
+def test_p9_mock_protected_continuations_keep_go_and_launch_each_side_once(
+    runtime, tmp_path, play_mode, first,
+):
+    from concurrent.futures import ThreadPoolExecutor
+
     mono = ManualClock()
     engine = Engine("mock", runtime=runtime, monotonic=mono,
                     client_launcher=forbidden_factory, server_factory=forbidden_factory)
     engine._change_state(lambda current: setattr(current, "config", {"mode": play_mode}))
     engine._change_state(lambda current: setattr(current, "phase", "lobby"))
-    if play_mode == "host":
-        assert engine.action("ready")[0]
-    else:
-        assert not engine.action("ready")[0]
-    mono.now += 12
-    assert engine.snapshot()["start"]["timeout_latched"]
-    assert not engine._mock_launched
-    assert engine.action("continue_start")[0]
-    go = engine.state.start.go
-    assert go
-    if play_mode == "referee":
-        assert not engine._mock_launched
-        assert engine._local_launch_go is None
-        assert engine.action("simulate_join")[0]
-    assert engine._mock_launched == {"A"}
-    mono.now += 12
-    start = engine.snapshot()["start"]
-    assert start["timeout_latched"] and start["timeout_missing"] == ["B"]
-    assert engine.action("simulate_join")[0]
-    assert engine._mock_launched == {"A"}
-    assert engine.snapshot()["start"]["timeout_latched"]
-    assert engine.action("continue_start")[0]
-    start = engine.snapshot()["start"]
-    assert start["go"] == go and not start["timeout_latched"]
-    assert start["connected"] == {"A": True, "B": True}
-    assert engine._mock_launched == {"A", "B"}
-    for _ in range(3):
+    match = CoordinatorMatch(engine, tmp_path / "late-mock", SimpleNamespace(now=0))
+    engine._match = match
+    lobby = engine.state.start.lobby_id
+    other = "B" if first == "A" else "A"
+
+    def ready(side):
+        if side == "A":
+            assert engine.action("ready" if play_mode == "host" else "simulate_join")[0]
+        else:
+            # Readiness precedes the simulated guest's later arrival action.
+            engine.submit_ready(side, lobby)
+
+    try:
+        if play_mode == "referee":
+            assert not engine.action("ready")[0]
+        mono.now += 10
+        ready(first)
+        assert engine.state.start.go is None and not engine._mock_launched
+        mono.now += 120
+        ready(other)
+        engine._advance_mock_start(lobby)
+        start = engine.snapshot()["start"]
+        go, deadline = start["go"], start["deadline"]
+        assert go and start["remaining_s"] == 120
+        assert not start["deadline_expired"] and not start["timeout_latched"]
+        assert engine._mock_launched == {"A"}
+        assert engine._local_launch_go == (go if play_mode == "host" else None)
+        assert start["connected"] == {"A": True, "B": False}
+        mono.now += 110
+        assert engine.start_status("B", lobby)["remaining_s"] == 10
+        mono.now += 20
+        late = engine.start_status("B", lobby)
+        assert late["launch_authorized"] and late["go"] == go
+        assert late["deadline"] == deadline and late["remaining_s"] == 0
+        assert late["deadline_expired"] and late["timeout_missing"] == ["B"]
         assert not engine.action("continue_start")[0]
-        engine.snapshot()
-    assert len([entry for entry in engine.state.logs if "après go (simulé)" in entry["msg"]]) == 2
-    assert start["degraded"]
-    engine.shutdown()
+
+        barrier = threading.Barrier(12)
+
+        def duplicate(index):
+            barrier.wait(timeout=WAIT_S)
+            if index % 3 == 0:
+                engine.action("simulate_join")
+            elif index % 3 == 1:
+                engine.submit_ready(first, lobby)
+            else:
+                engine.snapshot()
+                engine._advance_mock_start(lobby)
+
+        with ThreadPoolExecutor(12) as pool:
+            list(pool.map(duplicate, range(12)))
+        start = engine.snapshot()["start"]
+        assert start["go"] == go and start["connected"] == {"A": True, "B": True}
+        assert start["phase"] == "complete" and start["deadline"] is None
+        assert engine._mock_launched == {"A", "B"}
+        for _ in range(12):
+            assert not engine.action("continue_start")[0]
+            engine.snapshot()
+            engine._advance_mock_start(lobby)
+        assert len([entry for entry in engine.state.logs if "après go (simulé)" in entry["msg"]]) == 2
+        assert not start["degraded"] and start["degraded_causes"] == []
+        facts = start_records(match._journal.path)
+        assert [(r["data"]["start"], r["side"]) for r in facts] == [
+            ("ready", first), ("timeout", None), ("ready", other),
+            ("go", None), ("timeout", None),
+        ]
+        assert facts[1]["data"] == {
+            "start": "timeout", "lobby_id": lobby, "phase": "readiness", "missing": [other],
+        }
+        assert facts[-1]["data"] == {
+            "start": "timeout", "lobby_id": lobby, "phase": "arrival", "missing": ["B"],
+        }
+        assert engine._client is None
+    finally:
+        engine._match = None
+        engine.shutdown()
+        match.close()

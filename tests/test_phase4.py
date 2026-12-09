@@ -109,6 +109,7 @@ def test_mock_admission_survives_pump_and_journal_wait(
         writer = None
         try:
             assert waits.get(timeout=WAIT_S) == engine.go_timing["go_poll_s"]
+            lobby = engine.state.start.lobby_id
             if action == "continue_start":
                 mono.now += engine.go_timing["go_timeout_s"]
                 expired = engine.snapshot()["start"]
@@ -173,6 +174,22 @@ def test_mock_admission_survives_pump_and_journal_wait(
             ticks.put(True)
             assert waits.get(timeout=WAIT_S) == 1.0  # First countdown tick.
             assert engine.snapshot()["phase"] == "countdown"
+            assert engine.state.start.lobby_id == lobby
+            facts = start_records(path)
+            before = ["timeout", "ready"] if action == "continue_start" else ["ready"]
+            after = ["continue", "go"] if action == "continue_start" else ["ready", "go"]
+            assert [r["data"]["start"] for r in facts] == (
+                before + (["test_writer"] if writer_in_flight else []) + after)
+            assert all(r["data"]["lobby_id"] == lobby for r in facts)
+            if action == "continue_start":
+                assert facts[0]["data"] == {
+                    "start": "timeout", "lobby_id": lobby,
+                    "phase": "readiness", "missing": ["A", "B"],
+                }
+                assert facts[-2]["data"] == {
+                    "start": "continue", "lobby_id": lobby,
+                    "cause": "timeout_continuation", "phase": "readiness", "missing": ["A"],
+                }
         finally:
             resume.set()
             ticks.put(False)

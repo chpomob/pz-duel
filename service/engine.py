@@ -3038,10 +3038,13 @@ class Engine:
         """Simule autorisation/lancement puis observations, sans client ni réseau."""
         with self.lock:
             self._require_start_lobby(HOST_SIDE, lobby)
+            self._reconcile_start()
             participants = set(self._mock_participants)
             if (not self._referee() and self._local_prepared is not None
                     and not self.state.start.connected[HOST_SIDE]):
                 participants.add(HOST_SIDE)
+        # La pompe constate et publie aussi l'expiration sans aucun participant.
+        self._flush_start_records()
         arrivals = {}
         for side in SIDES:
             if side not in participants:
@@ -3064,8 +3067,24 @@ class Engine:
                 )
         if arrivals:
             def observed(state):
-                state.players.update(arrivals)
-                for side in arrivals:
+                # L'observation différée ne remplace ni une présence plus récente,
+                # ni un parcours d'arrivée déjà terminé pendant cette attente.
+                if (state.start.phase != "arrival" or state.start.go is None
+                        or state.start.pending_decision is not None):
+                    # Les réservations restent consommées : une arrivée devenue
+                    # ancienne ne doit ni ressusciter un joueur ni relancer son client.
+                    for side in arrivals:
+                        if not state.players.get(side):
+                            state.log(
+                                f"arrivée simulée de {side} ignorée : démarrage modifié ; "
+                                "reconnexion manuelle ou annulation requise, sans relancement automatique",
+                                "warn",
+                            )
+                    return
+                for side, player in arrivals.items():
+                    if state.players.get(side):
+                        continue
+                    state.players[side] = player
                     state.log(f"joueur {side} connecté (simulé)")
                     state.event("joueur connecté", side)
             self._change_state(observed, lobby_id=lobby)
@@ -3920,9 +3939,11 @@ class Engine:
                 f"share link of side A unavailable: TCP port {port} could not be opened", "warn"
             )
 
-    def _close_share(self) -> None:
+    def _close_share(self, *, expected_start: StartView | None = None) -> None:
         """Idempotent, à toute sortie du lobby. `close` attend l'écouteur, hors du verrou."""
         with self.lock:
+            if expected_start is not None and self.state.start is not expected_start:
+                return  # Le nettoyage différé appartient au démarrage remplacé.
             share, self._share = self._share, None
             share_a, self._share_a = self._share_a, None
             self._share_token = None
@@ -4442,10 +4463,10 @@ class Engine:
         self._phase_contract()
         if self._aborted():
             return
-        self._phase_lobby()
-        if self._aborted():
+        lobby = self._phase_lobby()
+        if lobby is None or self._aborted():
             return
-        self._phase_running()
+        self._phase_running(lobby)
 
     def _aborted(self) -> bool:
         if self._stop.is_set():
@@ -4453,8 +4474,14 @@ class Engine:
             return True
         return False
 
-    def _cancel_state(self) -> None:
+    def _cancel_state(self, *, lobby_id: str | None = None) -> None:
         with self.lock:
+            # Une ancienne pompe ne touche ni un lobby de remplacement ni un cycle
+            # déjà nettoyé (journal et partage compris) par un autre chemin d'annulation.
+            # Si l'arrêt est encore demandé sans lobby, elle doit finir le retour à idle.
+            if (lobby_id is not None and self.state.start.lobby_id != lobby_id
+                    and not (self._stop.is_set() and self.state.start.lobby_id is None)):
+                return
             self._invalidate_start("cancel")
             self.state.phase = "idle"
             self.state.servers = {"A": "down", "B": "down"}
@@ -4467,8 +4494,12 @@ class Engine:
                     step["detail"] = "annulé"
             self.state.set_step("lobby", "pending", "annulé")
             self.state.log("duel annulé", "warn")
+            cancelled_start = self.state.start
         self._flush_start_records()
-        self._close_share()
+        if lobby_id is None:
+            self._close_share()
+        else:
+            self._close_share(expected_start=cancelled_start)
 
     def _sleep(self, seconds: float) -> bool:
         end = self._clock() + seconds
@@ -4515,7 +4546,7 @@ class Engine:
         with self.lock:
             self.state.set_step("contract", "ok", "contrat non vérifié (simulé)")
 
-    def _phase_lobby(self) -> None:
+    def _phase_lobby(self) -> str | None:
         with self.lock:
             self.state.phase = "lobby"
             self.state.set_step("lobby", "running", "en attente de l'adversaire")
@@ -4526,17 +4557,17 @@ class Engine:
         # Readiness, go et arrivées utilisent le même coordinateur que le mode réel.
         while True:
             if not self._sleep(self.go_timing["go_poll_s"]):
-                return self._cancel_state()
+                self._cancel_state(lobby_id=lobby)
+                return None
             try:
                 self._advance_mock_start(lobby)
-            except ActionRefused:
-                return self._cancel_state()
-            with self.lock:
-                self._reconcile_start()
-                # Admission d'action et entrée en décompte partagent cette section.
-                # Une attente de journal peut libérer le verrou sans lever cette barrière.
-                stopping = self._stop.is_set()
-                if not stopping:
+                with self.lock:
+                    # Même identité après les réponses et écritures lentes, avant
+                    # de réconcilier ou modifier le lobby actuellement publié.
+                    self._require_start_lobby(HOST_SIDE, lobby)
+                    self._reconcile_start()
+                    # Admission d'action et entrée en décompte partagent cette section.
+                    # Une attente de journal peut libérer le verrou sans lever cette barrière.
                     if (self._mock_start_actions.get(lobby, 0)
                             or not self.state.start.start_eligible()):
                         continue
@@ -4544,25 +4575,59 @@ class Engine:
                     self.state.phase = "countdown"
                     self.state.clock = {"remaining_s": self.state.config["duration_s"], "drift_s": 0}
                     self.state.log("décompte")
-                break
-        if stopping:
-            return self._cancel_state()
-        for n in (3, 2, 1):
+                    break
+            except ActionRefused:
+                self._cancel_state(lobby_id=lobby)
+                return None
+        n = 3
+        while n:
+            try:
+                with self.lock:
+                    self._require_start_lobby(HOST_SIDE, lobby, allow_started=True)
+                    self._reconcile_start()
+                    present = self.state.start.start_eligible()
+                    # Une perte de présence suspend le décompte au tick restant :
+                    # l'UI garde le dernier chiffre publié pendant l'attente, puis
+                    # reprend avec n à la reconnexion, sans recommencer 3-2-1.
+                    if present:
+                        self.state.clock["countdown"] = n
+            except ActionRefused:
+                self._cancel_state(lobby_id=lobby)
+                return None
+            if not self._sleep(1.0 if present else self.go_timing["go_poll_s"]):
+                self._cancel_state(lobby_id=lobby)
+                return None
+            if present:
+                n -= 1
+        try:
             with self.lock:
-                self.state.clock["countdown"] = n
-            if not self._sleep(1.0):
-                return self._cancel_state()
-        with self.lock:
-            self.state.clock.pop("countdown", None)
+                self._require_start_lobby(HOST_SIDE, lobby, allow_started=True)
+                self.state.clock.pop("countdown", None)
+        except ActionRefused:
+            self._cancel_state(lobby_id=lobby)
+            return None
+        return lobby
 
-    def _phase_running(self) -> None:
-        cfg = self.state.config
-        with self.lock:
-            self.state.phase = "running"
-            self.state.started_at = self._clock()
-            self.state.clock = {"remaining_s": cfg["duration_s"], "drift_s": 0}
-            self.state.log("match lancé (simulé)")
-            self.state.event("le duel commence")
+    def _phase_running(self, lobby: str) -> None:
+        while True:
+            try:
+                with self.lock:
+                    self._require_start_lobby(HOST_SIDE, lobby, allow_started=True)
+                    self._reconcile_start()
+                    if self.state.start.start_eligible():
+                        cfg = self.state.config
+                        self.state.phase = "running"
+                        self.state.started_at = self._clock()
+                        self.state.clock = {"remaining_s": cfg["duration_s"], "drift_s": 0}
+                        self.state.log("match lancé (simulé)")
+                        self.state.event("le duel commence")
+                        break
+            except ActionRefused:
+                self._cancel_state(lobby_id=lobby)
+                return
+            if not self._sleep(self.go_timing["go_poll_s"]):
+                self._cancel_state(lobby_id=lobby)
+                return
         remaining = cfg["duration_s"]
         kills = {"A": 0, "B": 0}
         while remaining > 0:
