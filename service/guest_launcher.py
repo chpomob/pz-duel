@@ -124,7 +124,8 @@ $ErrorActionPreference = 'Stop'
 $ClientName = 'ProjectZomboid64.exe'
 $ModId = 'duelcore'
 $Damaged = 'This launcher file is damaged. Ask the host for a new one.'
-$BadStart = 'The readiness service could not be reached or returned an invalid response. Reopen this file to retry; if it persists, contact the host.'
+$BadStart = 'The readiness service could not be reached or returned an invalid response. Contact the host and reopen this file to retry for the current lobby.'
+$GuestLimit = 'The independent guest wait limit was reached. Contact the host and reopen this file to retry for the current lobby.'
 $NewInvitation = 'This invitation is no longer valid. Ask the host for the new file and optional code.'
 $IncompatibleStart = 'This file needs a compatible contract-2 readiness service. Contact the host to update the service and obtain a new file and optional code.'
 $CodeChars = 16
@@ -302,17 +303,26 @@ function Read-Context([string[]]$Lines, [int]$Data) {
     }
 }
 
-function Read-StartResponse($Context, [string]$Method, [double]$RequestSeconds) {
+function Get-AttemptRemaining($Context, $Clock, [switch]$AllowExpired) {
+    $remaining = [decimal]$Context.guest_wait_s - [decimal]$Clock.Elapsed.TotalSeconds
+    if ($remaining -le 0 -and -not $AllowExpired) { throw $GuestLimit }
+    $remaining
+}
+
+function Read-StartResponse($Context, [string]$Method, $Clock, [ref]$CompletedRemaining) {
     $handler = $null
     $http = $null
     $request = $null
     $response = $null
+    $pending = $null
+    $attemptLimited = $false
+    $requestTimedOut = $false
     try {
+        [void](Get-AttemptRemaining $Context $Clock)
         $handler = New-Object Net.Http.HttpClientHandler
         $handler.AllowAutoRedirect = $false
         $handler.UseProxy = $false
         $http = New-Object Net.Http.HttpClient($handler)
-        $http.Timeout = [TimeSpan]::FromSeconds($RequestSeconds)
         $http.MaxResponseContentBufferSize = 65536
         $url = if ($Method -eq 'POST') { $Context.ready_url } else { $Context.status_url }
         $request = New-Object Net.Http.HttpRequestMessage([Net.Http.HttpMethod]::new($Method), $url)
@@ -325,16 +335,49 @@ function Read-StartResponse($Context, [string]$Method, [double]$RequestSeconds) 
             $request.Content = New-Object Net.Http.StringContent($body, [Text.Encoding]::UTF8, 'application/json')
         }
         # ResponseContentRead (the default) keeps the body within this same request timeout.
+        $attemptRemaining = Get-AttemptRemaining $Context $Clock
+        $attemptLimited = $attemptRemaining -le $Context.go_request_timeout_s
+        $requestSeconds = [Math]::Min([double]$Context.go_request_timeout_s, $attemptRemaining)
+        # FromSeconds rounds to whole milliseconds on .NET Framework. Keep fractional
+        # budgets, round down to ticks, and recheck elapsed time after every completion.
+        $ticks = [Math]::Floor($requestSeconds * [TimeSpan]::TicksPerSecond)
+        if ($ticks -le 0) {
+            if ($attemptLimited) { throw $GuestLimit }
+            throw $BadStart
+        }
+        $http.Timeout = [TimeSpan]::FromTicks($ticks)
+        $requestClock = [Diagnostics.Stopwatch]::StartNew()
+        [void](Get-AttemptRemaining $Context $Clock)
         $pending = $http.SendAsync($request)
-        if (-not $pending.Wait($http.Timeout)) { throw $BadStart }
+        $waitSeconds = [Math]::Min($requestSeconds - $requestClock.Elapsed.TotalSeconds,
+            (Get-AttemptRemaining $Context $Clock))
+        if ($waitSeconds -le 0 -or -not $pending.Wait([TimeSpan]::FromTicks(
+            [Math]::Floor($waitSeconds * [TimeSpan]::TicksPerSecond)))) {
+            $requestTimedOut = $true
+            throw $BadStart
+        }
         $response = $pending.GetAwaiter().GetResult()
+        # Record completion before parsing/validation. An unavailable invitation
+        # needs new-file guidance even when the response reaches the local limit.
+        $CompletedRemaining.Value = Get-AttemptRemaining $Context $Clock -AllowExpired
         if ([int]$response.StatusCode -in @(403, 404, 410)) { throw $NewInvitation }
         if ([int]$response.StatusCode -ne 200 -or $response.Content.Headers.ContentType.MediaType -cne 'application/json') {
             throw $BadStart
         }
-        Read-StrictJson ($response.Content.ReadAsStringAsync().GetAwaiter().GetResult())
+        $value = Read-StrictJson ($response.Content.ReadAsStringAsync().GetAwaiter().GetResult())
+        # The caller validates identity/phase before enforcing the budget; a late
+        # cancellation can never authorize launch or advise retrying a stale file.
+        $value
     } catch {
         if ($_.Exception.Message -eq $NewInvitation) { throw $NewInvitation }
+        # A request failure at the local deadline has the same recovery as local expiry.
+        [void](Get-AttemptRemaining $Context $Clock)
+        # Native timeout timers can signal within their millisecond granularity. If
+        # this request consumed the attempt's remaining allowance, report that bound.
+        if ($attemptLimited -and ($requestTimedOut -or ($null -ne $pending -and $pending.IsCanceled))) {
+            throw $GuestLimit
+        }
+        if ($_.Exception.Message -eq $GuestLimit) { throw $GuestLimit }
         throw $BadStart
     } finally {
         if ($null -ne $response) { $response.Dispose() }
@@ -453,38 +496,36 @@ function Assert-StartStatus($Status, $Context) {
 
 function Wait-Go($Context) {
     Add-Type -AssemblyName System.Net.Http
-    $status = Read-StartResponse $Context 'POST' $Context.go_request_timeout_s
+    # Local preparation and optional verification have finished. This one clock also
+    # travels to the final native launch check; neither service timing nor UTC owns it.
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    $completedRemaining = 0
+    $status = Read-StartResponse $Context 'POST' $clock ([ref]$completedRemaining)
     Assert-StartStatus $status $Context
-    # Bound a broken service that keeps returning pending without consulting the
-    # guest wall clock. Informative service expiry does not end this attempt.
-    $maxPolls = [Math]::Min(1000000, [Math]::Ceiling($Context.go_timeout_s / $Context.go_poll_s) + 1)
-    for ($poll = 0; $poll -le $maxPolls; $poll++) {
+    [void](Get-AttemptRemaining $Context $clock)
+    Write-Host 'Waiting for the host...'
+    # Always confirm current authority with an immediate GET, even if POST returned go.
+    while ($true) {
+        [void](Get-AttemptRemaining $Context $clock)
+        $status = Read-StartResponse $Context 'GET' $clock ([ref]$completedRemaining)
         Assert-StartStatus $status $Context
-        if ($status.launch_authorized) { return }
-        if ($poll -eq $maxPolls) { throw $BadStart }
-        if ($status.remaining_s -gt 0) {
-            $remaining = [Math]::Ceiling($status.remaining_s).ToString('0', [Globalization.CultureInfo]::InvariantCulture)
-            Write-Host ($remaining + ' seconds remaining (service). Waiting for the host...')
-        } else {
-            Write-Host 'Waiting for the host...'
-        }
-        # A positive service window may shorten a wait/request; at zero keep polling
-        # within the saved bounds, without spinning or setting a zero HTTP timeout.
-        $pollSeconds = [Math]::Min([double]$status.go_poll_s, [double]$Context.go_poll_s)
-        if ($status.remaining_s -gt 0) {
-            $pollSeconds = [Math]::Min($pollSeconds, [double]$status.remaining_s)
-        }
-        $pollSeconds = [Math]::Min($pollSeconds, [double]$Context.go_timeout_s)
-        $pollMs = [Math]::Min([double][int]::MaxValue, [Math]::Ceiling($pollSeconds * 1000))
-        Start-Sleep -Milliseconds $pollMs
-        $requestSeconds = [Math]::Min([double]$status.go_request_timeout_s, [double]$Context.go_request_timeout_s)
-        if ($status.remaining_s -gt 0) {
-            $requestSeconds = [Math]::Min($requestSeconds, [double]$status.remaining_s)
-        }
-        $requestSeconds = [Math]::Min($requestSeconds, [double]$Context.go_timeout_s)
-        $status = Read-StartResponse $Context 'GET' $requestSeconds
+        $remaining = Get-AttemptRemaining $Context $clock
+        if ($status.launch_authorized) { return $clock }
+        # Validation consumes part of the interval measured from response completion.
+        # Keep at least the sleep API's 1 ms resolution before decimal conversion:
+        # tiny positive intervals must not round to zero and cause a busy poll loop.
+        # Service suggestions and informative expiry do not change the saved timing.
+        $nextRemaining = $completedRemaining - [decimal]([Math]::Min(
+            [Math]::Max(0.001, [double]$Context.go_poll_s), [double]$Context.guest_wait_s))
+        do {
+            $remaining = Get-AttemptRemaining $Context $clock
+            $sleepSeconds = [Math]::Min($remaining, $remaining - $nextRemaining)
+            if ($sleepSeconds -le 0) { break }
+            $sleepMs = [Math]::Min([double][int]::MaxValue, [Math]::Ceiling($sleepSeconds * 1000))
+            Start-Sleep -Milliseconds $sleepMs
+            $remaining = Get-AttemptRemaining $Context $clock
+        } while ($remaining -gt $nextRemaining)
     }
-    throw $BadStart
 }
 
 function Write-Mod([string[]]$Lines, [int]$Data, [string]$Root) {
@@ -521,12 +562,13 @@ function Write-Mod([string[]]$Lines, [int]$Data, [string]$Root) {
     }
 }
 
-function Start-Client([string]$Client, [string[]]$Join) {
+function Start-Client([string]$Client, [string[]]$Join, $Context, $Clock) {
     $info = New-Object Diagnostics.ProcessStartInfo
     $info.FileName = $Client
     $info.Arguments = '-nosteam +connect ' + $Join[1] + ':' + $Join[2] + ' +password ' + $Join[3]
     $info.WorkingDirectory = [IO.Path]::GetDirectoryName($Client)
     $info.UseShellExecute = $true
+    [void](Get-AttemptRemaining $Context $Clock)
     [void][Diagnostics.Process]::Start($info)
 }
 
@@ -610,7 +652,7 @@ try {
     [void][IO.Directory]::CreateDirectory($mods)
     # Ctrl+C skips catch blocks. Keep the installed mod in place throughout the
     # service wait, so finally can safely remove the disposable staged files.
-    Wait-Go $context
+    $attempt = Wait-Go $context
     $replacing = Test-Path -LiteralPath $target
     if ($replacing) { Move-Item -LiteralPath $target -Destination $previous }
     $waited = $false
@@ -618,7 +660,7 @@ try {
         Move-Item -LiteralPath $staged -Destination $target
         Write-Host 'Starting Project Zomboid...'
         $before = Get-ClientIds
-        Start-Client $client $join
+        Start-Client $client $join $context $attempt
         Write-Host "Checking that the game keeps running ($SettleSeconds seconds)..."
         $waited = $true
         if (-not (Wait-Client $before)) { throw $NotStarted }
@@ -650,7 +692,7 @@ try {
 } catch {
     Write-Host ('ERROR: ' + $_.Exception.Message) -ForegroundColor Red
     if (-not $keepStage) { Write-Host 'The game was not started and the installed mod was not changed.' }
-    Write-Host 'If Project Zomboid is running, close it and run this file again.'
+    Write-Host 'If Project Zomboid is running, close it before retrying.'
 } finally {
     if ($stage -and -not $keepStage -and (Test-Path -LiteralPath $stage)) {
         Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue

@@ -74,6 +74,96 @@ Write-Host ('TEST-CLOCK: ' + ([DateTimeOffset](Get-Date)).ToUnixTimeSeconds())
     return bootstrap + command.replace(source, f"(Set-TestWallClock ({source}))")
 
 
+def control_elapsed_clock(command, options):
+    """Change only Stopwatch reads/creation and Wait-Go's sleep dependency at evaluation.
+
+    HTTP, validation, the wait loop and native launch execute from the generated file.
+    Probe records expose elapsed reads, completed responses and actual HTTP timeout values.
+    Decimal accumulation keeps exact fractional test boundaries reproducible.
+    """
+    bootstrap = r"""
+$script:TestTiming = ConvertFrom-Json 'OPTIONS'
+$script:TestElapsed = [decimal]0
+$script:TestResponses = New-Object 'Collections.Generic.HashSet[object]'
+$script:TestValidations = New-Object 'Collections.Generic.HashSet[object]'
+function Write-TestElapsed($Event) {
+    Write-Host ('TEST-ELAPSED: ' + ($Event | ConvertTo-Json -Compress))
+}
+function New-TestClock {
+    $script:TestElapsed = [decimal]0
+    $script:TestLastTicks = 0
+    $script:TestAttemptClock = [Diagnostics.Stopwatch]::StartNew()
+    Write-TestElapsed @{event='start'; elapsed=0}
+    $script:TestAttemptClock
+}
+function Get-TestElapsed($Clock) {
+    $ticks = $Clock.ElapsedTicks
+    if (-not [object]::ReferenceEquals($Clock, $script:TestAttemptClock) -or
+        -not $Clock.IsRunning -or $ticks -lt $script:TestLastTicks) {
+        throw 'TEST attempt clock was replaced, stopped or reset'
+    }
+    $script:TestLastTicks = $ticks
+    $caller = (Get-PSCallStack)[2].FunctionName
+    if ($caller -eq 'Read-StartResponse' -and $null -ne $response -and
+        $script:TestResponses.Add($response)) {
+        $script:TestElapsed += [decimal]$script:TestTiming.response_s
+        $script:TestElapsed += [decimal]$script:TestTiming.PSObject.Properties[('response_' + $Method + '_s')].Value
+        $script:TestLastMethod = $Method
+        Write-TestElapsed @{event='response'; method=$Method; elapsed=$script:TestElapsed;
+            timeout=$http.Timeout.TotalSeconds}
+    }
+    if ($caller -eq 'Start-Client') {
+        $script:TestElapsed += [decimal]$script:TestTiming.before_spawn_s
+    }
+    if ($caller -eq 'Wait-Go' -and $null -ne $status -and
+        $script:TestValidations.Add($status)) {
+        $script:TestElapsed += [decimal]$script:TestTiming.PSObject.Properties[
+            ('validation_' + $script:TestLastMethod + '_s')].Value
+    }
+    Write-TestElapsed @{event='read'; caller=$caller; elapsed=$script:TestElapsed}
+    [double]$script:TestElapsed
+}
+function Wait-TestAttempt([double]$Milliseconds) {
+    Write-TestElapsed @{event='sleep'; elapsed=$script:TestElapsed; seconds=$Milliseconds / 1000}
+    $script:TestElapsed += [decimal]$Milliseconds / 1000
+}
+function Set-TestElapsedClock([string]$Source) {
+    $tokens = $null; $errors = $null
+    $ast = [Management.Automation.Language.Parser]::ParseInput($Source, [ref]$tokens, [ref]$errors)
+    $changes = foreach ($node in $ast.FindAll({param($n) $true}, $true)) {
+        $function = $node.Parent
+        while ($null -ne $function -and $function -isnot [Management.Automation.Language.FunctionDefinitionAst]) {
+            $function = $function.Parent
+        }
+        $replacement = $null
+        if ($function.Name -eq 'Wait-Go') {
+            if ($node -is [Management.Automation.Language.InvokeMemberExpressionAst] -and
+                $node.Extent.Text -eq '[Diagnostics.Stopwatch]::StartNew()') {
+                $replacement = '(New-TestClock)'
+            }
+            if ($node -is [Management.Automation.Language.StringConstantExpressionAst] -and
+                $node.Value -eq 'Start-Sleep') { $replacement = 'Wait-TestAttempt' }
+        }
+        if ($function.Name -eq 'Get-AttemptRemaining' -and
+            $node -is [Management.Automation.Language.MemberExpressionAst] -and
+            $node.Extent.Text -eq '$Clock.Elapsed.TotalSeconds') {
+            $replacement = '(Get-TestElapsed $Clock)'
+        }
+        if ($null -ne $replacement) { @{extent=$node.Extent; replacement=$replacement} }
+    }
+    foreach ($change in @($changes | Sort-Object {$_.extent.StartOffset} -Descending)) {
+        $extent = $change.extent
+        $Source = $Source.Remove($extent.StartOffset, $extent.EndOffset - $extent.StartOffset).Insert(
+            $extent.StartOffset, $change.replacement)
+    }
+    $Source
+}
+""".replace("OPTIONS", json.dumps(options).replace("'", "''"))
+    source = "$l[($b+1)..($e-1)] -join [Environment]::NewLine"
+    assert command.count(source) == 1
+    return bootstrap + command.replace(source, f"(Set-TestElapsedClock ({source}))")
+
+
 @dataclass
 class DelayedBody:
     value: object
@@ -287,7 +377,7 @@ class StartService:
 
 def run_embedded_check(
     launcher: bytes, typed: str, folder: Path, *, service=None, wall_offset_s=None,
-    culture=None, timeout_s=RUN_TIMEOUT_S, interrupt_wait=False
+    culture=None, timeout_s=RUN_TIMEOUT_S, interrupt_wait=False, elapsed_clock=None
 ) -> subprocess.CompletedProcess[bytes]:
     """Lance le `.bat` comme `cmd` le ferait après `set /p`, sur un poste sans le jeu."""
     pwsh = shutil.which("powershell.exe" if os.name == "nt" else "pwsh")
@@ -302,7 +392,7 @@ def run_embedded_check(
         with StartService() as local:
             return run_embedded_check(launcher, typed, folder, service=local,
                                       wall_offset_s=wall_offset_s, culture=culture, timeout_s=timeout_s,
-                                      interrupt_wait=interrupt_wait)
+                                      interrupt_wait=interrupt_wait, elapsed_clock=elapsed_clock)
     from service.guest_launcher import launcher_code
 
     routed = service.launcher(launcher)
@@ -323,6 +413,8 @@ def run_embedded_check(
         "ProgramFiles(x86)": str(folder / "no-steam"),
     }
     command = COMMAND.search(launcher).group(1).decode("ascii")
+    if elapsed_clock is not None:
+        command = control_elapsed_clock(command, elapsed_clock)
     if wall_offset_s is not None:
         command = offset_wall_clock(command, wall_offset_s)
     if culture is not None:
@@ -331,6 +423,14 @@ def run_embedded_check(
     if interrupt_wait:
         # Stop the real launcher pipeline as Ctrl+C does: catch is skipped, finally runs.
         # A separate runspace lets this work with Windows PowerShell 5.1 and POSIX pwsh.
+        # Observe entry into its sleep dependency, after the required immediate GET.
+        # This avoids racing pipeline.Stop against that GET's HTTP body submission.
+        command = r"""
+function Start-Sleep([int]$Milliseconds) {
+    Write-Host 'TEST-WAIT-ENTERED'
+    Microsoft.PowerShell.Utility\Start-Sleep -Milliseconds $Milliseconds
+}
+""" + command
         script = command.replace("'", "''")
         command = """
 $pipeline = [PowerShell]::Create()
@@ -339,7 +439,7 @@ try {
     $pending = $pipeline.BeginInvoke()
     while (-not $pending.IsCompleted) {
         $waiting = @($pipeline.Streams.Information | Where-Object {
-            $_.ToString().Contains('Waiting for the host...')
+            $_.ToString().Contains('TEST-WAIT-ENTERED')
         })
         if ($waiting.Count -gt 0) {
             $pipeline.Stop()

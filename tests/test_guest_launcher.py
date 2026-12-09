@@ -653,7 +653,7 @@ def test_p9f18_default_launcher_asks_nothing_and_ends_on_the_launch(direct, port
     script = script_of(direct)
     body = script[script.index(b"$stage = $null") :]
     assert script[script.index(b"$stage = $null") - 2] == b"}"
-    start = body.index(b"        Start-Client $client $join")
+    start = body.index(b"        Start-Client $client $join $context $attempt")
     assert body.index(b"    Write-Mod $Lines $data $staged") < start
     assert not any(line.startswith(b"if (-not (Test-") for line in script)
     assert body[-1] == b"exit $code"
@@ -1351,6 +1351,232 @@ def launches(args):
     return args.read_text(encoding="utf-8").splitlines() if args.exists() else []
 
 
+def elapsed_events(done, event):
+    events = [json.loads(line) for line in re.findall(rb'TEST-ELAPSED: (.*)', done.stdout)]
+    return [item for item in events if item["event"] == event]
+
+
+def assert_guest_failure(done, args, mod, before, *, unavailable=False, limit=False):
+    assert done.returncode == 1, (done.stdout, done.stderr)
+    assert launches(args) == [] and mod_fingerprint(mod) == before
+    output = done.stdout.lower()
+    if unavailable:
+        assert b"new file" in output and b"optional code" in output
+        assert b"run this file again" not in output and b"reopen this file" not in output
+    else:
+        assert b"host" in output and b"reopen this file" in output
+        assert b"current lobby" in output
+    if limit:
+        assert b"guest wait limit" in output
+    for secret in (PASSWORD, INVITATION["token"], INVITATION["lobby_id"]):
+        assert secret.encode() not in done.stdout + done.stderr
+
+
+@pytest.mark.parametrize("check", [False, True])
+@pytest.mark.parametrize("suggestion", [1e-10, 1e10])
+@pytest.mark.parametrize("offset", [-3600, 3600])
+def test_p10_saved_elapsed_budget_and_cadence(
+    port, tmp_path, gate_guest, check, suggestion, offset
+):
+    service, args = gate_guest
+    mod, before = posix_guest_mod(tmp_path)
+    service.default = start_status(phase="readiness", go=None, launch_authorized=False,
+        remaining_s=0, deadline_expired=True, timeout_missing=["A"],
+        go_poll_s=suggestion, go_request_timeout_s=suggestion)
+    done = execute_gate(gate_launcher(port, check, guest_wait_s=0.2, go_poll_s=0.05),
+        tmp_path, service, elapsed_clock={}, wall_offset_s=offset)
+    assert_guest_failure(done, args, mod, before, limit=True)
+    assert len(elapsed_events(done, "start")) == 1
+    responses = elapsed_events(done, "response")
+    assert [item["method"] for item in responses] == ["POST"] + ["GET"] * 4
+    assert [item["elapsed"] for item in responses] == pytest.approx([0, 0, .05, .1, .15])
+    assert [item["timeout"] for item in responses] == pytest.approx([.2, .2, .15, .1, .05])
+    assert [call[0] for call in service.calls] == ["POST"] + ["GET"] * 4
+    assert all(item["elapsed"] < .2 for item in responses)
+    assert len(elapsed_events(done, "sleep")) == 4
+    assert len(elapsed_events(done, "read")) >= 15
+    assert b"Waiting for the host" in done.stdout
+    assert stages_of(tmp_path) == []
+
+
+@pytest.mark.parametrize("check", [False, True])
+@pytest.mark.parametrize("poll_s", [1e-30, 1e-28, 1e-20])
+def test_p10_tiny_saved_poll_still_waits(port, tmp_path, gate_guest, check, poll_s):
+    service, args = gate_guest
+    mod, before = posix_guest_mod(tmp_path)
+    pending = start_status(phase="readiness", go=None, launch_authorized=False)
+    service.posts = [pending]
+    # Bound even a regressed zero-delay loop without relying on elapsed progress.
+    service.gets = [pending, pending, (503, {})]
+    done = execute_gate(gate_launcher(port, check, guest_wait_s=.2, go_poll_s=poll_s),
+                        tmp_path, service, elapsed_clock={})
+    assert_guest_failure(done, args, mod, before)
+    assert [call[0] for call in service.calls] == ["POST", "GET", "GET", "GET"]
+    assert [event["elapsed"] for event in elapsed_events(done, "response")] == pytest.approx(
+        [0, 0, .001, .002])
+    assert [event["seconds"] for event in elapsed_events(done, "sleep")] == [.001, .001]
+    assert stages_of(tmp_path) == []
+
+
+@pytest.mark.parametrize("check", [False, True])
+@pytest.mark.parametrize("validation_s", [.02, .07])
+def test_p10_poll_cadence_starts_at_response_completion(
+    port, tmp_path, gate_guest, check, validation_s
+):
+    service, args = gate_guest
+    mod, before = posix_guest_mod(tmp_path)
+    service.default = start_status(phase="readiness", go=None, launch_authorized=False)
+    done = execute_gate(gate_launcher(port, check, guest_wait_s=.2, go_poll_s=.05),
+                        tmp_path, service, elapsed_clock={"validation_GET_s": validation_s})
+    assert_guest_failure(done, args, mod, before, limit=True)
+    responses = elapsed_events(done, "response")
+    interval = max(.05, validation_s)
+    expected_gets = [index * interval for index in range(4) if index * interval < .2]
+    assert [event["elapsed"] for event in responses] == pytest.approx([0, *expected_gets])
+    assert stages_of(tmp_path) == []
+
+
+@pytest.mark.parametrize("check", [False, True])
+def test_p10_same_attempt_authorizes_at_130_seconds(port, tmp_path, gate_guest, check):
+    service, args = gate_guest
+    service.posts = [start_status(phase="readiness", go=None, launch_authorized=False)]
+    service.gets = [start_status(phase="readiness", go=None, launch_authorized=False,
+        remaining_s=0, deadline_expired=True, timeout_missing=["A"]),
+        start_status(remaining_s=0, deadline_expired=True, timeout_missing=["A", "B"])]
+    done = execute_gate(gate_launcher(port, check, guest_wait_s=900, go_poll_s=130),
+                        tmp_path, service, elapsed_clock={})
+    assert done.returncode == 0, (done.stdout, done.stderr)
+    assert [event["elapsed"] for event in elapsed_events(done, "response")] == [0, 0, 130]
+    assert [call[0] for call in service.calls] == ["POST", "GET", "GET"]
+    assert len(elapsed_events(done, "start")) == 1
+    assert launches(args) == [f"-nosteam +connect {ADDRESS}:{port} +password {PASSWORD}"]
+    assert elapsed_events(done, "read")[-1]["caller"] == "Start-Client"
+    assert done.stdout.index(b"Checking the duel mod") < done.stdout.index(b"TEST-ELAPSED:")
+    assert b"Waiting for the host" in done.stdout
+    assert b"reopen" not in done.stdout.lower() and b"degraded" not in done.stdout.lower()
+
+
+@pytest.mark.parametrize("check", [False, True])
+@pytest.mark.parametrize("response_s", [.025, .05, .1])
+def test_p10_response_duration_reduces_requests(port, tmp_path, gate_guest, check, response_s):
+    service, args = gate_guest
+    mod, before = posix_guest_mod(tmp_path)
+    service.default = start_status(phase="readiness", go=None, launch_authorized=False)
+    done = execute_gate(gate_launcher(port, check, guest_wait_s=.2, go_poll_s=.05),
+                        tmp_path, service, elapsed_clock={"response_s": response_s})
+    assert_guest_failure(done, args, mod, before, limit=True)
+    responses = elapsed_events(done, "response")
+    assert [call[0] for call in service.calls].count("GET") < 4
+    gets = [item["elapsed"] - response_s for item in responses if item["method"] == "GET"]
+    assert gets[0] == pytest.approx(response_s)
+    assert all(start < .2 for start in gets)
+    assert all(b - a >= .05 + response_s - 1e-9 for a, b in zip(gets, gets[1:]))
+
+
+@pytest.mark.parametrize("check", [False, True])
+@pytest.mark.parametrize("boundary", ["POST", "GET", "validation-POST", "validation-GET", "spawn"])
+def test_p10_authorization_at_limit_cannot_launch(port, tmp_path, gate_guest, check, boundary):
+    service, args = gate_guest
+    mod, before = posix_guest_mod(tmp_path)
+    if boundary == "spawn":
+        timing = {"before_spawn_s": .2}
+    elif boundary.startswith("validation-"):
+        timing = {boundary.replace("-", "_") + "_s": .2}
+    else:
+        timing = {"response_" + boundary + "_s": .2}
+    done = execute_gate(gate_launcher(port, check, guest_wait_s=.2, go_poll_s=.05),
+                        tmp_path, service, elapsed_clock=timing)
+    assert_guest_failure(done, args, mod, before, limit=True)
+    assert [call[0] for call in service.calls] == (
+        ["POST"] if boundary in ("POST", "validation-POST") else ["POST", "GET"])
+    assert stages_of(tmp_path) == []
+
+
+@pytest.mark.parametrize("check", [False, True])
+@pytest.mark.parametrize("operation", ["POST", "GET"])
+@pytest.mark.parametrize("part", ["headers", "body"])
+def test_p10_remaining_attempt_bounds_stalled_requests(
+    port, tmp_path, gate_guest, check, operation, part
+):
+    service, args = gate_guest
+    mod, before = posix_guest_mod(tmp_path)
+
+    def stalled():
+        if part == "body":
+            return DelayedBody(start_status())
+        service.stopping.wait(8)
+        return start_status()
+
+    if operation == "POST":
+        service.posts = [stalled]
+    else:
+        service.gets = [stalled]  # Even an authorized POST must be confirmed by GET.
+    done = execute_gate(gate_launcher(port, check, guest_wait_s=.2,
+                        go_request_timeout_s=5), tmp_path, service)
+    assert_guest_failure(done, args, mod, before, limit=True)
+    assert [call[0] for call in service.calls] == (["POST"] if operation == "POST" else ["POST", "GET"])
+    assert 0 < time.monotonic() - service.calls[-1][3] < .6
+    assert stages_of(tmp_path) == []
+
+
+@pytest.mark.parametrize("check", [False, True])
+@pytest.mark.parametrize("operation", ["POST", "GET"])
+@pytest.mark.parametrize("failure", ["403", "410", "503", "json", "lobby", "cancelled"])
+def test_p10_failure_recovery_guidance(port, tmp_path, gate_guest, check, operation, failure):
+    service, args = gate_guest
+    mod, before = posix_guest_mod(tmp_path)
+    if failure.isdigit():
+        reply = int(failure), {"error": "private-service-detail"}
+    elif failure == "json":
+        reply = b"private-service-detail"
+    elif failure == "lobby":
+        reply = start_status(lobby_id="d" * 32)
+    else:
+        reply = start_status(phase="terminated", deadline=None, remaining_s=None,
+                             go=None, launch_authorized=False)
+    if operation == "POST":
+        service.posts = [reply]
+    else:
+        service.gets = [reply]
+    done = execute_gate(gate_launcher(port, check), tmp_path, service)
+    assert_guest_failure(done, args, mod, before,
+                         unavailable=failure in ("403", "410", "lobby", "cancelled"))
+    assert b"private-service-detail" not in done.stdout + done.stderr
+    assert [call[0] for call in service.calls] == (["POST"] if operation == "POST" else ["POST", "GET"])
+    assert stages_of(tmp_path) == []
+
+
+@pytest.mark.parametrize("check", [False, True])
+@pytest.mark.parametrize("operation", ["POST", "GET"])
+@pytest.mark.parametrize("response_s", [.2, .21])
+@pytest.mark.parametrize("failure", ["403", "404", "410", "lobby", "cancelled"])
+def test_p10_unavailable_invitation_at_limit_requests_new_file(
+    port, tmp_path, gate_guest, check, operation, response_s, failure
+):
+    service, args = gate_guest
+    mod, before = posix_guest_mod(tmp_path)
+    if failure.isdigit():
+        reply = int(failure), {"error": "private-service-detail"}
+    elif failure == "lobby":
+        reply = start_status(lobby_id="d" * 32)
+    else:
+        reply = start_status(phase="terminated", deadline=None, remaining_s=None,
+                             go=None, launch_authorized=False)
+    if operation == "POST":
+        service.posts = [reply]
+    else:
+        service.gets = [reply]
+    done = execute_gate(gate_launcher(port, check, guest_wait_s=.2), tmp_path, service,
+                        elapsed_clock={"response_" + operation + "_s": response_s})
+    assert_guest_failure(done, args, mod, before, unavailable=True)
+    assert b"guest wait limit" not in done.stdout.lower()
+    assert b"private-service-detail" not in done.stdout + done.stderr
+    assert elapsed_events(done, "response")[-1]["elapsed"] == pytest.approx(response_s)
+    assert [call[0] for call in service.calls] == (
+        ["POST"] if operation == "POST" else ["POST", "GET"])
+    assert stages_of(tmp_path) == []
+
+
 @pytest.mark.parametrize("check", [False, True])
 @pytest.mark.parametrize("budget", [0.05, 900, GUEST_WAIT_MAX_S])
 def test_p8_embedded_context_decodes_guest_budget(port, tmp_path, check, budget):
@@ -1419,21 +1645,23 @@ def test_p8_pending_uses_service_remaining_then_launches_once(
 
     service.posts = [pending(89.4)]
     service.gets = [pending(88.4), start_status()]
-    # Service values deliberately differ from the saved file: use current timing.
+    # Service suggestions cannot change the saved cadence or request timeout.
     launcher = gate_launcher(port, check, go_poll_s=1, go_request_timeout_s=5)
     started = time.time()
-    done = execute_gate(launcher, tmp_path, service, wall_offset_s=offset, culture="fr-FR")
+    done = execute_gate(launcher, tmp_path, service, wall_offset_s=offset, culture="fr-FR",
+                        elapsed_clock={})
     clock_samples = [int(sample) for sample in re.findall(rb'TEST-CLOCK: (\d+)', done.stdout)]
     assert len(clock_samples) == 5, (done.stdout, done.stderr)
     assert all(started + offset - 2 <= sample <= time.time() + offset + 2
                for sample in clock_samples), clock_samples
     assert done.returncode == 0, (done.stdout, done.stderr)
-    assert b"90 seconds remaining" in done.stdout
-    assert b"89 seconds remaining" in done.stdout
+    assert b"Waiting for the host" in done.stdout
+    assert b"seconds remaining" not in done.stdout
+    assert b"reopen" not in done.stdout.lower()
     assert launches(args) == [f"-nosteam +connect {ADDRESS}:{port} +password {PASSWORD}"]
     assert [call[0] for call in service.calls] == ["POST", "GET", "GET"]
-    intervals = [b[3] - a[3] for a, b in zip(service.calls, service.calls[1:])]
-    assert all(0.20 <= gap < 0.8 for gap in intervals), intervals
+    assert [event["elapsed"] for event in elapsed_events(done, "response")] == [0, 0, 1]
+    assert [event["timeout"] for event in elapsed_events(done, "response")] == [5, 5, 5]
     assert mod_fingerprint(mod) == mod_fingerprint(MOD_SRC)
 
 
@@ -1462,7 +1690,7 @@ def test_p8_interrupted_wait_preserves_installed_mod(
         assert not mod.exists()
     assert mod_fingerprint(backup) == backup_before
     assert stages_of(tmp_path) == []
-    assert service.ready and len(service.calls) == 1
+    assert service.ready and [call[0] for call in service.calls] == ["POST", "GET"]
     assert launches(args) == []
 
 
@@ -1481,10 +1709,10 @@ def test_p8_clock_offset_exposes_a_wall_clock_countdown_regression(
         remaining_s=89.4, deadline=time.time() + 89.4)]
     service.default = 503, {"error": "end counterfactual attempt"}
     launcher = gate_launcher(port, True)
-    original = b"$remaining = [Math]::Ceiling($status.remaining_s)"
+    original = b"Write-Host 'Waiting for the host...'"
     assert launcher.count(original) == 1
-    mutated = launcher.replace(original, b"$remaining = [Math]::Ceiling("
-        b"$status.deadline - [DateTimeOffset]::UtcNow.ToUnixTimeSeconds())")
+    mutated = launcher.replace(original, b"Write-Host (([Math]::Ceiling("
+        b"$status.deadline - [DateTimeOffset]::UtcNow.ToUnixTimeSeconds())).ToString() + ' seconds remaining')")
     done = execute_gate(mutated, tmp_path, service, wall_offset_s=offset)
     assert done.returncode == 1, (done.stdout, done.stderr)
     displayed = int(re.search(rb'(-?\d+) seconds remaining', done.stdout).group(1))
@@ -1629,13 +1857,14 @@ def test_p9_valid_contract2_authorizes_once(port, tmp_path, gate_guest, check, o
     reply = start_status(**changes)
     if operation == "ready":
         service.posts = [reply]
+        service.gets = [reply]
     else:
         service.posts = [start_status(phase="readiness", go=None, launch_authorized=False)]
         service.gets = [reply]
     done = execute_gate(gate_launcher(port, check, go_poll_s=0.01), tmp_path, service)
     assert done.returncode == 0, (done.stdout, done.stderr)
     assert launches(args) == [f"-nosteam +connect {ADDRESS}:{port} +password {PASSWORD}"]
-    assert [call[0] for call in service.calls] == (["POST"] if operation == "ready" else ["POST", "GET"])
+    assert [call[0] for call in service.calls] == ["POST", "GET"]
     assert len(service.request_headers) == len(service.calls)
     for headers in service.request_headers:
         assert [(key.lower(), value) for key, value in headers
@@ -1718,7 +1947,7 @@ def test_p9_zero_remaining_readiness_keeps_polling_until_host_continues(
     assert [call[0] for call in service.calls] == ["POST"] + ["GET"] * (
         3 if operation == "ready" else 4)
     # A zero service window must neither spin nor create a zero request timeout.
-    intervals = [b[3] - a[3] for a, b in zip(service.calls, service.calls[1:])]
+    intervals = [b[3] - a[3] for a, b in zip(service.calls[1:], service.calls[2:])]
     assert all(gap >= 0.04 for gap in intervals), intervals
     assert b"Waiting for the host" in done.stdout
     assert b"timed out" not in done.stdout and b"reopen" not in done.stdout.lower()
@@ -1757,7 +1986,7 @@ def test_p8_each_request_has_the_configured_bound(port, tmp_path, gate_guest, ch
         service.posts = [start_status(phase="readiness", go=None, launch_authorized=False)]
         service.gets = [stalled]
     done = execute_gate(gate_launcher(port, check, go_poll_s=0.25,
-                                      go_request_timeout_s=2 if operation == "ready" else 5),
+                                      go_request_timeout_s=2),
                         tmp_path, service)
     assert done.returncode == 1, (done.stdout, done.stderr)
     # Measure from receipt, excluding interpreter startup on a loaded Windows runner.
@@ -1774,6 +2003,7 @@ def test_p8_each_request_has_the_configured_bound(port, tmp_path, gate_guest, ch
 @pytest.mark.parametrize("operation", ["ready", "status"])
 def test_p8_refused_connection_does_not_launch(port, tmp_path, gate_guest, check, operation):
     service, args = gate_guest
+    mod, before = posix_guest_mod(tmp_path)
 
     def disconnect():
         service.server.shutdown()
@@ -1785,9 +2015,8 @@ def test_p8_refused_connection_does_not_launch(port, tmp_path, gate_guest, check
     else:
         service.posts = [disconnect]
     done = execute_gate(gate_launcher(port, check), tmp_path, service)
-    assert done.returncode == 1, (done.stdout, done.stderr)
-    assert launches(args) == []
-    assert b"reopen" in done.stdout.lower() and b"host" in done.stdout.lower()
+    assert_guest_failure(done, args, mod, before)
+    assert stages_of(tmp_path) == []
 
 
 @pytest.mark.parametrize("check", [False, True])
@@ -1803,11 +2032,12 @@ def test_p8_local_failure_leaves_readiness_false(port, tmp_path, gate_guest, che
         mods.write_text("a file blocks installation")
     else:
         next(tmp_path.rglob("ProjectZomboid64.exe")).unlink()
-    done = execute_gate(launcher, tmp_path, service)
+    done = execute_gate(launcher, tmp_path, service, elapsed_clock={})
     assert done.returncode == 1, (done.stdout, done.stderr)
     assert not service.ready and service.calls == []
     assert launches(args) == []
     assert b"ERROR:" in done.stdout
+    assert elapsed_events(done, "start") == []
 
 
 def test_p8_wrong_optional_code_precedes_installation_readiness_and_launch(
@@ -1815,11 +2045,13 @@ def test_p8_wrong_optional_code_precedes_installation_readiness_and_launch(
 ):
     service, args = gate_guest
     mod, before = posix_guest_mod(tmp_path)
-    done = run_embedded_check(gate_launcher(port, True), "0" * 16, tmp_path, service=service)
+    done = run_embedded_check(gate_launcher(port, True), "0" * 16, tmp_path, service=service,
+                              elapsed_clock={})
     assert done.returncode == 1
     assert CODE_REFUSED in done.stdout
     assert not service.ready and service.calls == [] and launches(args) == []
     assert mod_fingerprint(mod) == before and stages_of(tmp_path) == []
+    assert elapsed_events(done, "start") == []
 
 
 @pytest.mark.parametrize("check", [False, True])
@@ -1829,7 +2061,7 @@ def test_p8_side_a_can_retrieve_its_current_go(port, tmp_path, gate_guest, check
         done = execute_gate(gate_launcher(port, check, side="A"), tmp_path, service)
         assert done.returncode == 0, (done.stdout, done.stderr)
         assert launches(args) == [f"-nosteam +connect {ADDRESS}:{port} +password {PASSWORD}"]
-        assert [call[0] for call in service.calls] == ["POST"]
+        assert [call[0] for call in service.calls] == ["POST", "GET"]
 
 
 @pytest.mark.parametrize("check", [False, True])
@@ -1837,24 +2069,18 @@ def test_p8_timeout_reopen_and_continuation_then_stale_saved_file(
     port, tmp_path, gate_guest, check
 ):
     service, args = gate_guest
-    launcher = gate_launcher(port, check, go_poll_s=0.01)
-    latched = start_status(phase="readiness", go=None, launch_authorized=False,
-                           remaining_s=0, timeout_latched=True,
-                           timeout_missing=["A"], pending_decision={"cause": "timeout", "phase": "readiness", "missing": ["A"]})
+    launcher = gate_launcher(port, check, go_poll_s=0.05)
     service.posts = [start_status(phase="readiness", go=None, launch_authorized=False)]
-    service.default = latched
-    for attempt in range(2):
-        done = execute_gate(launcher, tmp_path, service)
-        assert done.returncode == 1, (done.stdout, done.stderr)
-        assert service.ready and launches(args) == []
-        assert b"contact the host" in done.stdout.lower()
-        assert b"reopen this file" in done.stdout.lower()
-    service.default = start_status(degraded=True,
-                                   degraded_causes=[{"cause": "timeout_continuation", "phase": "readiness", "missing": ["A"]}])
+    service.gets = [start_status(phase="readiness", go=None, launch_authorized=False,
+        remaining_s=0, deadline_expired=True, timeout_missing=["A"]),
+        start_status(remaining_s=0, deadline_expired=True, timeout_missing=["A", "B"])]
     done = execute_gate(launcher, tmp_path, service)
     assert done.returncode == 0, (done.stdout, done.stderr)
+    assert service.ready
     assert launches(args) == [f"-nosteam +connect {ADDRESS}:{port} +password {PASSWORD}"]
-    assert [call[0] for call in service.calls].count("POST") == 3
+    assert [call[0] for call in service.calls] == ["POST", "GET", "GET"]
+    assert b"Waiting for the host" in done.stdout
+    assert b"reopen" not in done.stdout.lower()
     # The saved current-lobby bytes become invalid on rematch, despite retained credentials.
     service.default = (410, {"ok": False, "error": "invitation_expired"})
     done = execute_gate(launcher, tmp_path, service)
@@ -1868,12 +2094,15 @@ def test_p8_nonprogressing_service_has_a_bounded_attempt(port, tmp_path, gate_gu
     service, args = gate_guest
     service.default = start_status(phase="readiness", go=None, launch_authorized=False,
                                   go_poll_s=0.02)
-    done = execute_gate(gate_launcher(port, check, go_timeout_s=0.05, go_poll_s=0.02),
-                        tmp_path, service)
+    done = execute_gate(gate_launcher(port, check, guest_wait_s=0.2, go_poll_s=0.05),
+                        tmp_path, service, elapsed_clock={})
     assert done.returncode == 1, (done.stdout, done.stderr)
     assert launches(args) == []
-    assert 1 < len(service.calls) <= 6
-    assert b"reopen" in done.stdout.lower() and b"host" in done.stdout.lower()
+    assert [call[0] for call in service.calls] == ["POST"] + ["GET"] * 4
+    assert [event["elapsed"] for event in elapsed_events(done, "response")] == pytest.approx(
+        [0, 0, .05, .1, .15])
+    assert b"guest wait limit" in done.stdout.lower()
+    assert b"reopen this file" in done.stdout.lower() and b"host" in done.stdout.lower()
 
 
 @pytest.mark.parametrize("check", [False, True])
@@ -1883,21 +2112,19 @@ def test_p8_response_poll_cannot_enlarge_wait_bounds(
     port, tmp_path, gate_guest, check, poll_s, bound
 ):
     service, args = gate_guest
-    timing = {"go_poll_s": 1, "go_timeout_s": 1}
-    remaining = 0.05 if bound == "remaining" else 90
-    if bound != "remaining":
-        timing["go_poll_s" if bound == "poll" else "go_timeout_s"] = 0.05
-    service.posts = [start_status(phase="readiness", go=None, launch_authorized=False,
-                                  remaining_s=remaining, go_poll_s=poll_s)]
-    service.default = 503, {"error": "end bounded attempt"}
-
-    done = execute_gate(gate_launcher(port, check, **timing), tmp_path, service)
-
+    timing = {"go_poll_s": 0.05, "guest_wait_s": 0.2,
+              "go_timeout_s": 0.01 if bound == "attempt" else 1}
+    remaining = 0.000001 if bound == "remaining" else 90
+    service.default = start_status(phase="readiness", go=None, launch_authorized=False,
+                                  remaining_s=remaining, go_poll_s=poll_s)
+    done = execute_gate(gate_launcher(port, check, **timing), tmp_path, service, elapsed_clock={})
     assert done.returncode == 1, (done.stdout, done.stderr)
-    assert len(service.calls) == 2 and launches(args) == []
-    gap = service.calls[1][3] - service.calls[0][3]
-    assert 0.04 <= gap < 0.5, gap
-    assert b"reopen" in done.stdout.lower() and b"host" in done.stdout.lower()
+    assert [call[0] for call in service.calls] == ["POST"] + ["GET"] * 4
+    assert launches(args) == []
+    assert [event["elapsed"] for event in elapsed_events(done, "response")] == pytest.approx(
+        [0, 0, .05, .1, .15])
+    assert b"guest wait limit" in done.stdout.lower()
+    assert b"reopen this file" in done.stdout.lower() and b"host" in done.stdout.lower()
 
 
 @pytest.mark.parametrize("check", [False, True])
@@ -1906,12 +2133,15 @@ def test_p8_tiny_response_poll_cannot_enlarge_request_budget(port, tmp_path, gat
     service.default = start_status(phase="readiness", go=None, launch_authorized=False,
                                    go_poll_s=1e-10)
 
-    done = execute_gate(gate_launcher(port, check, go_timeout_s=0.05, go_poll_s=0.02),
-                        tmp_path, service)
-
+    done = execute_gate(gate_launcher(port, check, guest_wait_s=0.2, go_poll_s=0.05),
+                        tmp_path, service, elapsed_clock={})
     assert done.returncode == 1, (done.stdout, done.stderr)
-    assert 1 < len(service.calls) <= 6 and launches(args) == []
-    assert b"reopen" in done.stdout.lower() and b"host" in done.stdout.lower()
+    assert launches(args) == []
+    assert [call[0] for call in service.calls] == ["POST"] + ["GET"] * 4
+    assert [event["elapsed"] for event in elapsed_events(done, "response")] == pytest.approx(
+        [0, 0, .05, .1, .15])
+    assert b"guest wait limit" in done.stdout.lower()
+    assert b"reopen this file" in done.stdout.lower() and b"host" in done.stdout.lower()
 
 
 @pytest.mark.parametrize("check", [False, True])
@@ -1920,21 +2150,21 @@ def test_p8_response_request_timeout_cannot_enlarge_wait_bounds(
     port, tmp_path, gate_guest, check, bound
 ):
     service, args = gate_guest
-    timing = {"go_poll_s": 0.01, "go_request_timeout_s": 1, "go_timeout_s": 1}
-    remaining = 0.2 if bound == "remaining" else 90
-    if bound != "remaining":
-        timing["go_request_timeout_s" if bound == "request" else "go_timeout_s"] = 0.2
+    timing = {"go_poll_s": 0.01, "go_request_timeout_s": 0.2, "guest_wait_s": 1,
+              "go_timeout_s": 0.01}
+    if bound == "attempt":
+        timing.update(guest_wait_s=0.2, go_request_timeout_s=1)
+    remaining = 0.000001 if bound == "remaining" else 90
     service.posts = [start_status(phase="readiness", go=None, launch_authorized=False,
                                   remaining_s=remaining, go_request_timeout_s=1e10)]
     service.gets = [DelayedBody(start_status())]
-
-    done = execute_gate(gate_launcher(port, check, **timing), tmp_path, service)
-
+    done = execute_gate(gate_launcher(port, check, **timing), tmp_path, service, elapsed_clock={})
     assert done.returncode == 1, (done.stdout, done.stderr)
     assert len(service.calls) == 2 and launches(args) == []
     assert service.ready and service.body_missing == []
+    assert elapsed_events(done, "response")[0]["timeout"] == pytest.approx(0.2)
     assert 0.15 <= time.monotonic() - service.calls[-1][3] < 1.2
-    assert b"reopen" in done.stdout.lower() and b"host" in done.stdout.lower()
+    assert b"reopen this file" in done.stdout.lower() and b"host" in done.stdout.lower()
 
 
 @pytest.mark.parametrize("check", [False, True])
