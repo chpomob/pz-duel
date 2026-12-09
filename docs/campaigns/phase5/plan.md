@@ -289,3 +289,9 @@ External HTTP consumers and arbitrary dynamic dispatch are not statically enumer
 - [x] P18 is a full-branch integration review before PR delivery and preserves all six CI combinations and build gates.
 - [x] Historical phase-4 evidence, journal inputs, recorded hashes and protected production behavior are preserved.
 - [x] Ordering rationale explains the chosen sequence; this plan is written to `plan.md`.
+
+### Amendement A2 — sélecteur ajouté à la table d'appropriation (08/12/2026)
+
+| Existing selector | Owning step | Replacement and retained guarantee |
+|-------------------|-------------|------------------------------------|
+| `tests/test_phase4.py::test_p13_ui_cancel_pending_decision_invalidates_without_go` | P15 | After expiry with readiness still missing, the force and cancel controls still render; cancel invalidates without go. |

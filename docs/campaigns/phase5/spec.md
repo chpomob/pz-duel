@@ -242,3 +242,13 @@ Le plan (P13) ajoute `tests/fixtures/phase4_start_coordinator.jsonl`, qui ne fig
 pour que R6/AC17 prouve le rejeu identique sans réécrire un journal historique ni dépendre du dépôt
 vivant. Raison mécanique, pas élargissement de périmètre : aucun autre fichier ne s'ajoute sans un
 nouvel amendement.
+
+## Amendment A2 — un sélecteur de plus dans l'allowlist (08/12/2026)
+
+`tests/test_phase4.py::test_p13_ui_cancel_pending_decision_invalidates_without_go`, cas
+`timeout-*` : il exigeait les boutons de décision **parce que** le verrou de timeout était posé.
+Sous R3/R7, l'expiration avec préparation encore manquante offre toujours le forçage et
+l'annulation — le comportement attendu reste donc le même, mais le libellé et la condition
+d'affichage changent (`deadline_expired` remplace `timeout_latched`). Propriétaire : **P15**.
+Remplacement : après expiration, les contrôles de forçage et d'annulation s'affichent ; annuler
+invalide sans go ; la garantie « aucun go » est conservée.

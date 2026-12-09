@@ -95,8 +95,9 @@ def git(*args):
     return run("git " + " ".join(args))
 
 
-def suite():
-    r = run(f"{PY} -m pytest -q -p no:cacheprovider -rf", timeout=2400)
+def suite(step_id):
+    gate = f"{PY} {CAMP}/scaffolding/gate.py --step {step_id}"
+    r = run(gate, timeout=2400)
     out = (r.stdout or "") + (r.stderr or "")
     tail = " | ".join(out.strip().splitlines()[-2:])
     if r.returncode == 0:
@@ -127,7 +128,7 @@ def step(step_id, title):
     logfile = os.path.join(CAMP, "loop-out", f"{step_id}.log")
     cmd = (f"/usr/bin/python3 {LOOP} --spec {spec} --workdir {ROOT} --feature phase5-{step_id.lower()} "
            f'--dev-cmd "{DEV}" --review-cmd "{REVIEW}" '
-           f'--test-cmd "{PY} -m pytest -q -p no:cacheprovider" '
+           f'--test-cmd "{PY} {CAMP}/scaffolding/gate.py --step {step_id}" '
            f"--timeout 5400 --max-loops 3 --no-arbiter --out {out} "
            f"> {logfile} 2>&1")
     state, _waited = codex_ready()
@@ -147,7 +148,7 @@ def step(step_id, title):
         log(f"{step_id} — quota rétabli, nouvelle tentative")
     else:
         return False
-    ok, tail, flakes = suite()
+    ok, tail, flakes = suite(step_id)
     log(f"{step_id} — approuvée, suite : {'verte' if ok else 'ROUGE'}"
         f"{' (flakes ignorés: ' + ', '.join(flakes) + ')' if flakes else ''} ({tail})")
     if not ok:
