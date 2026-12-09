@@ -109,7 +109,21 @@ def compile_observable_client(folder):
 
 
 def start_status(**changes):
-    """Independent wire double, including the fields that confer launch authority."""
+    """Independent contract-2 wire fixture; never use the production projection."""
+    return {
+        "side": "B", "lobby_id": "a" * 32, "phase": "arrival",
+        "explicit_ready": True, "implicit_ready": False, "connected": False,
+        "go": "c" * 32, "deadline": 1000, "remaining_s": 90,
+        "deadline_expired": False,
+        "timeout_latched": False, "timeout_missing": [], "pending_decision": None,
+        "degraded": False, "degraded_causes": [], "start_eligible": False,
+        "go_poll_s": 0.25, "go_request_timeout_s": 2,
+        "launch_authorized": True, **changes,
+    }
+
+
+def legacy_start_status(**changes):
+    """Independent 18-key old-service reply, without silently upgrading its schema."""
     return {
         "side": "B", "lobby_id": "a" * 32, "phase": "arrival",
         "explicit_ready": True, "implicit_ready": False, "connected": False,
@@ -133,6 +147,7 @@ class StartService:
         self.posts = []
         self.gets = []
         self.calls = []
+        self.request_headers = []
         self.errors = []
         self.aborted = []
         self.body_missing = []
@@ -181,6 +196,8 @@ class StartService:
                             break
                         body += chunk
                     owner.calls.append((self.command, self.path, body, received_at))
+                    # Preserve duplicates as well as values, independently of call tuple users.
+                    owner.request_headers.append(list(self.headers.raw_items()))
                     route = "ready" if self.command == "POST" else "start"
                     assert self.path == "/" + token + "/" + route
                     assert len(owner.calls) <= 32, "launcher exceeded the double request budget"

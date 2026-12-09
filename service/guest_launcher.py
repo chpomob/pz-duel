@@ -126,6 +126,7 @@ $ModId = 'duelcore'
 $Damaged = 'This launcher file is damaged. Ask the host for a new one.'
 $BadStart = 'The readiness service could not be reached or returned an invalid response. Reopen this file to retry; if it persists, contact the host.'
 $NewInvitation = 'This invitation is no longer valid. Ask the host for the new file and optional code.'
+$IncompatibleStart = 'This file needs a compatible contract-2 readiness service. Contact the host to update the service and obtain a new file and optional code.'
 $CodeChars = 16
 $StartSeconds = 30
 $SettleSeconds = 5
@@ -318,6 +319,7 @@ function Read-StartResponse($Context, [string]$Method, [double]$RequestSeconds) 
         # .NET Framework otherwise waits for 100 Continue before sending the ready
         # body, consuming short request budgets before the service can read it.
         $request.Headers.ExpectContinue = $false
+        $request.Headers.Add('X-PZDuel-Start-Contract', '2')
         if ($Method -eq 'POST') {
             $body = @{side = $Context.side; lobby_id = $Context.lobby_id} | ConvertTo-Json -Compress
             $request.Content = New-Object Net.Http.StringContent($body, [Text.Encoding]::UTF8, 'application/json')
@@ -342,87 +344,143 @@ function Read-StartResponse($Context, [string]$Method, [double]$RequestSeconds) 
     }
 }
 
+function Assert-StartKeys($Value, [string[]]$Keys) {
+    if ($Value -isnot [pscustomobject] -or @($Value.PSObject.Properties).Count -ne $Keys.Count) {
+        throw $BadStart
+    }
+    foreach ($key in $Keys) {
+        if ($Value.PSObject.Properties.Name -cnotcontains $key) { throw $BadStart }
+    }
+}
+
+function Assert-StartSides($Sides) {
+    if ($Sides -isnot [array]) { throw $BadStart }
+    $previous = ''
+    foreach ($side in $Sides) {
+        if ($side -isnot [string] -or $side -cnotin @('A', 'B') -or
+            [string]::CompareOrdinal($previous, $side) -ge 0) { throw $BadStart }
+        $previous = $side
+    }
+}
+
 function Assert-StartReason($Reason, [bool]$Pending) {
     if ($Reason -isnot [pscustomobject] -or $Reason.cause -isnot [string]) { throw $BadStart }
     if ($Reason.cause -ceq 'legacy_bypass') {
-        if (@($Reason.PSObject.Properties).Count -ne 2 -or $Reason.side -isnot [string] -or
-            $Reason.side -cnotin @('A', 'B')) { throw $BadStart }
+        Assert-StartKeys $Reason @('cause', 'side')
+        if ($Reason.side -isnot [string] -or $Reason.side -cnotin @('A', 'B')) { throw $BadStart }
     } else {
-        $expected = if ($Pending) { 'timeout' } else { 'timeout_continuation' }
-        if ($Reason.cause -cne $expected -or @($Reason.PSObject.Properties).Count -ne 3 -or
-            $Reason.phase -isnot [string] -or $Reason.phase -cnotin @('readiness', 'arrival') -or
-            $Reason.missing -isnot [array]) { throw $BadStart }
-        foreach ($side in $Reason.missing) {
-            if ($side -isnot [string] -or $side -cnotin @('A', 'B')) { throw $BadStart }
-        }
+        # Arrival continuations can occur in historical cause data, never in a
+        # pending decision. Expiration itself is not a host approval request.
+        Assert-StartKeys $Reason @('cause', 'phase', 'missing')
+        if ($Pending -or $Reason.cause -cne 'timeout_continuation' -or
+            $Reason.phase -isnot [string] -or $Reason.phase -cnotin @('readiness', 'arrival')) { throw $BadStart }
+        Assert-StartSides $Reason.missing
     }
 }
 
 function Assert-StartStatus($Status, $Context) {
-    # Check the service's UTC marker as data only; never compare it with a local clock.
-    $endKey = 'dead' + 'line'
+    if ($Status -isnot [pscustomobject]) { throw $BadStart }
     $keys = @('side', 'lobby_id', 'phase', 'explicit_ready', 'implicit_ready', 'connected', 'go',
-        $endKey, 'remaining_s', 'timeout_latched', 'timeout_missing', 'pending_decision', 'degraded',
-        'degraded_causes', 'start_eligible', 'go_poll_s', 'go_request_timeout_s', 'launch_authorized')
-    if (@($Status.PSObject.Properties).Count -ne $keys.Count) { throw $BadStart }
-    foreach ($key in $keys) {
-        if ($Status.PSObject.Properties.Name -cnotcontains $key) { throw $BadStart }
+        'deadline', 'remaining_s', 'deadline_expired', 'timeout_latched', 'timeout_missing', 'pending_decision',
+        'degraded', 'degraded_causes', 'start_eligible', 'go_poll_s', 'go_request_timeout_s', 'launch_authorized')
+    if ($Status.PSObject.Properties.Name -cnotcontains 'deadline_expired') {
+        # Only the exact legacy key set warrants file/service upgrade guidance.
+        Assert-StartKeys $Status @($keys | Where-Object { $_ -cne 'deadline_expired' })
+        throw $IncompatibleStart
     }
+    Assert-StartKeys $Status $keys
     foreach ($key in @('side', 'lobby_id', 'phase')) {
         if ($Status.$key -isnot [string]) { throw $BadStart }
     }
-    if ($Status.side -cne $Context.side -or $Status.lobby_id -cne $Context.lobby_id -or
-        $Status.phase -ceq 'terminated') { throw $NewInvitation }
-    foreach ($key in @('explicit_ready', 'implicit_ready', 'connected', 'timeout_latched',
+    if ($Status.side -cnotin @('A', 'B') -or $Status.lobby_id -cnotmatch '\A[0-9a-f]{32}\z' -or
+        $Status.phase -cnotin @('idle', 'readiness', 'arrival', 'complete', 'terminated')) { throw $BadStart }
+    if ($Status.side -cne $Context.side -or $Status.lobby_id -cne $Context.lobby_id) { throw $NewInvitation }
+    foreach ($key in @('explicit_ready', 'implicit_ready', 'connected', 'deadline_expired', 'timeout_latched',
                        'degraded', 'start_eligible', 'launch_authorized')) {
         if ($Status.$key -isnot [bool]) { throw $BadStart }
     }
-    foreach ($key in @($endKey, 'remaining_s', 'go_poll_s', 'go_request_timeout_s')) {
-        if (-not (Test-Number $Status.$key) -or $Status.$key -lt 0) { throw $BadStart }
+    foreach ($key in @('go_poll_s', 'go_request_timeout_s')) {
+        if (-not (Test-Number $Status.$key) -or $Status.$key -le 0) { throw $BadStart }
     }
-    if ($Status.go_poll_s -le 0 -or $Status.go_request_timeout_s -le 0 -or
-        $Status.phase -cnotin @('readiness', 'arrival') -or -not $Status.explicit_ready -or
-        $Status.timeout_missing -isnot [array] -or $Status.degraded_causes -isnot [array] -or
-        ($null -ne $Status.pending_decision -and $Status.pending_decision -isnot [pscustomobject])) { throw $BadStart }
-    foreach ($side in $Status.timeout_missing) {
-        if ($side -isnot [string] -or $side -cnotin @('A', 'B')) { throw $BadStart }
+    if ($Status.timeout_latched -or $Status.degraded_causes -isnot [array]) { throw $BadStart }
+    Assert-StartSides $Status.timeout_missing
+    $active = $Status.phase -cin @('readiness', 'arrival')
+    if ($active) {
+        # The service UTC deadline is informative data, never guest clock arithmetic.
+        foreach ($key in @('deadline', 'remaining_s')) {
+            if (-not (Test-Number $Status.$key) -or $Status.$key -lt 0) { throw $BadStart }
+        }
+        # Projection reads the clock after reconciliation and can reach zero first.
+        if ($Status.deadline_expired -and $Status.remaining_s -ne 0) { throw $BadStart }
+    } elseif ($null -ne $Status.deadline -or $null -ne $Status.remaining_s -or $Status.deadline_expired) {
+        throw $BadStart
     }
+    # Missing sides describe the first timeout, not the current readiness/presence.
+    if (-not $Status.deadline_expired -and $Status.timeout_missing.Count -gt 0) { throw $BadStart }
     foreach ($reason in $Status.degraded_causes) { Assert-StartReason $reason $false }
-    if ($null -ne $Status.pending_decision) { Assert-StartReason $Status.pending_decision $true }
-    if ($Status.degraded -ne ($Status.degraded_causes.Count -gt 0) -or
-        (-not $Status.timeout_latched -and $Status.timeout_missing.Count -gt 0)) { throw $BadStart }
+    if ($Status.degraded -ne ($Status.degraded_causes.Count -gt 0)) { throw $BadStart }
+    $ownBypass = $false
+    $pendingRecorded = $false
+    foreach ($reason in $Status.degraded_causes) {
+        if ($reason.cause -ceq 'legacy_bypass') {
+            if ($reason.side -ceq $Status.side) { $ownBypass = $true }
+            if ($null -ne $Status.pending_decision -and $reason.side -ceq $Status.pending_decision.side) {
+                $pendingRecorded = $true
+            }
+        }
+    }
+    if ($Status.implicit_ready -and (-not $Status.connected -or -not $ownBypass)) { throw $BadStart }
+    if ($null -ne $Status.pending_decision) {
+        Assert-StartReason $Status.pending_decision $true
+        if ($Status.phase -cne 'readiness' -or -not $pendingRecorded -or
+            ($Status.pending_decision.side -ceq $Status.side -and $Status.implicit_ready)) { throw $BadStart }
+    }
+    if ($null -ne $Status.go -and ($Status.go -isnot [string] -or
+        $Status.go -cnotmatch '\A[0-9a-f]{32}\z')) { throw $BadStart }
+    # A side response cannot reveal whether the other side is connected or ready.
+    # Enforce the implications visible here, without reconstructing public side maps.
+    if ($Status.start_eligible -and (-not $Status.connected -or
+        $Status.phase -cnotin @('arrival', 'complete') -or $null -ne $Status.pending_decision)) { throw $BadStart }
     if ($Status.launch_authorized) {
-        if ($Status.phase -cne 'arrival' -or $Status.go -isnot [string] -or
-            $Status.go -cnotmatch '^[0-9a-f]{32}$' -or $Status.timeout_latched -or
-            $null -ne $Status.pending_decision -or $Status.remaining_s -le 0) { throw $BadStart }
+        if ($Status.phase -cne 'arrival' -or $null -eq $Status.go -or
+            $null -ne $Status.pending_decision) { throw $BadStart }
     } elseif ($null -ne $Status.go) { throw $BadStart }
+    if ($Status.phase -ceq 'arrival' -and -not $Status.launch_authorized) { throw $BadStart }
+    if ($Status.phase -ceq 'terminated') { throw $NewInvitation }
+    # This gate follows our successful readiness POST; inactive phases cannot start a client.
+    if (-not $active -or -not $Status.explicit_ready) { throw $BadStart }
 }
 
 function Wait-Go($Context) {
     Add-Type -AssemblyName System.Net.Http
     $status = Read-StartResponse $Context 'POST' $Context.go_request_timeout_s
     Assert-StartStatus $status $Context
-    # Bound a broken service that keeps returning pending, without inventing an expiry
-    # or consulting the guest wall clock. Only the service can declare timeout or go.
+    # Bound a broken service that keeps returning pending without consulting the
+    # guest wall clock. Informative service expiry does not end this attempt.
     $maxPolls = [Math]::Min(1000000, [Math]::Ceiling($Context.go_timeout_s / $Context.go_poll_s) + 1)
     for ($poll = 0; $poll -le $maxPolls; $poll++) {
         Assert-StartStatus $status $Context
-        if ($status.timeout_latched) {
-            throw 'The service wait timed out. Contact the host, then reopen this file after the host continues.'
-        }
         if ($status.launch_authorized) { return }
-        if ($status.remaining_s -le 0 -or $poll -eq $maxPolls) { throw $BadStart }
-        $remaining = [Math]::Ceiling($status.remaining_s).ToString('0', [Globalization.CultureInfo]::InvariantCulture)
-        Write-Host ($remaining + ' seconds remaining (service). Waiting for the host...')
-        # Current service timing may shorten a wait, but cannot enlarge the saved
-        # bounds or overflow Start-Sleep's Int32 millisecond argument.
+        if ($poll -eq $maxPolls) { throw $BadStart }
+        if ($status.remaining_s -gt 0) {
+            $remaining = [Math]::Ceiling($status.remaining_s).ToString('0', [Globalization.CultureInfo]::InvariantCulture)
+            Write-Host ($remaining + ' seconds remaining (service). Waiting for the host...')
+        } else {
+            Write-Host 'Waiting for the host...'
+        }
+        # A positive service window may shorten a wait/request; at zero keep polling
+        # within the saved bounds, without spinning or setting a zero HTTP timeout.
         $pollSeconds = [Math]::Min([double]$status.go_poll_s, [double]$Context.go_poll_s)
-        $pollSeconds = [Math]::Min($pollSeconds, [double]$status.remaining_s)
+        if ($status.remaining_s -gt 0) {
+            $pollSeconds = [Math]::Min($pollSeconds, [double]$status.remaining_s)
+        }
         $pollSeconds = [Math]::Min($pollSeconds, [double]$Context.go_timeout_s)
         $pollMs = [Math]::Min([double][int]::MaxValue, [Math]::Ceiling($pollSeconds * 1000))
         Start-Sleep -Milliseconds $pollMs
         $requestSeconds = [Math]::Min([double]$status.go_request_timeout_s, [double]$Context.go_request_timeout_s)
-        $requestSeconds = [Math]::Min($requestSeconds, [double]$status.remaining_s)
+        if ($status.remaining_s -gt 0) {
+            $requestSeconds = [Math]::Min($requestSeconds, [double]$status.remaining_s)
+        }
         $requestSeconds = [Math]::Min($requestSeconds, [double]$Context.go_timeout_s)
         $status = Read-StartResponse $Context 'GET' $requestSeconds
     }

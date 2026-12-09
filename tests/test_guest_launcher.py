@@ -25,7 +25,7 @@ import pytest
 from doubles.fake_server import compile_windows_client, plan_windows_client
 from doubles.launcher_check import (
     CODE_REFUSED, DelayedBody, StartService, compile_observable_client, observable_client,
-    run_embedded_check as _run_embedded_check, start_status,
+    legacy_start_status, run_embedded_check as _run_embedded_check, start_status,
 )
 from doubles.waiting import WAIT_S
 from service import guest_launcher
@@ -184,7 +184,13 @@ def test_p7_context_is_inert_complete_and_independent_of_generation_time(port, m
                             invitation=dict(reversed(list(INVITATION.items()))), check=check)
     assert first == second
     assert context_of(first) == INVITATION
-    assert b"deadline" not in first.lower()
+    assert "deadline" not in context_of(first) and "deadline_expired" not in context_of(first)
+    # Service deadline fields are validator data. No generation-time deadline or guest
+    # wall-clock comparison belongs in the embedded script (including split-name tricks).
+    script = CRLF.join(script_of(first)).decode("ascii")
+    assert "deadline_expired" in script
+    assert not re.search(r"(?i)DateTime(?:Offset)?|Get-Date|ToUnixTime|FromUnixTime", script)
+    assert not re.search(r"(?i)\$(?:\w*deadline\w*|endKey)\s*=", script)
     assert INVITATION["token"].encode() not in first
     assert INVITATION["ready_url"].encode() not in first
     assert launcher_code(first) == hashlib.sha256(first).hexdigest()[:16]
@@ -1496,7 +1502,7 @@ BAD_STATUSES = [
     start_status(phase="complete"), start_status(go=None), start_status(go=""),
     start_status(launch_authorized=False),
     start_status(go=42), start_status(go="not-a-go"),
-    start_status(remaining_s=-1), start_status(remaining_s=0),
+    start_status(remaining_s=-1),
     start_status(remaining_s="90"), start_status(remaining_s=float("nan")),
     start_status(deadline=None), start_status(go_poll_s=0),
     start_status(remaining_s=True), start_status(remaining_s=float("inf")),
@@ -1523,6 +1529,63 @@ BAD_STATUSES = [
     json.dumps(start_status()).replace('"go":', '"\\u0067o": null, "go":').encode(),
 ]
 
+# Every field name matters; a count-only check cannot detect a substituted field.
+BAD_STATUSES += [
+    {key: value for key, value in start_status().items() if key != missing}
+    for missing in start_status() if missing != "launch_authorized"
+]
+BAD_STATUSES += [start_status(**{key: value})
+    for key in ("deadline", "remaining_s", "go_poll_s", "go_request_timeout_s")
+    for value in (None, "90", True, float("nan"), float("inf"), -1)]
+BAD_STATUSES += [start_status(**{key: 1}) for key in (
+    "explicit_ready", "implicit_ready", "connected", "deadline_expired", "timeout_latched",
+    "degraded", "start_eligible", "launch_authorized")]
+BAD_STATUSES += [
+    start_status(lobby_id="A" * 32), start_status(go="C" * 32),
+    start_status(go="c" * 32 + "\n"), start_status(go="c" * 31),
+    start_status(phase="unknown"), start_status(phase="idle"),
+    start_status(deadline_expired=True),
+    start_status(deadline_expired="false"),
+    start_status(implicit_ready=True), start_status(start_eligible=True),
+    start_status(timeout_missing=None), start_status(timeout_missing="A"),
+    start_status(deadline_expired=True, remaining_s=0, timeout_missing=["B", "A"]),
+    start_status(deadline_expired=True, remaining_s=0, timeout_missing=["A", "A"]),
+    start_status(deadline_expired=True, remaining_s=0, timeout_missing=[True]),
+    start_status(degraded_causes={"cause": "legacy_bypass", "side": "A"}),
+    start_status(degraded_causes=[{"cause": "legacy_bypass", "side": "A"}]),
+    start_status(degraded=True, degraded_causes=[{"cause": "unknown", "side": "A"}]),
+    start_status(degraded=True, degraded_causes=[{"cause": "legacy_bypass", "side": "a"}]),
+    start_status(degraded=True, degraded_causes=[{"cause": "legacy_bypass", "side": "A", "extra": 1}]),
+    start_status(degraded=True, degraded_causes=[{"cause": "legacy_bypass", "wrong": "A"}]),
+    start_status(degraded=True, degraded_causes=[
+        {"cause": "timeout_continuation", "phase": "unknown", "missing": ["A"]}]),
+    start_status(degraded=True, degraded_causes=[
+        {"cause": "timeout_continuation", "phase": "arrival", "missing": ["A", "A"]}]),
+    start_status(degraded=True, degraded_causes=[
+        {"cause": "timeout_continuation", "phase": "readiness", "missing": ["B", "A"]}]),
+    start_status(degraded=True, degraded_causes=[
+        {"cause": "timeout_continuation", "phase": "readiness", "wrong": ["A"]}]),
+    start_status(pending_decision={"cause": "legacy_bypass", "side": "A"}),
+    start_status(phase="readiness", go=None, launch_authorized=False, degraded=True,
+        degraded_causes=[{"cause": "legacy_bypass", "side": "A"}],
+        pending_decision={"cause": "legacy_bypass", "side": "A", "extra": True}),
+    start_status(phase="readiness", go=None, launch_authorized=False,
+                 pending_decision={"cause": "timeout", "phase": "readiness", "missing": ["A"]}),
+    start_status(phase="readiness", go=None, launch_authorized=False,
+                 pending_decision={"cause": "legacy_bypass", "extra": "A"}),
+    start_status(phase="readiness", go=None, launch_authorized=False, start_eligible=True),
+    start_status(phase="readiness", go=None, launch_authorized=False, explicit_ready=False),
+    start_status(phase="arrival", go=None, launch_authorized=False),
+    {**{key: value for key, value in start_status().items() if key != "connected"}, "Connected": False},
+    # Multiple roots, comments, trailing data and nested escaped duplicates.
+    json.dumps(start_status()).encode() + b' {}',
+    json.dumps(start_status()).encode() + b' true',
+    json.dumps(start_status()).replace('"side":', '/*comment*/"side":').encode(),
+    json.dumps(start_status(degraded=True, degraded_causes=[
+        {"cause": "legacy_bypass", "side": "A"}])).replace(
+            '"cause": "legacy_bypass"', '"cause": "legacy_bypass", "\\u0063ause": "legacy_bypass"').encode(),
+]
+
 
 @pytest.mark.parametrize("check", [False, True])
 @pytest.mark.parametrize("operation", ["ready", "status"])
@@ -1543,6 +1606,135 @@ def test_p8_bad_response_never_launches(port, tmp_path, gate_guest, check, opera
     assert b"new file" in done.stdout.lower() or b"reopen" in done.stdout.lower()
     assert mod_fingerprint(mod) == before
     assert len(service.calls) == (1 if operation == "ready" else 2)
+
+
+@pytest.mark.parametrize("check", [False, True])
+@pytest.mark.parametrize("operation", ["ready", "status"])
+@pytest.mark.parametrize("changes", [
+    # Projection can cross the deadline after expiration was reconciled.
+    {"remaining_s": 0, "deadline_expired": False},
+    {"remaining_s": 0, "deadline_expired": True, "timeout_missing": ["A", "B"]},
+    # Timeout sides are historical snapshots, even if this side is now connected.
+    {"remaining_s": 0, "deadline_expired": True, "timeout_missing": ["B"], "connected": True},
+    {"remaining_s": 0, "deadline_expired": True, "timeout_missing": []},
+    {"degraded": True, "degraded_causes": [
+        {"cause": "timeout_continuation", "phase": "arrival", "missing": ["A", "B"]}]},
+    {"degraded": True, "degraded_causes": [
+        {"cause": "timeout_continuation", "phase": "arrival", "missing": []}]},
+    {"connected": True, "implicit_ready": True, "degraded": True,
+     "degraded_causes": [{"cause": "legacy_bypass", "side": "B"}]},
+])
+def test_p9_valid_contract2_authorizes_once(port, tmp_path, gate_guest, check, operation, changes):
+    service, args = gate_guest
+    reply = start_status(**changes)
+    if operation == "ready":
+        service.posts = [reply]
+    else:
+        service.posts = [start_status(phase="readiness", go=None, launch_authorized=False)]
+        service.gets = [reply]
+    done = execute_gate(gate_launcher(port, check, go_poll_s=0.01), tmp_path, service)
+    assert done.returncode == 0, (done.stdout, done.stderr)
+    assert launches(args) == [f"-nosteam +connect {ADDRESS}:{port} +password {PASSWORD}"]
+    assert [call[0] for call in service.calls] == (["POST"] if operation == "ready" else ["POST", "GET"])
+    assert len(service.request_headers) == len(service.calls)
+    for headers in service.request_headers:
+        assert [(key.lower(), value) for key, value in headers
+                if key.lower() == "x-pzduel-start-contract"] == [("x-pzduel-start-contract", "2")]
+
+
+@pytest.mark.parametrize("check", [False, True])
+@pytest.mark.parametrize("operation", ["ready", "status"])
+def test_p9_old_service_gives_file_service_compatibility_guidance(
+    port, tmp_path, gate_guest, check, operation
+):
+    service, args = gate_guest
+    assert len(legacy_start_status()) == 18 and len(start_status()) == 19
+    if operation == "ready":
+        service.posts = [legacy_start_status()]
+    else:
+        service.posts = [start_status(phase="readiness", go=None, launch_authorized=False)]
+        service.gets = [legacy_start_status()]
+    done = execute_gate(gate_launcher(port, check), tmp_path, service)
+    assert done.returncode == 1, (done.stdout, done.stderr)
+    assert launches(args) == []
+    assert b"compatible" in done.stdout.lower() and b"service" in done.stdout.lower()
+    assert b"new file" in done.stdout.lower() and b"host" in done.stdout.lower()
+
+
+@pytest.mark.parametrize("check", [False, True])
+@pytest.mark.parametrize("operation", ["ready", "status"])
+@pytest.mark.parametrize("reply", [
+    {}, {"unexpected": True}, {"launch_authorized": True},
+    legacy_start_status(unexpected=True),
+    {**{key: value for key, value in legacy_start_status().items() if key != "connected"},
+     "Connected": False},
+])
+def test_p9_malformed_object_is_not_reported_as_an_old_service(
+    port, tmp_path, gate_guest, check, operation, reply
+):
+    service, args = gate_guest
+    if operation == "ready":
+        service.posts = [reply]
+    else:
+        service.posts = [start_status(phase="readiness", go=None, launch_authorized=False)]
+        service.gets = [reply]
+    mod, before = posix_guest_mod(tmp_path)
+    done = execute_gate(gate_launcher(port, check, go_poll_s=0.01), tmp_path, service)
+    assert done.returncode == 1, (done.stdout, done.stderr)
+    assert b"invalid response" in done.stdout.lower()
+    assert b"compatible contract-2" not in done.stdout.lower()
+    assert launches(args) == [] and mod_fingerprint(mod) == before
+    assert len(service.calls) == (1 if operation == "ready" else 2)
+
+
+@pytest.mark.parametrize("check", [False, True])
+@pytest.mark.parametrize("operation", ["ready", "status"])
+@pytest.mark.parametrize("expired", [False, True], ids=["deadline-race", "expired"])
+def test_p9_zero_remaining_readiness_keeps_polling_until_host_continues(
+    port, tmp_path, gate_guest, check, operation, expired
+):
+    service, args = gate_guest
+    mod, before = posix_guest_mod(tmp_path)
+
+    def pending(deadline_expired):
+        def reply():
+            assert launches(args) == [] and mod_fingerprint(mod) == before
+            return start_status(phase="readiness", go=None, launch_authorized=False,
+                remaining_s=0, deadline_expired=deadline_expired,
+                timeout_missing=["A"] if deadline_expired else [])
+        return reply
+
+    service.posts = [pending(expired)] if operation == "ready" else [
+        start_status(phase="readiness", go=None, launch_authorized=False)]
+    service.gets = ([] if operation == "ready" else [pending(expired)]) + [
+        pending(True), pending(True),
+        start_status(remaining_s=0, deadline_expired=True, timeout_missing=["A", "B"],
+            degraded=True, degraded_causes=[
+                {"cause": "timeout_continuation", "phase": "readiness", "missing": ["A"]}]),
+    ]
+    done = execute_gate(gate_launcher(port, check, go_poll_s=0.05), tmp_path, service)
+    assert done.returncode == 0, (done.stdout, done.stderr)
+    assert launches(args) == [f"-nosteam +connect {ADDRESS}:{port} +password {PASSWORD}"]
+    assert [call[0] for call in service.calls] == ["POST"] + ["GET"] * (
+        3 if operation == "ready" else 4)
+    # A zero service window must neither spin nor create a zero request timeout.
+    intervals = [b[3] - a[3] for a, b in zip(service.calls, service.calls[1:])]
+    assert all(gap >= 0.04 for gap in intervals), intervals
+    assert b"Waiting for the host" in done.stdout
+    assert b"timed out" not in done.stdout and b"reopen" not in done.stdout.lower()
+    assert mod_fingerprint(mod) == mod_fingerprint(MOD_SRC)
+
+
+@pytest.mark.parametrize("check", [False, True])
+def test_p9_pending_bypass_waits_for_real_approval(port, tmp_path, gate_guest, check):
+    service, args = gate_guest
+    cause = {"cause": "legacy_bypass", "side": "A"}
+    service.posts = [start_status(phase="readiness", go=None, launch_authorized=False,
+        pending_decision=cause, degraded=True, degraded_causes=[cause])]
+    service.gets = [start_status(degraded=True, degraded_causes=[cause])]
+    done = execute_gate(gate_launcher(port, check, go_poll_s=0.01), tmp_path, service)
+    assert done.returncode == 0, (done.stdout, done.stderr)
+    assert len(launches(args)) == 1 and [call[0] for call in service.calls] == ["POST", "GET"]
 
 
 @pytest.mark.parametrize("check", [False, True])
