@@ -575,6 +575,7 @@ def test_p2_generated_gate_fast_path_against_real_share(
     engine.submit_ready("B" if side == "A" else "A", lobby)
     launcher = build_launcher(ADDRESS, 17271, PASSWORD, MOD_SRC, check=check, invitation={
         "side": side, "lobby_id": lobby, "token": token, **engine.go_timing,
+        "guest_wait_s": engine.guest_wait_s,
         "ready_url": f"http://{ADDRESS}:{port}/{token}/ready",
         "status_url": f"http://{ADDRESS}:{port}/{token}/start",
     })

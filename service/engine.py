@@ -3948,6 +3948,7 @@ class Engine:
                     "side": side, "lobby_id": self.state.start.lobby_id, "token": token,
                     "ready_url": base + "/ready", "status_url": base + "/start",
                     **self.go_timing,
+                    "guest_wait_s": self.guest_wait_s,
                 },
             )
         except LauncherRefused as refused:

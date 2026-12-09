@@ -43,7 +43,7 @@ from test_snapshots import (  # noqa: F401
 )
 from service import engine as engine_module
 from service.api import make_server
-from service.guest_launcher import LauncherRefused
+from service.guest_launcher import LauncherRefused, launcher_code
 from service.journal import JOURNAL_NAME, JournalError
 from service.proofs import PROOFS_NAME
 from service.preflight import check_ports
@@ -3277,10 +3277,72 @@ def test_event_without_a_fact_keeps_its_three_keys():
 
 
 @pytest.mark.parametrize("play_mode", ["host", "referee"])
+@pytest.mark.parametrize("check", [False, True])
+def test_p8_rematch_refreshes_saved_invitation_authority(engine_rig, monkeypatch, play_mode, check):
+    from test_guest_launcher import context_of
+
+    action = engine_module.Engine.action
+
+    def choose_options(self, name, payload=None):
+        if name == "start":
+            payload = {**(payload or {}), "mode": play_mode, "launcher_check": check}
+        return action(self, name, payload)
+
+    monkeypatch.setattr(engine_module.Engine, "action", choose_options)
+    engine_rig.runtime["guest_wait_s"] = 0.05
+    duel = Duel(engine_rig)
+    engine = duel.engine
+    sides = SIDES if play_mode == "referee" else ("B",)
+
+    def invitations():
+        invite = duel.state()["invite"]
+        return {side: (engine.side_launcher(side), invite["A"] if side == "A" else invite)
+                for side in sides}
+
+    first = invitations()
+    credentials = {key: engine.state.config[key] for key in ("password", "host_password")}
+    duel.start_match()
+    duel.at_match(duel.state()["config"]["duration_s"])
+    duel.finish()
+    rematch(duel)
+    second = invitations()
+    assert {key: engine.state.config[key] for key in credentials} == credentials
+    for side in sides:
+        old_bytes, old_invite = first[side]
+        new_bytes, new_invite = second[side]
+        old, new = context_of(old_bytes), context_of(new_bytes)
+        assert old["guest_wait_s"] == new["guest_wait_s"] == 0.05
+        assert old["lobby_id"] != new["lobby_id"]
+        assert old["token"] != new["token"]
+        assert old_bytes != new_bytes and launcher_code(old_bytes) != launcher_code(new_bytes)
+        if check:
+            assert old_invite["launcher_code"] == launcher_code(old_bytes)
+            assert new_invite["launcher_code"] == launcher_code(new_bytes)
+        else:
+            assert "launcher_code" not in old_invite and "launcher_code" not in new_invite
+        before = duel.state()["start"]
+        for operation in (engine.submit_ready, engine.start_status):
+            for identity, token in ((old["lobby_id"], old["token"]),
+                                    (new["lobby_id"], old["token"]),
+                                    (old["lobby_id"], new["token"])):
+                with pytest.raises(engine_module.ActionRefused):
+                    operation(side, identity, invitation_token=token, start_contract=2)
+        assert duel.state()["start"] == before
+        current = engine.start_status(side, new["lobby_id"],
+                                      invitation_token=new["token"], start_contract=2)
+        assert current["lobby_id"] == new["lobby_id"] and not current["launch_authorized"]
+
+
+@pytest.mark.parametrize("play_mode", ["host", "referee"])
+@pytest.mark.parametrize("guest_wait_s", [None, 0.05, 900, 3600])
 def test_p14_shared_start_fixture_uses_current_invitation_authority(
-    engine_rig, monkeypatch, play_mode,
+    engine_rig, monkeypatch, play_mode, guest_wait_s,
 ):
     """Fixture readiness uses the served invitation; only FakeMod supplies presence."""
+    if guest_wait_s is None:
+        engine_rig.runtime.pop("guest_wait_s", None)
+    else:
+        engine_rig.runtime["guest_wait_s"] = guest_wait_s
     action = engine_module.Engine.action
 
     def choose_mode(self, name, payload=None):
@@ -3314,9 +3376,18 @@ def test_p14_shared_start_fixture_uses_current_invitation_authority(
         for side in SIDES
     ]
     for context in contexts.values():
+        assert set(context) == {
+            "side", "lobby_id", "token", "ready_url", "status_url", "go_timeout_s",
+            "go_poll_s", "go_request_timeout_s", "guest_wait_s",
+        }
         assert context["lobby_id"] == lobby
         for key in ("go_timeout_s", "go_poll_s", "go_request_timeout_s"):
             assert context[key] == engine_rig.runtime[key]
+        assert context["guest_wait_s"] == (900 if guest_wait_s is None else guest_wait_s)
+        assert context["guest_wait_s"] == engine.guest_wait_s
+    assert set(engine.go_timing) == {"go_timeout_s", "go_poll_s", "go_request_timeout_s"}
+    if guest_wait_s is None:
+        assert "guest_wait_s" not in engine_rig.runtime
     start = duel.state()["start"]
     go = start["go"]
     assert go and start["explicit_ready"] == {"A": True, "B": True}

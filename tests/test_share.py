@@ -611,7 +611,8 @@ def launcher_context(launcher):
 @pytest.mark.parametrize("mode", ["host", "referee"])
 def test_p7_served_context_binds_each_side_and_configured_wait(engine_rig, monkeypatch, check, mode):
     detect(monkeypatch, LAN_ADDRESS)
-    engine_rig.runtime.update(go_timeout_s=12, go_poll_s=0.25, go_request_timeout_s=2)
+    engine_rig.runtime.update(go_timeout_s=12, go_poll_s=0.25, go_request_timeout_s=2,
+                              guest_wait_s=42.5)
     engine = engine_rig.build()
     state = start_lobby(engine_rig, launcher_check=check, mode=mode)
     for side in (["A", "B"] if mode == "referee" else ["B"]):
@@ -623,6 +624,7 @@ def test_p7_served_context_binds_each_side_and_configured_wait(engine_rig, monke
             "side": side, "lobby_id": state["start"]["lobby_id"], "token": token_of(invite),
             "ready_url": base + "/ready", "status_url": base + "/start",
             "go_timeout_s": 12, "go_poll_s": 0.25, "go_request_timeout_s": 2,
+            "guest_wait_s": 42.5,
         }
         assert body == engine.side_launcher(side)
         assert max(map(len, body.split(b"\r\n"))) <= 8000

@@ -45,6 +45,7 @@ from service.guest_launcher import (
     launcher_code,
 )
 from service.preflight import MOD_ID, MOD_SRC, mod_fingerprint, steam_from_registry
+from service.rules import GUEST_WAIT_MAX_S
 from service.servers import gen_secret
 
 ADDRESS = "192.168.1.20"
@@ -58,6 +59,7 @@ INVITATION = {
     "go_timeout_s": 120,
     "go_poll_s": 1,
     "go_request_timeout_s": 5,
+    "guest_wait_s": 900,
 }
 
 
@@ -196,6 +198,7 @@ def test_p7_context_is_inert_complete_and_independent_of_generation_time(port, m
     ("origin", f"http://{ADDRESS}:18766"),
     ("origin", "http://DUEL.Example.net:18766"),
     ("go_timeout_s", 12), ("go_poll_s", 0.25), ("go_request_timeout_s", 2),
+    ("guest_wait_s", 0.05), ("guest_wait_s", GUEST_WAIT_MAX_S),
 ])
 def test_p7_each_invitation_input_changes_bytes_and_code(port, check, key, value):
     context = dict(INVITATION)
@@ -289,6 +292,31 @@ def test_p7_readiness_host_accepts_equivalent_dns_spelling(port, check, address,
 def test_p7_missing_or_extra_context_is_refused(port, context):
     with pytest.raises(LauncherRefused):
         build_launcher(ADDRESS, port, PASSWORD, MOD_SRC, invitation=context)
+
+
+@pytest.mark.parametrize("check", [False, True])
+@pytest.mark.parametrize("budget", [0.05, 900, GUEST_WAIT_MAX_S])
+def test_p8_guest_budget_is_saved_deterministically(port, check, budget):
+    context = {**INVITATION, "guest_wait_s": budget}
+    first = build_launcher(ADDRESS, port, PASSWORD, MOD_SRC, invitation=context, check=check)
+    second = build_launcher(ADDRESS, port, PASSWORD, MOD_SRC,
+                            invitation=dict(reversed(list(context.items()))), check=check)
+    assert first == second
+    assert context_of(first) == context
+    assert context == {**INVITATION, "guest_wait_s": budget}
+    assert launcher_code(first) == hashlib.sha256(first).hexdigest()[:16]
+
+
+@pytest.mark.parametrize("check", [False, True])
+@pytest.mark.parametrize("value", [
+    0, -1, GUEST_WAIT_MAX_S + 0.01, True, False, None, "900", "budget-secret&", float("nan"),
+    float("inf"), -float("inf"), 10 ** 400,
+])
+def test_p8_invalid_guest_budget_is_refused_without_echo(port, check, value):
+    with pytest.raises(LauncherRefused) as refused:
+        build_launcher(ADDRESS, port, PASSWORD, MOD_SRC,
+                       invitation={**INVITATION, "guest_wait_s": value}, check=check)
+    assert str(refused.value) == guest_launcher.INVITATION_REFUSED
 
 
 def test_generation_ignores_where_the_mod_lies(launcher, port, tmp_path):
@@ -1315,6 +1343,56 @@ def execute_gate(launcher, folder, service, **options):
 
 def launches(args):
     return args.read_text(encoding="utf-8").splitlines() if args.exists() else []
+
+
+@pytest.mark.parametrize("check", [False, True])
+@pytest.mark.parametrize("budget", [0.05, 900, GUEST_WAIT_MAX_S])
+def test_p8_embedded_context_decodes_guest_budget(port, tmp_path, check, budget):
+    pwsh = shutil.which("powershell.exe" if os.name == "nt" else "pwsh")
+    if pwsh is None:
+        pytest.skip("PowerShell absent : le contexte embarqué n'a pas été exécuté")
+    launcher = gate_launcher(port, check, guest_wait_s=budget)
+    path = tmp_path / "context.bat"
+    path.write_bytes(launcher)
+    # Execute the generated parser directly, without depending on later wait-loop timing.
+    prefix = CRLF.join(script_of(launcher)[1:]).split(b"function Read-StartResponse", 1)[0]
+    data = lines_of(launcher).index(guest_launcher.DATA_MARK.encode())
+    command = prefix.decode("ascii") + (
+        f"\nRead-Context ([IO.File]::ReadAllLines($env:PZDUEL_CONTEXT_FILE)) {data}"
+        " | ConvertTo-Json -Compress"
+    )
+    done = subprocess.run([pwsh, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", command],
+                          env={**os.environ, "PZDUEL_CONTEXT_FILE": str(path)},
+                          capture_output=True, timeout=20)
+    assert done.returncode == 0, (done.stdout, done.stderr)
+    assert json.loads(done.stdout) == {**INVITATION, "guest_wait_s": budget}
+
+
+@pytest.mark.parametrize("check", [False, True])
+@pytest.mark.parametrize("change", [
+    {"guest_wait_s": value} for value in (
+        0, -1, GUEST_WAIT_MAX_S + 0.01, True, False, None, "900", "budget-secret&", float("nan"),
+        float("inf"), -float("inf"), 10 ** 400,
+    )
+] + [{"contract": "budget-secret&"}, {"guest_wait_s": "missing"}])
+def test_p8_tampered_guest_budget_precedes_local_preparation(
+    port, tmp_path, gate_guest, check, change
+):
+    service, args = gate_guest
+    context = {**INVITATION, **change}
+    if context["guest_wait_s"] == "missing":
+        del context["guest_wait_s"]
+    lines = lines_of(gate_launcher(port, check))
+    index = lines.index(guest_launcher.DATA_MARK.encode()) + 2
+    lines[index] = b"::PZDUEL-WAIT " + base64.b64encode(json.dumps(context).encode())
+    done = execute_gate(CRLF.join(lines) + CRLF, tmp_path, service)
+    assert done.returncode == 1, (done.stdout, done.stderr)
+    assert b"damaged" in done.stdout
+    assert b"budget-secret" not in done.stdout + done.stderr
+    assert PASSWORD.encode() not in done.stdout + done.stderr
+    assert INVITATION["token"].encode() not in done.stdout + done.stderr
+    assert not service.ready and service.calls == [] and launches(args) == []
+    assert not (tmp_path / "profile" / "Zomboid").exists()
 
 
 @pytest.mark.parametrize("check", [False, True], ids=["direct", "checked"])

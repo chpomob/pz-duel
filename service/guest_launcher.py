@@ -39,6 +39,8 @@ from collections.abc import Mapping
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from .rules import GUEST_WAIT_MAX_S
+
 CRLF = "\r\n"
 # `cmd` coupe une ligne à 8191 caractères ; AC30 fixe le plafond du format.
 MAX_LINE_BYTES = 8000
@@ -267,7 +269,7 @@ function Read-Context([string[]]$Lines, [int]$Data) {
     try {
         $encoded = $Lines[$Data + 2].Split(' ')[1]
         $context = Read-StrictJson ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($encoded)))
-        $keys = @('side', 'lobby_id', 'token', 'ready_url', 'status_url', 'go_timeout_s', 'go_poll_s', 'go_request_timeout_s')
+        $keys = @('side', 'lobby_id', 'token', 'ready_url', 'status_url', 'go_timeout_s', 'go_poll_s', 'go_request_timeout_s', 'guest_wait_s')
         if (@($context.PSObject.Properties).Count -ne $keys.Count) { throw $Damaged }
         foreach ($key in $keys) {
             if ($context.PSObject.Properties.Name -cnotcontains $key) { throw $Damaged }
@@ -279,6 +281,8 @@ function Read-Context([string[]]$Lines, [int]$Data) {
         foreach ($key in @('go_timeout_s', 'go_poll_s', 'go_request_timeout_s')) {
             if (-not (Test-Number $context.$key) -or $context.$key -le 0) { throw $Damaged }
         }
+        if (-not (Test-Number $context.guest_wait_s) -or
+            $context.guest_wait_s -le 0 -or $context.guest_wait_s -gt __GUEST_WAIT_MAX_S__) { throw $Damaged }
         $origin = $null
         foreach ($key in @('ready_url', 'status_url')) {
             if ($context.$key -isnot [string]) { throw $Damaged }
@@ -594,7 +598,7 @@ try {
         Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
     }
 }
-exit $code"""
+exit $code""".replace("__GUEST_WAIT_MAX_S__", str(GUEST_WAIT_MAX_S))
 
 
 # Ce que le code ajoute au script, et rien d'autre : le lanceur direct est le même script sans ces
@@ -723,7 +727,8 @@ def build_launcher(
     qui exige le code de `launcher_code`. La ligne `JOIN_MARK` est la même dans les deux.
 
     `invitation` est obligatoire : side, lobby_id, token, ready_url, status_url et les trois
-    durées go_*_s. Les routes doivent désigner la même autorité HTTP et le même jeton, sur
+    durées go_*_s, plus le budget invité guest_wait_s (0 < budget <= GUEST_WAIT_MAX_S).
+    Les routes doivent désigner la même autorité HTTP et le même jeton, sur
     l'hôte de JOIN. Les données sont validées puis sérialisées dans un ordre fixe, sans
     interpolation PowerShell.
     """
@@ -748,7 +753,7 @@ def build_launcher(
 
 def _invitation_line(invitation: Mapping[str, object], address: str) -> str:
     timing_keys = ("go_timeout_s", "go_poll_s", "go_request_timeout_s")
-    keys = {"side", "lobby_id", "token", "ready_url", "status_url", *timing_keys}
+    keys = {"side", "lobby_id", "token", "ready_url", "status_url", *timing_keys, "guest_wait_s"}
     if not isinstance(invitation, Mapping) or set(invitation) != keys:
         raise LauncherRefused(INVITATION_REFUSED)
     context = dict(invitation)
@@ -777,12 +782,13 @@ def _invitation_line(invitation: Mapping[str, object], address: str) -> str:
         if not valid or (origin is not None and current_origin != origin):
             raise LauncherRefused(INVITATION_REFUSED)
         origin = current_origin
-    for key in timing_keys:
+    for key in (*timing_keys, "guest_wait_s"):
         value = context[key]
         if type(value) not in (int, float):
             raise LauncherRefused(INVITATION_REFUSED)
         try:
-            valid = math.isfinite(value) and value > 0
+            valid = (math.isfinite(value) and value > 0
+                     and (key != "guest_wait_s" or value <= GUEST_WAIT_MAX_S))
         except OverflowError:
             valid = False
         if not valid:
