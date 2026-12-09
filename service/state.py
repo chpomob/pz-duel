@@ -57,11 +57,10 @@ class StartView:
     `deadline` désigne l'échéance de la phase active en secondes Unix (UTC), ou `None`
     sans échéance active ; aucune valeur monotone interne n'est publiée. Les clients
     utilisent `remaining_s`, calculé par le service, pour afficher le temps restant
-    sans dépendre de leur horloge locale. `deadline_expired` est destiné à décrire
-    l'expiration informative de la phase active. À P2, le moteur conserve encore
-    le verrou de timeout : `timeout_latched` peut être vrai en contrat 2 et bloquer
-    le départ. Le contrat 1 normalise ce champ à faux. P3 supprimera ce verrou
-    et renseignera `deadline_expired` sans bloquer le départ.
+    sans dépendre de leur horloge locale. `deadline_expired` décrit l'expiration
+    informative de la phase active, sans bloquer le départ. `timeout_latched` est
+    conservé à faux pour la compatibilité des deux contrats et ne porte aucune
+    autorité de départ.
     Les causes dégradées publiques portent un motif
     et, si applicable, un camp ; jetons d'invitation, mots de passe et autorité restent
     dans le moteur. Elles persistent pendant le match actif. À la terminaison, le

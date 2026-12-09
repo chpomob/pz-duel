@@ -1,0 +1,192 @@
+P3 review fix round 2
+
+Findings source:
+docs/campaigns/phase5/loop-out/P3/phase5-p3/02_review_2.json
+Reviewed working tree: a1d1943 (fix: phase5-p3 — round 1).
+
+A1 — addressed by the existing round-1 fix; inventory checked again.
+The tracked P3-fix-round-1-report.txt already names every one of the gate's
+98 failing parameter instances with migration owners. A set comparison against
+the GATE-VERIFICATION finding confirms no omitted or extra failure entries.
+This report repeats that complete inventory below so the round-2 disposition
+is self-contained. The review's claim that all 98 failures are allowlisted is
+inaccurate: 96 are explicitly allowlisted; the two timeout UI-cancellation
+cases are not. Their existing assertions must remain intact.
+
+A2 — addressed by the existing round-1 fix; source checked again.
+The RealMatch countdown rollback, lobby timeout reason, and both local-launch
+timeout_latched guards are absent. The only timeout_latched occurrences in
+service/engine.py are assignments of False to the current and legacy
+projections. StartView's docstring already describes informative expiry and
+the always-false compatibility field. No additional cleanup is necessary.
+
+A3 — addressed by the existing round-1 fix; regression coverage retained.
+test_p3_readiness_force_uses_current_missing_sides_after_timeout covers both
+late sides across all four real/mock host/referee coordinator variants.
+It expires readiness with snapshot [A, B], admits one late ready side, then
+forces only the currently missing side. It checks timeout/ready/continue/go
+order, exact historical and current missing lists, fresh arrival timing,
+persistent degradation, no implicit or explicit readiness fabrication, and
+refusal of a duplicate continuation. The test and implementation are retained.
+
+GATE-VERIFICATION — unresolved full-suite blocker, not a passing gate.
+The supplied post-fix gate ran the full default suite and returned exit 1:
+98 failed, 4916 passed, 6 skipped in 852.40s. Its exact failing-node set matches
+the tracked round-1 report. It does not show a new P3-owned failure.
+
+The approved P3 spec permits edits to service/engine.py, tests/test_phase5.py
+and tests/test_phase4.py, assigns the remaining migrations to subsequent
+steps, and explicitly requires a green suite OR named failures in the report.
+The campaign allowlist authorizes specified replacement assertions, not a red
+final suite. This report satisfies the reporting requirement; it does not
+waive the blocker or claim the full suite is green.
+
+Closing this gate requires the P4/P5/P6/P7/P11/P12/P14/P15 migrations listed
+below. In particular P15 must fix the readiness-force UI control used by the
+two non-allowlisted cancellation cases, preserving their cancellation and
+invalidation guarantees. Restoring timeout latching would contradict R1/R2;
+skipping, xfail-marking, deselecting, or weakening the failures would not fix
+the full default-suite gate. Those changes are not made in this P3 round.
+
+Round-2 verification:
+- Parsed service/engine.py with ast: zero timeout_latched attribute reads.
+- Compared the supplied gate's failure IDs against both tracked reports:
+  exactly the same 98 unique IDs, with no missing or extra entries.
+- Compared selectors against the spec's literal allowlist: 96 listed cases
+  and the two explicitly identified unlisted UI cancellation cases.
+- This round changes only this report; the previously fixed implementation,
+  regression tests, test configuration and gate command are retained.
+
+Full default suite completed with exit 1, cacheprovider disabled and no test
+selection or expected-failure overrides:
+  98 failed, 4916 passed, 6 skipped in 853.56s (14m13s).
+Parsed the JUnit output and compared exact failing IDs: all 98 match the
+supplied post-fix gate and both tracked inventories; no new or removed
+failures. All 413 tests in tests/test_phase5.py passed, including all 8
+A3 regression variants. All 44 cases across the five P3-owned archived
+selectors in tests/test_phase4.py passed. The full-suite blocker remains
+unresolved; these passing cases do not replace the required full gate.
+Command:
+  .venv/bin/python -m pytest -q -p no:cacheprovider --junitxml=/tmp/pz-duel-phase5-p3-fix2-pytest.xml
+Output:
+  /tmp/pz-duel-phase5-p3-fix2-pytest.log
+Whitespace verification: git diff --check and added-report whitespace check
+reported no errors.
+
+Current full-suite failure inventory (98 parameter instances):
+
+P4 (36 failures):
+  tests/test_phase4.py::test_p3_arrival_continuations_renew_from_decision_and_keep_go[coordinator0-start_timing0]
+  tests/test_phase4.py::test_p3_arrival_continuations_renew_from_decision_and_keep_go[coordinator0-start_timing1]
+  tests/test_phase4.py::test_p3_arrival_continuations_renew_from_decision_and_keep_go[coordinator1-start_timing0]
+  tests/test_phase4.py::test_p3_arrival_continuations_renew_from_decision_and_keep_go[coordinator1-start_timing1]
+  tests/test_phase4.py::test_p3_arrival_continuations_renew_from_decision_and_keep_go[coordinator2-start_timing0]
+  tests/test_phase4.py::test_p3_arrival_continuations_renew_from_decision_and_keep_go[coordinator2-start_timing1]
+  tests/test_phase4.py::test_p3_arrival_continuations_renew_from_decision_and_keep_go[coordinator3-start_timing0]
+  tests/test_phase4.py::test_p3_arrival_continuations_renew_from_decision_and_keep_go[coordinator3-start_timing1]
+  tests/test_phase4.py::test_p3_readiness_continuation_renews_while_another_decision_blocks_go[coordinator0-False-start_timing0]
+  tests/test_phase4.py::test_p3_readiness_continuation_renews_while_another_decision_blocks_go[coordinator0-False-start_timing1]
+  tests/test_phase4.py::test_p3_readiness_continuation_renews_while_another_decision_blocks_go[coordinator0-True-start_timing0]
+  tests/test_phase4.py::test_p3_readiness_continuation_renews_while_another_decision_blocks_go[coordinator0-True-start_timing1]
+  tests/test_phase4.py::test_p3_readiness_continuation_renews_while_another_decision_blocks_go[coordinator1-False-start_timing0]
+  tests/test_phase4.py::test_p3_readiness_continuation_renews_while_another_decision_blocks_go[coordinator1-False-start_timing1]
+  tests/test_phase4.py::test_p3_readiness_continuation_renews_while_another_decision_blocks_go[coordinator1-True-start_timing0]
+  tests/test_phase4.py::test_p3_readiness_continuation_renews_while_another_decision_blocks_go[coordinator1-True-start_timing1]
+  tests/test_phase4.py::test_p3_readiness_continuation_renews_while_another_decision_blocks_go[coordinator2-False-start_timing0]
+  tests/test_phase4.py::test_p3_readiness_continuation_renews_while_another_decision_blocks_go[coordinator2-False-start_timing1]
+  tests/test_phase4.py::test_p3_readiness_continuation_renews_while_another_decision_blocks_go[coordinator2-True-start_timing0]
+  tests/test_phase4.py::test_p3_readiness_continuation_renews_while_another_decision_blocks_go[coordinator2-True-start_timing1]
+  tests/test_phase4.py::test_p3_readiness_continuation_renews_while_another_decision_blocks_go[coordinator3-False-start_timing0]
+  tests/test_phase4.py::test_p3_readiness_continuation_renews_while_another_decision_blocks_go[coordinator3-False-start_timing1]
+  tests/test_phase4.py::test_p3_readiness_continuation_renews_while_another_decision_blocks_go[coordinator3-True-start_timing0]
+  tests/test_phase4.py::test_p3_readiness_continuation_renews_while_another_decision_blocks_go[coordinator3-True-start_timing1]
+  tests/test_phase4.py::test_p4_timeout_and_bypass_each_require_a_decision[coordinator0-False]
+  tests/test_phase4.py::test_p4_timeout_and_bypass_each_require_a_decision[coordinator0-True]
+  tests/test_phase4.py::test_p4_timeout_and_bypass_each_require_a_decision[coordinator1-False]
+  tests/test_phase4.py::test_p4_timeout_and_bypass_each_require_a_decision[coordinator1-True]
+  tests/test_phase4.py::test_p4_timeout_and_bypass_each_require_a_decision[coordinator2-False]
+  tests/test_phase4.py::test_p4_timeout_and_bypass_each_require_a_decision[coordinator2-True]
+  tests/test_phase4.py::test_p4_timeout_and_bypass_each_require_a_decision[coordinator3-False]
+  tests/test_phase4.py::test_p4_timeout_and_bypass_each_require_a_decision[coordinator3-True]
+  tests/test_phase4.py::test_p4_bypass_approval_does_not_extend_readiness_expiration[coordinator0]
+  tests/test_phase4.py::test_p4_bypass_approval_does_not_extend_readiness_expiration[coordinator1]
+  tests/test_phase4.py::test_p4_bypass_approval_does_not_extend_readiness_expiration[coordinator2]
+  tests/test_phase4.py::test_p4_bypass_approval_does_not_extend_readiness_expiration[coordinator3]
+
+P5 (7 failures):
+  tests/test_phase4.py::test_p9_delayed_local_work_rechecks_authority[timeout-preparation]
+  tests/test_phase4.py::test_p9_delayed_local_work_rechecks_authority[timeout-process]
+  tests/test_phase4.py::test_p9_delayed_local_work_rechecks_authority[timeout-dispatch]
+  tests/test_phase4.py::test_p9_timeout_continuation_renews_same_go_without_relaunch
+  tests/test_phase4.py::test_p9_native_spawn_has_final_atomic_authority_check[timeout]
+  tests/test_phase4.py::test_p9_native_spawn_oserror_leaves_same_go_retryable[continue_start]
+  tests/test_phase4.py::test_p9_action_polling_and_continuation_journal_are_idempotent
+
+P6 (5 failures):
+  tests/test_match.py::test_p12_two_late_arrivals_cannot_clear_a_timeout[readiness]
+  tests/test_match.py::test_p12_two_late_arrivals_cannot_clear_a_timeout[arrival]
+  tests/test_match.py::test_p12_disconnection_at_countdown_cannot_wait_past_arrival_deadline[False]
+  tests/test_match.py::test_p12_disconnection_at_countdown_cannot_wait_past_arrival_deadline[True]
+  tests/test_match.py::test_p12_arrival_renewals_keep_one_go_and_require_presence
+
+P7 (2 failures):
+  tests/test_share.py::test_p6_timeout_latch_late_readiness_and_arrival_renewal[A]
+  tests/test_share.py::test_p6_timeout_latch_late_readiness_and_arrival_renewal[B]
+
+P11 (8 failures):
+  tests/test_phase4.py::test_p8_generated_gate_reopens_real_latch_and_rejects_rematch[False-start_timing0-coordinator0]
+  tests/test_phase4.py::test_p8_generated_gate_reopens_real_latch_and_rejects_rematch[False-start_timing0-coordinator1]
+  tests/test_phase4.py::test_p8_generated_gate_reopens_real_latch_and_rejects_rematch[False-start_timing1-coordinator0]
+  tests/test_phase4.py::test_p8_generated_gate_reopens_real_latch_and_rejects_rematch[False-start_timing1-coordinator1]
+  tests/test_phase4.py::test_p8_generated_gate_reopens_real_latch_and_rejects_rematch[True-start_timing0-coordinator0]
+  tests/test_phase4.py::test_p8_generated_gate_reopens_real_latch_and_rejects_rematch[True-start_timing0-coordinator1]
+  tests/test_phase4.py::test_p8_generated_gate_reopens_real_latch_and_rejects_rematch[True-start_timing1-coordinator0]
+  tests/test_phase4.py::test_p8_generated_gate_reopens_real_latch_and_rejects_rematch[True-start_timing1-coordinator1]
+
+P12 (32 failures):
+  tests/test_phase4.py::test_p3_callers_wait_for_their_records_when_snapshot_is_writing[coordinator0-ready]
+  tests/test_phase4.py::test_p3_callers_wait_for_their_records_when_snapshot_is_writing[coordinator0-status]
+  tests/test_phase4.py::test_p3_callers_wait_for_their_records_when_snapshot_is_writing[coordinator1-ready]
+  tests/test_phase4.py::test_p3_callers_wait_for_their_records_when_snapshot_is_writing[coordinator1-status]
+  tests/test_phase4.py::test_p3_callers_wait_for_their_records_when_snapshot_is_writing[coordinator2-ready]
+  tests/test_phase4.py::test_p3_callers_wait_for_their_records_when_snapshot_is_writing[coordinator2-status]
+  tests/test_phase4.py::test_p3_callers_wait_for_their_records_when_snapshot_is_writing[coordinator3-ready]
+  tests/test_phase4.py::test_p3_callers_wait_for_their_records_when_snapshot_is_writing[coordinator3-status]
+  tests/test_phase4.py::test_p3_concurrent_expiration_reads_and_continuations_are_idempotent[coordinator0]
+  tests/test_phase4.py::test_p3_concurrent_expiration_reads_and_continuations_are_idempotent[coordinator1]
+  tests/test_phase4.py::test_p3_concurrent_expiration_reads_and_continuations_are_idempotent[coordinator2]
+  tests/test_phase4.py::test_p3_concurrent_expiration_reads_and_continuations_are_idempotent[coordinator3]
+  tests/test_phase4.py::test_p3_timeout_cancellation_stays_available[coordinator0]
+  tests/test_phase4.py::test_p3_timeout_cancellation_stays_available[coordinator1]
+  tests/test_phase4.py::test_p3_timeout_cancellation_stays_available[coordinator2]
+  tests/test_phase4.py::test_p3_timeout_cancellation_stays_available[coordinator3]
+  tests/test_phase4.py::test_p5_termination_discards_live_state_and_new_lobby_is_fresh[coordinator0-cancel]
+  tests/test_phase4.py::test_p5_termination_discards_live_state_and_new_lobby_is_fresh[coordinator0-error]
+  tests/test_phase4.py::test_p5_termination_discards_live_state_and_new_lobby_is_fresh[coordinator0-shutdown]
+  tests/test_phase4.py::test_p5_termination_discards_live_state_and_new_lobby_is_fresh[coordinator0-rematch]
+  tests/test_phase4.py::test_p5_termination_discards_live_state_and_new_lobby_is_fresh[coordinator1-cancel]
+  tests/test_phase4.py::test_p5_termination_discards_live_state_and_new_lobby_is_fresh[coordinator1-error]
+  tests/test_phase4.py::test_p5_termination_discards_live_state_and_new_lobby_is_fresh[coordinator1-shutdown]
+  tests/test_phase4.py::test_p5_termination_discards_live_state_and_new_lobby_is_fresh[coordinator1-rematch]
+  tests/test_phase4.py::test_p5_termination_discards_live_state_and_new_lobby_is_fresh[coordinator2-cancel]
+  tests/test_phase4.py::test_p5_termination_discards_live_state_and_new_lobby_is_fresh[coordinator2-error]
+  tests/test_phase4.py::test_p5_termination_discards_live_state_and_new_lobby_is_fresh[coordinator2-shutdown]
+  tests/test_phase4.py::test_p5_termination_discards_live_state_and_new_lobby_is_fresh[coordinator2-rematch]
+  tests/test_phase4.py::test_p5_termination_discards_live_state_and_new_lobby_is_fresh[coordinator3-cancel]
+  tests/test_phase4.py::test_p5_termination_discards_live_state_and_new_lobby_is_fresh[coordinator3-error]
+  tests/test_phase4.py::test_p5_termination_discards_live_state_and_new_lobby_is_fresh[coordinator3-shutdown]
+  tests/test_phase4.py::test_p5_termination_discards_live_state_and_new_lobby_is_fresh[coordinator3-rematch]
+
+P14 (4 failures):
+  tests/test_modes.py::test_p9_mock_protected_continuations_keep_go_and_launch_each_side_once[host]
+  tests/test_modes.py::test_p9_mock_protected_continuations_keep_go_and_launch_each_side_once[referee]
+  tests/test_phase4.py::test_mock_admission_survives_pump_and_journal_wait[False-continue_start-coordinator0]
+  tests/test_phase4.py::test_mock_admission_survives_pump_and_journal_wait[True-continue_start-coordinator0]
+
+P15 (2 failures):
+  tests/test_phase4.py::test_p13_mock_ui_timeout_partial_arrival_and_continuation[coordinator0]
+  tests/test_phase4.py::test_p13_mock_ui_timeout_partial_arrival_and_continuation[coordinator1]
+
+P15 UI follow-up; no explicit selector ownership row (2 failures):
+  tests/test_phase4.py::test_p13_ui_cancel_pending_decision_invalidates_without_go[timeout-coordinator0]
+  tests/test_phase4.py::test_p13_ui_cancel_pending_decision_invalidates_without_go[timeout-coordinator1]

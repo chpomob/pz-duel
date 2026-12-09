@@ -983,22 +983,16 @@ class RealMatch:
         t0_ms = int(self._clock() * MS_PER_S)
         duration_s = self.config["duration_s"]
         entered = False
-        timed_out = False
         blocked = None
 
         def change(state: MatchState) -> None:
-            nonlocal entered, timed_out, blocked
+            nonlocal entered, blocked
             if not self._start_allowed(state, "countdown"):
                 if self._stop.is_set():
                     return
                 if (state.match_id != self.match_id or state.phase != "countdown"
                         or state.start.lobby_id != self._start_lobby or not state.start.go):
                     blocked = _Refusal(STEP_LOBBY, "départ abandonné : lobby remplacé ou autorisation révoquée")
-                elif state.start.timeout_latched:
-                    timed_out = True
-                    state.phase = "lobby"
-                    state.clock.pop("countdown", None)
-                    self._wait_for_start(state, "départ en attente : délai dépassé, décision de l'hôte requise")
                 elif all(self.players.values()) and all(state.players.values()):
                     blocked = _Refusal(STEP_LOBBY, "départ abandonné : conditions de départ non satisfaites")
                 else:
@@ -1013,9 +1007,6 @@ class RealMatch:
             state.event("le duel commence")
 
         self._on_state(change)
-        if timed_out:
-            self._countdown_end_ms = None
-            self.record_phase("lobby")
         if not entered:
             return blocked
         self._t0_shift_ms = t0_ms - now_ms
@@ -1977,9 +1968,7 @@ class RealMatch:
             # lobby n'ouvre jamais de duel, et un duel ouvert n'est jamais tenu pour inactif.
             nonlocal entered
             if not self._start_allowed(state, "lobby"):
-                if state.start.timeout_latched:
-                    reason = "départ en attente : délai dépassé, décision de l'hôte requise"
-                elif state.start.pending_decision is not None:
+                if state.start.pending_decision is not None:
                     reason = "départ en attente : décision de l'hôte requise"
                 elif not state.start.go:
                     reason = "départ en attente : préparation des joueurs et go requis"
@@ -2425,15 +2414,21 @@ class Engine:
         self._project_start()
 
     def _project_start(self) -> None:
-        """Actualise uniquement la projection ; aucune décision ni écriture de journal."""
+        """Actualise la vue et clôt les horloges d'arrivée, sans décision ni journal."""
         start = self.state.start
         if start.phase not in ("readiness", "arrival", "complete"):
             return
         start.connected = {side: bool(self.state.players.get(side)) for side in SIDES}
-        if start.go is not None and start.phase != "complete" and not start.timeout_latched:
+        start.timeout_latched = False
+        if start.go is not None and start.phase != "complete":
             start.phase = "complete" if all(start.connected.values()) else "arrival"
         deadline = self._arrival_deadline if start.go is not None else self._readiness_deadline
-        if start.phase == "complete" or deadline is None:
+        if start.phase == "complete":
+            self._readiness_deadline = self._arrival_deadline = None
+            start.deadline_expired = False
+            start.timeout_missing = []
+            start.deadline = start.remaining_s = None
+        elif deadline is None:
             start.deadline = start.remaining_s = None
         else:
             # Le repère UTC est figé à l'ouverture ; un saut mural ne change aucun délai.
@@ -2441,20 +2436,19 @@ class Engine:
             start.remaining_s = max(0.0, deadline - self._monotonic())
 
     def _reconcile_start(self) -> bool:
-        """Verrouille une expiration une seule fois, avant mutation ou autorisation.
+        """Constate une expiration informative par phase, avant toute mutation.
 
         Les faits de présence sont ceux déjà admis par le moteur. `_change_state` appelle
-        aussi cette méthode avant d'appliquer de nouvelles arrivées : des arrivées tardives
-        ne peuvent ni effacer le timeout ni terminer l'attente sans décision de l'hôte.
-        Rend vrai si cet appel a verrouillé un nouveau timeout à journaliser.
+        aussi cette méthode avant d'appliquer de nouvelles arrivées. La capture historique
+        reste distincte des présences et préparations actuelles jusqu'à la fin de la phase.
+        Rend vrai si cet appel a produit un nouveau timeout à journaliser.
         """
         start = self.state.start
         timed_out = False
         if (
             self.state.phase in ("lobby", "countdown") and not self._stop.is_set() and not self._closing
-            and (start.phase in ("readiness", "arrival")
-                 or (self.state.phase == "countdown" and start.phase == "complete"))
-            and not start.timeout_latched
+            and start.phase in ("readiness", "arrival")
+            and not start.deadline_expired
         ):
             start.connected = {side: bool(self.state.players.get(side)) for side in SIDES}
             deadline = self._arrival_deadline if start.go else self._readiness_deadline
@@ -2463,16 +2457,10 @@ class Engine:
             )]
             if deadline is not None and self._monotonic() >= deadline:
                 if start.go is None or missing:
-                    # Même après une arrivée terminée, une déconnexion au décompte
-                    # reste bornée par le délai du go. Aucun go n'est remis entre-temps.
-                    start.phase = "arrival" if start.go else "readiness"
-                    start.timeout_latched = True
+                    # Même sans préparation manquante, un vrai bypass peut encore
+                    # retenir le go : le budget de readiness expire indépendamment.
+                    start.deadline_expired = True
                     start.timeout_missing = missing
-                    # Continue traite le timeout en premier ; le bypass reste dans
-                    # degraded_causes et sera reproposé après cette décision.
-                    start.pending_decision = {
-                        "cause": "timeout", "phase": start.phase, "missing": list(missing)
-                    }
                     self._queue_start_record("timeout", phase=start.phase, missing=list(missing))
                     timed_out = True
         self._project_start()
@@ -2537,11 +2525,14 @@ class Engine:
         start = self.state.start
         if (
             start.go is None and start.phase == "readiness"
-            and not start.timeout_latched and start.pending_decision is None
+            and start.pending_decision is None
             and start.readiness_approved()
         ):
             start.go = uuid.uuid4().hex
             start.phase = "arrival"
+            self._readiness_deadline = None
+            start.deadline_expired = False
+            start.timeout_missing = []
             self._arrival_deadline = self._monotonic() + self.go_timing["go_timeout_s"]
             self._project_start()
             return True
@@ -2596,25 +2587,25 @@ class Engine:
                 self._require_share_authority(side, lobby_id, invitation_token)
             timed_out = self._reconcile_start()
         self._flush_start_records(wait=timed_out)
-        # L'écriture peut traverser l'échéance : recalculer avant de rendre un go.
-        # Si cette seconde mesure expire, écrire aussi ce nouveau timeout avant la
-        # réponse. Un timeout déjà confié à un écrivain laisse les lectures disponibles.
-        with self.lock:
-            self._require_start_lobby(side, lobby_id)
-            if invitation_token is not None:
-                self._require_share_authority(side, lobby_id, invitation_token)
-            timed_out = self._reconcile_start()
-            status = self._side_start_status(side, start_contract=start_contract)
-        if not status["launch_authorized"]:
-            self._flush_start_records(wait=timed_out)
-        return status
+        # Après chaque écriture lente, recontrôler l'identité avant de remettre le go.
+        # Une expiration découverte ici doit être durable, même si le go reste valable.
+        # Les autres lectures restent disponibles lorsqu'un écrivain porte déjà le fait.
+        while True:
+            with self.lock:
+                self._require_start_lobby(side, lobby_id)
+                if invitation_token is not None:
+                    self._require_share_authority(side, lobby_id, invitation_token)
+                timed_out = self._reconcile_start()
+                if not timed_out:
+                    return self._side_start_status(side, start_contract=start_contract)
+            self._flush_start_records(wait=True)
 
     def continue_start(self, lobby_id: str) -> dict:
         """Décision locale explicite ; jamais une opération offerte aux invitations.
 
-        Un timeout est traité en premier ; chaque bypass pré-go garde sa décision propre.
-        Son approbation vaut préparation implicite pendant la présence du camp seulement.
-        Après go, renouvelle l'attente d'arrivée depuis la décision, avec le même go.
+        Chaque bypass pré-go garde sa décision propre ; son approbation vaut préparation
+        implicite pendant la présence du camp seulement. À expiration de readiness,
+        une préparation encore manquante peut être forcée séparément.
         La décision est appliquée puis journalisée hors verrou avant la réponse.
         Si le lobby est invalidé pendant cette écriture, l'appel lève `ActionRefused`
         sans annuler la décision déjà enregistrée dans le journal du lobby d'origine.
@@ -2625,27 +2616,20 @@ class Engine:
                     self._require_start_lobby(HOST_SIDE, lobby_id)
                     self._reconcile_start()
                     start = self.state.start
-                    if start.timeout_latched:
-                        phase = "arrival" if start.go else "readiness"
+                    if (start.phase == "readiness" and start.deadline_expired
+                            and start.pending_decision is None and not start.readiness_approved()):
+                        # Le timeout garde son instantané historique ; la décision
+                        # force seulement les préparations encore manquantes maintenant.
                         cause = {
-                            "cause": "timeout_continuation", "phase": phase,
-                            "missing": list(start.timeout_missing),
+                            "cause": "timeout_continuation", "phase": "readiness",
+                            "missing": [side for side in SIDES if not start.effective_ready(side)],
                         }
                         start.degraded = True
                         if cause not in start.degraded_causes:
                             start.degraded_causes.append(cause)
-                        start.timeout_latched = False
-                        start.timeout_missing = []
-                        if (start.pending_decision or {}).get("cause") == "timeout":
-                            start.pending_decision = self._pending_bypass()
                         self._queue_start_record("continue", **cause)
-                        if start.go:
-                            self._arrival_deadline = self._monotonic() + self.go_timing["go_timeout_s"]
-                        elif self._maybe_issue_go():
+                        if self._maybe_issue_go():
                             self._queue_start_record("go")
-                        else:
-                            # Le timeout est approuvé, mais un bypass attend encore sa décision.
-                            self._readiness_deadline = self._monotonic() + self.go_timing["go_timeout_s"]
                     else:
                         pending = start.pending_decision or {}
                         if start.go is not None or pending.get("cause") != "legacy_bypass":
@@ -2680,7 +2664,7 @@ class Engine:
         start = self.state.start
         authorized = bool(
             start.go and start.phase == "arrival"
-            and not start.timeout_latched and start.pending_decision is None
+            and start.pending_decision is None
         )
         status = start.for_side(side, launch_authorized=authorized)
         if start_contract == 1:
@@ -3186,7 +3170,7 @@ class Engine:
         start = self.state.start
         if start.connected[HOST_SIDE] or start.phase == "complete":
             raise ActionRefused("client PZ déjà connecté ou démarrage terminé")
-        if (self._referee() or start.go != go or not go or start.timeout_latched
+        if (self._referee() or start.go != go or not go
                 or start.pending_decision is not None):
             raise ActionRefused("lancement local en attente d'une autorisation valide ou d'une décision de l'hôte")
 
@@ -3204,7 +3188,7 @@ class Engine:
                 return True, "démarrage déjà terminé"
             if self._local_launch_go is not None or self._local_dispatching is not None:
                 return self._already_launched()
-            if not start.go or start.timeout_latched or start.pending_decision is not None:
+            if not start.go or start.pending_decision is not None:
                 return None
             go = start.go
             self._require_local_go(lobby, go)
@@ -4254,7 +4238,7 @@ class Engine:
             self._reconcile_start()
             previous_phase = self.state.phase
             change(self.state)
-            # Un décompte expiré revient au même lobby pour la décision de l'hôte.
+            # Un retour du décompte conserve le cycle de démarrage déjà ouvert.
             if previous_phase not in ("lobby", "countdown") and self.state.phase == "lobby":
                 self._open_start()
             if (self.state.start.lobby_id is not None
