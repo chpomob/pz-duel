@@ -9,7 +9,7 @@ import re
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
-from threading import Barrier, Event
+from threading import Barrier, Event, get_ident
 from types import SimpleNamespace
 
 import pytest
@@ -2271,3 +2271,502 @@ def test_p6_real_post_go_manual_presence_preserves_other_invitation_authority(
     assert [r["side"] for r in facts if r["data"]["start"] == "bypass"] == (
         [] if delivered_a else ["A"])
     assert launches == [] and engine._client is None
+
+
+# P12: real callers retain lifecycle identity and their durable evidence across I/O.
+@pytest.mark.parametrize("next_call", ["shutdown", "change_state"])
+def test_p12_nonwaiting_receipts_do_not_escape_to_later_calls(
+    coordinator, monkeypatch, next_call,
+):
+    engine, _, _, path = coordinator
+    lobby = open_coordinator(engine)
+    writing, resume = Event(), Event()
+    record = engine._match._record_state
+    cleanup = []
+
+    def delayed(data, side=None):
+        if data.get("start") == "writer":
+            writing.set()
+            assert resume.wait(5)
+        if data.get("start") == "deferred":
+            raise OSError("earlier call journal unavailable")
+        record(data, side)
+
+    monkeypatch.setattr(engine._match, "_record_state", delayed)
+    monkeypatch.setattr(engine, "_close_share", lambda: cleanup.append("share"))
+    monkeypatch.setattr(engine._match, "shutdown", lambda: cleanup.append("match") or True)
+    with engine.lock:
+        engine._queue_start_record("writer")
+    with ThreadPoolExecutor(1) as pool:
+        writer = pool.submit(engine._flush_start_records)
+        try:
+            assert writing.wait(5)
+            with engine.lock:
+                engine._queue_start_record("deferred")
+            assert engine.snapshot()["start"]["lobby_id"] == lobby
+        finally:
+            resume.set()
+        with pytest.raises(OSError, match="earlier call journal unavailable"):
+            writer.result(5)
+    if next_call == "shutdown":
+        assert engine.shutdown()
+        assert cleanup == ["share", "match"]
+    else:
+        engine._match.enter_phase("over")
+        assert cleanup == ["share"]
+    records = [json.loads(line) for line in path.read_text().splitlines()]
+    invalidations = [r["data"] for r in records if r["data"].get("start_invalidated")]
+    assert invalidations == [{
+        "start_invalidated": True, "lobby_id": lobby,
+        "cause": "shutdown" if next_call == "shutdown" else "over",
+    }]
+    assert not engine._pending_start_records
+    assert engine._start_record_receipts.pending == []
+
+
+def test_p12_failed_receipts_are_consumed_after_draining_current_records(coordinator, monkeypatch):
+    engine, _, _, path = coordinator
+    open_coordinator(engine)
+    record = engine._match._record_state
+
+    def failed(data, side=None):
+        if data.get("start") in ("failed_first", "failed_second"):
+            raise OSError(data["start"])
+        record(data, side)
+
+    monkeypatch.setattr(engine._match, "_record_state", failed)
+    with engine.lock:
+        engine._queue_start_record("failed_first")
+        engine._queue_start_record("failed_second")
+    # Another writer fails both receipts before their producer reaches its flush.
+    with ThreadPoolExecutor(1) as pool:
+        for transition in ("failed_first", "failed_second"):
+            with pytest.raises(OSError, match=transition):
+                pool.submit(engine._flush_start_records).result(5)
+    with engine.lock:
+        engine._queue_start_record("current")
+    with pytest.raises(OSError, match="failed_first"):
+        engine._flush_start_records(wait=True)
+    assert [r["data"]["start"] for r in start_records(path)] == ["current"]
+    assert not engine._pending_start_records
+    assert engine._start_record_receipts.pending == []
+    # Neither completed error is delivered again to the next call.
+    with engine.lock:
+        engine._queue_start_record("next")
+    engine._flush_start_records(wait=True)
+    assert [r["data"]["start"] for r in start_records(path)] == ["current", "next"]
+
+
+@pytest.mark.parametrize("operation", ["status", "continue"])
+@pytest.mark.parametrize("journal_error", [False, True])
+def test_p12_response_waits_for_timeout_queued_by_concurrent_snapshot(
+    coordinator, monkeypatch, operation, journal_error,
+):
+    engine, _, mono, path = coordinator
+    lobby = open_coordinator(engine)
+    engine.submit_ready("A", lobby)
+    if operation == "status":
+        engine.submit_ready("B", lobby)
+    else:
+        mono.now += 120
+        engine.snapshot()
+    flushed, response_resume, writing, write_resume, observed = (Event() for _ in range(5))
+    flush = engine._flush_start_records
+    record = engine._match._record_state
+    condition_wait = engine._start_written.wait
+    producer = None
+
+    def delayed_flush(*, wait=False):
+        result = flush(wait=wait)
+        if get_ident() == producer and not flushed.is_set():
+            flushed.set()
+            assert response_resume.wait(5)
+        return result
+
+    def delayed_record(data, side=None):
+        if data.get("start") == "writer":
+            writing.set()
+            assert write_resume.wait(5)
+        if journal_error and data.get("start") == "timeout" and data.get("phase") == "arrival":
+            raise OSError("concurrent timeout journal unavailable")
+        record(data, side)
+
+    def observed_wait(timeout=None):
+        observed.set()
+        return condition_wait(timeout)
+
+    def respond():
+        nonlocal producer
+        producer = get_ident()
+        try:
+            return (engine.continue_start(lobby) if operation == "continue"
+                    else engine.start_status("B", lobby))
+        finally:
+            observed.set()
+
+    monkeypatch.setattr(engine, "_flush_start_records", delayed_flush)
+    monkeypatch.setattr(engine._match, "_record_state", delayed_record)
+    monkeypatch.setattr(engine._start_written, "wait", observed_wait)
+    with ThreadPoolExecutor(2) as pool:
+        response = pool.submit(respond)
+        try:
+            assert flushed.wait(5)
+            with engine.lock:
+                engine._queue_start_record("writer")
+            writer = pool.submit(engine._flush_start_records)
+            assert writing.wait(5)
+            mono.now += 120
+            pending = engine.snapshot()["start"]
+            assert pending["deadline_expired"]
+            assert not any(r["data"].get("phase") == "arrival" for r in start_records(path))
+            response_resume.set()
+            assert observed.wait(5)
+            assert not response.done()
+            # Snapshots remain available while responses await the timeout's fsync.
+            assert engine.snapshot()["start"] == pending
+        finally:
+            response_resume.set()
+            write_resume.set()
+        if journal_error:
+            for future in (writer, response):
+                with pytest.raises(OSError, match="concurrent timeout journal unavailable"):
+                    future.result(5)
+            # The error belongs to callers waiting for that write; a later operation
+            # can still retrieve valid authority without inheriting their exception.
+            monkeypatch.setattr(engine._match, "_record_state", record)
+            retried = engine.start_status("B", lobby)
+            assert retried["launch_authorized"] and retried["go"] == pending["go"]
+        else:
+            writer.result(5)
+            result = response.result(5)
+            assert result["deadline_expired"] and result["go"] == pending["go"]
+            timeouts = [r for r in start_records(path) if r["data"].get("phase") == "arrival"]
+            assert len(timeouts) == 1
+            assert timeouts[0]["data"]["missing"] == ["A", "B"]
+            assert timeouts[0]["data"]["lobby_id"] == lobby
+
+
+@pytest.mark.parametrize("outcome", ["expiry", "cancel", "rematch", "shutdown", "journal_error"])
+def test_p12_continuation_rechecks_after_final_expiry_write(coordinator, monkeypatch, outcome):
+    engine, _, mono, path = coordinator
+    lobby = open_coordinator(engine)
+    engine.submit_ready("A", lobby)
+    mono.now += 120
+    writing, resume = Event(), Event()
+    record = engine._match._record_state
+
+    def delayed(data, side=None):
+        if data.get("start") == "timeout" and data.get("phase") == "arrival":
+            writing.set()
+            assert resume.wait(5)
+            if outcome == "journal_error":
+                raise OSError("final continuation journal unavailable")
+        record(data, side)
+        if data.get("start") == "go":
+            # The first flush crosses the independent arrival deadline; the response
+            # must reconcile and durably write that fact before returning authority.
+            mono.now = engine._arrival_deadline
+
+    monkeypatch.setattr(engine._match, "_record_state", delayed)
+    monkeypatch.setattr(engine._match, "shutdown", lambda: True)
+    with ThreadPoolExecutor(1) as pool:
+        response = pool.submit(engine.continue_start, lobby)
+        try:
+            assert writing.wait(5)
+            waiting = engine.snapshot()["start"]
+            assert waiting["deadline_expired"] and waiting["go"]
+            assert waiting["degraded_causes"] == [{
+                "cause": "timeout_continuation", "phase": "readiness", "missing": ["B"]}]
+            assert not response.done()
+            if outcome == "cancel":
+                for _ in range(3):
+                    engine.action("cancel")
+                engine._cancel_state()
+                assert restart_coordinator(engine, monkeypatch) != lobby
+            elif outcome == "rematch":
+                engine._match.enter_phase("over")
+                assert restart_coordinator(engine, monkeypatch, rematch=True) != lobby
+            elif outcome == "shutdown":
+                assert engine.shutdown()
+                assert engine.shutdown()
+            elif outcome == "expiry":
+                mono.now += 120
+            fresh = engine.snapshot()["start"]
+        finally:
+            resume.set()
+        if outcome == "journal_error":
+            with pytest.raises(OSError, match="final continuation journal unavailable"):
+                response.result(5)
+        elif outcome == "expiry":
+            result = response.result(5)
+            assert result == engine.snapshot()["start"]
+            assert result["go"] == waiting["go"] and result["deadline_expired"]
+            assert engine.start_status("B", lobby)["launch_authorized"]
+        else:
+            with pytest.raises(ActionRefused):
+                response.result(5)
+            assert engine.snapshot()["start"] == fresh
+            assert not engine._go_delivered
+            assert engine._local_prepared is engine._local_preparing is None
+            assert engine._local_dispatching is engine._local_launch_go is engine._local_waiter is None
+            assert fresh["go"] is None and not fresh["deadline_expired"]
+            assert fresh["degraded_causes"] == []
+            assert not any(fresh["explicit_ready"].values())
+    facts = start_records(path)
+    assert [r["data"]["start"] for r in facts] == [
+        "ready", "timeout", "continue", "go"] + ([] if outcome == "journal_error" else ["timeout"])
+    assert all(r["data"]["lobby_id"] == lobby for r in facts)
+    assert [(r["data"]["phase"], r["data"]["missing"]) for r in facts
+            if r["data"]["start"] == "timeout"] == [
+        ("readiness", ["B"])] + ([] if outcome == "journal_error" else [("arrival", ["A", "B"])])
+    records = [json.loads(line) for line in path.read_text().splitlines()]
+    invalidations = [r for r in records if r["data"].get("start_invalidated")]
+    assert len(invalidations) == int(outcome in ("cancel", "rematch", "shutdown"))
+    if invalidations:
+        assert invalidations[0]["data"]["lobby_id"] == lobby
+    for secret in ("secret-A", "secret-B", "secret-token-A", "secret-token-B"):
+        assert secret not in path.read_text()
+
+
+@pytest.mark.parametrize("operation", ["ready", "status", "continue", "go"])
+@pytest.mark.parametrize("failure_timing", ["before_wait", "while_waiting"])
+def test_p12_caller_observes_its_record_error_from_another_writer(
+    coordinator, monkeypatch, operation, failure_timing,
+):
+    engine, _, mono, _ = coordinator
+    lobby = open_coordinator(engine)
+    if operation in ("continue", "go"):
+        engine.submit_ready("A", lobby)
+    if operation in ("status", "continue"):
+        mono.now += 120
+    if operation == "continue":
+        engine.snapshot()  # The force owns continue/go, independently of timeout.
+    queued, flush_resume, writing, write_resume, waiting = (Event() for _ in range(5))
+    flush = engine._flush_start_records
+    record = engine._match._record_state
+    condition_wait = engine._start_written.wait
+    target = {"ready": "ready", "status": "timeout", "continue": "continue", "go": "go"}[operation]
+
+    def delayed_flush(*, wait=False):
+        if wait and not queued.is_set():
+            queued.set()
+            assert flush_resume.wait(5)
+        return flush(wait=wait)
+
+    def failed_record(data, side=None):
+        if data.get("start") == target:
+            writing.set()
+            assert write_resume.wait(5)
+            raise OSError("caller-owned journal unavailable")
+        record(data, side)
+
+    def observed_wait(timeout=None):
+        waiting.set()
+        return condition_wait(timeout)
+
+    monkeypatch.setattr(engine, "_flush_start_records", delayed_flush)
+    monkeypatch.setattr(engine._match, "_record_state", failed_record)
+    monkeypatch.setattr(engine._start_written, "wait", observed_wait)
+    with ThreadPoolExecutor(2) as pool:
+        call = (lambda: engine.continue_start(lobby)) if operation == "continue" else (
+            lambda: (engine.start_status if operation == "status" else engine.submit_ready)(
+                "B" if operation == "go" else "A", lobby))
+        producer = pool.submit(call)
+        try:
+            assert queued.wait(5)
+            writer = pool.submit(engine.snapshot)
+            assert writing.wait(5)
+            assert engine.snapshot()["start"]["lobby_id"] == lobby
+            if failure_timing == "while_waiting":
+                flush_resume.set()
+                assert waiting.wait(5)
+            write_resume.set()
+            with pytest.raises(OSError, match="caller-owned journal unavailable"):
+                writer.result(5)
+        finally:
+            write_resume.set()
+            flush_resume.set()
+        with pytest.raises(OSError, match="caller-owned journal unavailable"):
+            producer.result(5)
+    assert not engine._start_writing
+
+
+@pytest.mark.parametrize("outcome", ["expiry", "rematch"])
+def test_p12_late_ready_queue_preserves_exact_order_and_origin(coordinator, monkeypatch, outcome):
+    from test_phase4 import CoordinatorMatch
+
+    engine, wall, mono, path = coordinator
+    mono.now = 0
+    old = open_coordinator(engine)
+    mono.now = 10
+    engine.submit_ready("A", old)
+    mono.now = 130
+    writing, resume = Event(), Event()
+    record = engine._match._record_state
+    replacement = None
+    poll_waiting = Event()
+    condition_wait = engine._start_written.wait
+
+    def observed_wait(timeout=None):
+        poll_waiting.set()
+        return condition_wait(timeout)
+
+    def delayed(data, side=None):
+        if data.get("start") == "timeout" and data.get("phase") == "readiness":
+            writing.set()
+            assert resume.wait(5)
+        record(data, side)
+
+    monkeypatch.setattr(engine._match, "_record_state", delayed)
+    monkeypatch.setattr(engine._start_written, "wait", observed_wait)
+    try:
+        with ThreadPoolExecutor(2) as pool:
+            response = pool.submit(engine.submit_ready, "B", old)
+            try:
+                assert writing.wait(5)
+                go = engine.snapshot()["start"]["go"]
+                assert go
+                mono.now = 250
+                barrier = Barrier(12)
+
+                def read(_):
+                    barrier.wait(5)
+                    return engine.snapshot()["start"]
+
+                # The response writer waits while twelve readers observe the same expiry.
+                with ThreadPoolExecutor(12) as readers:
+                    statuses = list(readers.map(read, range(12)))
+                assert all(s["deadline_expired"] and s["go"] == go for s in statuses)
+                assert all(s["timeout_missing"] == ["A", "B"] for s in statuses)
+                poll = pool.submit(engine.start_status, "A", old)
+                assert poll_waiting.wait(5)
+                assert not poll.done()
+                if outcome == "rematch":
+                    engine._match.enter_phase("over")
+                    replacement = CoordinatorMatch(engine, path.parent / "replacement", wall)
+                    engine._match = replacement
+                    new = restart_coordinator(engine, monkeypatch, rematch=True)
+                    assert new != old
+                    fresh = engine.snapshot()["start"]
+                    assert fresh["go"] is None and not fresh["deadline_expired"]
+                    assert fresh["degraded_causes"] == []
+                    assert not any(fresh["explicit_ready"].values())
+            finally:
+                resume.set()
+            if outcome == "rematch":
+                for future in (response, poll):
+                    with pytest.raises(ActionRefused):
+                        future.result(5)
+                assert engine.snapshot()["start"] == fresh
+                assert engine._go_delivered == set()
+                assert engine._local_prepared is engine._local_preparing is None
+                assert engine._local_dispatching is engine._local_launch_go is engine._local_waiter is None
+            else:
+                result = response.result(5)
+                assert result["launch_authorized"] and result["go"] == go
+                assert poll.result(5)["go"] == go
+                for _ in range(12):
+                    for side in SIDES:
+                        assert engine.submit_ready(side, old)["go"] == go
+                engine._match.observe(A="late-A", B="late-B")
+                assert engine.state.start.start_eligible()
+        facts = start_records(path)
+        assert [(r["data"], r["side"]) for r in facts] == [
+            ({"start": "ready", "lobby_id": old}, "A"),
+            ({"start": "timeout", "lobby_id": old, "phase": "readiness", "missing": ["B"]}, None),
+            ({"start": "ready", "lobby_id": old}, "B"),
+            ({"start": "go", "lobby_id": old, "go": go}, None),
+            ({"start": "timeout", "lobby_id": old, "phase": "arrival", "missing": ["A", "B"]}, None),
+        ]
+        if replacement is not None:
+            before = path.read_bytes()
+            assert start_records(replacement._journal.path) == []
+            engine.submit_ready("A", new)
+            assert [(r["data"], r["side"]) for r in start_records(replacement._journal.path)] == [
+                ({"start": "ready", "lobby_id": new}, "A")]
+            assert path.read_bytes() == before
+            records = [json.loads(line) for line in path.read_text().splitlines()]
+            invalidations = [r["data"] for r in records if r["data"].get("start_invalidated")]
+            assert invalidations == [{"start_invalidated": True, "lobby_id": old, "cause": "over"}]
+        for secret in ("secret-A", "secret-B", "secret-token-A", "secret-token-B"):
+            assert secret not in path.read_text()
+    finally:
+        if replacement is not None:
+            replacement.close()
+
+
+def test_p12_concurrent_force_actions_and_polls_share_one_durable_go_and_spawn(
+    native_local, local_observation, monkeypatch,
+):
+    from doubles.waiting import wait_until
+
+    engine, mono, calls, _ = native_local
+    lobby = engine.state.start.lobby_id
+    engine._prepare_local(lobby)
+    engine.submit_ready("A", lobby)
+    mono.now += 120
+    barrier = Barrier(12)
+    writing, resume = Event(), Event()
+    record = local_observation._record_state
+
+    def delayed(data, side=None):
+        if data.get("start") == "go":
+            writing.set()
+            assert resume.wait(5)
+        record(data, side)
+
+    def act(index):
+        barrier.wait(5)
+        if index % 4 == 0:
+            try:
+                engine.continue_start(lobby)
+                return "force", True
+            except ActionRefused:
+                return "force", False
+        if index % 4 == 1:
+            return "ready", engine.action("ready")[0]
+        if index % 4 == 2:
+            return "poll", engine.start_status("B", lobby)
+        return "duplicate", engine.submit_ready("A", lobby)
+
+    monkeypatch.setattr(local_observation, "_record_state", delayed)
+    with ThreadPoolExecutor(12) as pool:
+        futures = [pool.submit(act, index) for index in range(12)]
+        try:
+            assert writing.wait(5)
+            waiting = engine.snapshot()["start"]
+            go = waiting["go"]
+            assert go
+            assert engine.start_status("B", lobby)["go"] == go
+            mono.now += 120
+            assert engine.snapshot()["start"]["deadline_expired"]
+            assert calls == []
+        finally:
+            resume.set()
+        results = [future.result(5) for future in futures]
+    wait_until(lambda: engine._local_waiter is None, what="forced local waiter finished")
+    assert sum(kind == "force" and result is True for kind, result in results) == 1
+    assert len(calls) == 1
+    cause = {"cause": "timeout_continuation", "phase": "readiness", "missing": ["B"]}
+    public = engine.snapshot()["start"]
+    assert public["degraded_causes"] == [cause] and public["degraded"]
+    assert public["explicit_ready"] == {"A": True, "B": False}
+    assert public["go"] == go and public["deadline_expired"]
+    facts = start_records(local_observation._journal.path)
+    assert [(r["data"]["start"], r["side"]) for r in facts] == [
+        ("ready", "A"), ("timeout", None), ("continue", None), ("go", None), ("timeout", None)]
+    assert facts[1]["data"] == {"start": "timeout", "lobby_id": lobby, "phase": "readiness", "missing": ["B"]}
+    assert facts[2]["data"] == {"start": "continue", "lobby_id": lobby, **cause}
+    assert facts[-1]["data"] == {"start": "timeout", "lobby_id": lobby, "phase": "arrival", "missing": ["A", "B"]}
+    for _ in range(3):
+        engine.action("cancel")
+    engine._cancel_state()
+    records = [json.loads(line) for line in local_observation._journal.path.read_text().splitlines()]
+    invalidations = [r["data"] for r in records if r["data"].get("start_invalidated")
+                     and r["data"]["lobby_id"] == lobby]
+    assert invalidations == [{"start_invalidated": True, "lobby_id": lobby, "cause": "cancel"}]
+    assert engine._go_delivered == set()
+    assert engine._local_prepared is engine._local_preparing is None
+    assert engine._local_dispatching is engine._local_launch_go is engine._local_waiter is None
+    for secret in ("secret-A", "secret-B", "secret-token-A", "secret-token-B"):
+        assert secret not in local_observation._journal.path.read_text()

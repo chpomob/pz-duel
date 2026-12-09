@@ -929,18 +929,28 @@ def test_p3_callers_wait_for_their_records_when_snapshot_is_writing(
             assert not reply.done()
             # Waiting for the writer releases the engine lock; state remains readable.
             pool.submit(engine.snapshot).result(timeout=1)
-            pool.submit(engine.start_status, "A", lobby).result(timeout=1)
+            waiting.clear()
+            other_reply = pool.submit(engine.start_status, "A", lobby)
+            assert waiting.wait(timeout=1)
+            assert not other_reply.done()
         finally:
             release.set()
         writer.result(timeout=5)
         result = reply.result(timeout=5)
+        other_status = other_reply.result(timeout=5)
     expected = {
         "ready": ["timeout", "ready"],
         "continue": ["timeout", "continue", "go"],
         "status": ["ready", "timeout"],
     }
     assert [r["data"]["start"] for r in start_records(path)] == expected[operation]
-    assert result["timeout_latched"] is (operation != "continue")
+    assert result["timeout_latched"] is False
+    assert result["deadline_expired"] is (operation != "continue")
+    assert result["timeout_missing"] == ([] if operation == "continue" else (
+        ["B"] if operation == "status" else ["A", "B"]))
+    assert other_status["deadline_expired"] is (operation != "continue")
+    assert other_status["go"] == result["go"]
+    assert all(r["data"]["lobby_id"] == lobby for r in start_records(path))
 
 
 @pytest.mark.parametrize("expired_phase", ["readiness", "arrival"])
@@ -1011,7 +1021,8 @@ def test_p3_concurrent_expiration_reads_and_continuations_are_idempotent(coordin
 
     with ThreadPoolExecutor(max_workers=count) as pool:
         statuses = list(pool.map(read, range(count)))
-    assert all(s["timeout_latched"] for s in statuses)
+    assert all(s["deadline_expired"] and not s["timeout_latched"] for s in statuses)
+    assert all(s["timeout_missing"] == ["A", "B"] for s in statuses)
     assert len(start_records(path)) == 1
     barrier = Barrier(count)
 
@@ -1025,7 +1036,16 @@ def test_p3_concurrent_expiration_reads_and_continuations_are_idempotent(coordin
     with ThreadPoolExecutor(max_workers=count) as pool:
         results = list(pool.map(proceed, range(count)))
     assert sum(s is not None for s in results) == 1
-    assert [r["data"]["start"] for r in start_records(path)] == ["timeout", "continue", "go"]
+    forced = next(s for s in results if s is not None)
+    cause = {"cause": "timeout_continuation", "phase": "readiness", "missing": ["A", "B"]}
+    assert forced["degraded_causes"] == [cause] and forced["degraded"]
+    assert forced["explicit_ready"] == {"A": False, "B": False}
+    facts = start_records(path)
+    assert [r["data"]["start"] for r in facts] == ["timeout", "continue", "go"]
+    assert facts[0]["data"] == {
+        "start": "timeout", "lobby_id": lobby, "phase": "readiness", "missing": ["A", "B"]}
+    assert facts[1]["data"] == {"start": "continue", "lobby_id": lobby, **cause}
+    assert all(r["data"]["lobby_id"] == lobby for r in facts)
 
 
 @pytest.mark.parametrize("state", ["idle", "pending", "wrong_lobby", "after_go", "cancelled"])
@@ -1057,29 +1077,41 @@ def test_p3_expiration_during_go_journal_write_suspends_returned_authorization(
     engine, wall, mono, path = coordinator
     lobby = open_coordinator(engine)
     engine.submit_ready("A", lobby)
-    syncing, release = Event(), Event()
+    syncing, release, waiting = Event(), Event(), Event()
     fsync = journal.os.fsync
+    condition_wait = engine._start_written.wait
 
     def blocked_fsync(descriptor):
         syncing.set()
         assert release.wait(timeout=5)
         fsync(descriptor)
 
+    def observed_wait(timeout=None):
+        waiting.set()
+        return condition_wait(timeout)
+
     monkeypatch.setattr(journal.os, "fsync", blocked_fsync)
+    monkeypatch.setattr(engine._start_written, "wait", observed_wait)
     with ThreadPoolExecutor(max_workers=3) as pool:
         submitted = pool.submit(engine.submit_ready, "B", lobby)
         try:
             assert syncing.wait(timeout=5)
             mono.now += engine.go_timing["go_timeout_s"]
             public = pool.submit(engine.snapshot).result(timeout=1)["start"]
-            status = pool.submit(engine.start_status, "A", lobby).result(timeout=1)
-            assert public["timeout_latched"] is status["timeout_latched"] is False
-            assert public["deadline_expired"] is status["deadline_expired"] is True
-            assert public["go"] == status["go"] and status["go"]
-            assert status["launch_authorized"] is True
+            pending_status = pool.submit(engine.start_status, "A", lobby)
+            assert waiting.wait(timeout=1)
+            assert not pending_status.done()
+            assert public["timeout_latched"] is False
+            assert public["deadline_expired"] is True and public["go"]
+            assert pool.submit(engine.snapshot).result(timeout=1)["start"] == public
         finally:
             release.set()
         result = submitted.result(timeout=5)
+        status = pending_status.result(timeout=5)
+    assert public["timeout_latched"] is status["timeout_latched"] is False
+    assert public["deadline_expired"] is status["deadline_expired"] is True
+    assert public["go"] == status["go"] and status["go"]
+    assert status["launch_authorized"] is True
     assert result["timeout_latched"] is False
     assert result["deadline_expired"] is True
     assert result["launch_authorized"] is True and result["go"] == status["go"]
@@ -1109,13 +1141,17 @@ def test_p3_arrivals_before_deadline_complete_without_timeout(coordinator):
     assert [r["data"]["start"] for r in start_records(path)] == ["ready", "ready", "go"]
 
 
-def test_p3_timeout_cancellation_stays_available(coordinator, monkeypatch):
+@pytest.mark.parametrize("expired_phase", ["readiness", "arrival"])
+@pytest.mark.parametrize("expired", [False, True])
+def test_p3_timeout_cancellation_stays_available(coordinator, monkeypatch, expired_phase, expired):
     engine, wall, mono, path = coordinator
     lobby = open_coordinator(engine)
     engine.submit_ready("A", lobby)
-    delivered = engine.submit_ready("B", lobby)
-    mono.now += engine.go_timing["go_timeout_s"]
-    assert engine.snapshot()["start"]["timeout_latched"] is True
+    delivered = engine.submit_ready("B", lobby) if expired_phase == "arrival" else None
+    mono.now += engine.go_timing["go_timeout_s"] - (0 if expired else 1)
+    waiting = engine.snapshot()["start"]
+    assert waiting["deadline_expired"] is expired
+    assert waiting["timeout_latched"] is False
     # No servers exist in this fixture; cancellation still uses the actual local action.
     monkeypatch.setattr(engine._match, "shutdown", lambda: True)
     assert engine.action("cancel")[0] is True
@@ -1125,7 +1161,17 @@ def test_p3_timeout_cancellation_stays_available(coordinator, monkeypatch):
     with pytest.raises(ActionRefused):
         engine.continue_start(lobby)
     # A previously returned go is a fact already delivered, never a mutable revocation.
-    assert delivered["launch_authorized"] is True and delivered["go"]
+    if delivered is not None:
+        assert delivered["launch_authorized"] is True and delivered["go"]
+    for _ in range(3):
+        engine.action("cancel")
+        engine._cancel_state()
+    assert_discarded_start(engine)
+    records = read_journal(path).records
+    assert sum(r["data"].get("start_invalidated", False) for r in records) == 1
+    assert [r["data"]["start"] for r in start_records(path)] == (
+        ["ready"] + (["ready", "go"] if delivered is not None else [])
+        + (["timeout"] if expired else []))
     assert engine._client is None and engine._thread is None
 
 
@@ -1366,6 +1412,8 @@ def assert_discarded_start(engine):
     assert engine._start_mono_origin == engine._start_wall_origin == 0
     assert not engine._go_delivered
     assert not engine._mock_participants and not engine._mock_launched
+    assert engine._local_prepared is engine._local_preparing is None
+    assert engine._local_launch_go is engine._local_dispatching is engine._local_waiter is None
 
 
 @pytest.mark.parametrize("coordinator", [("real", "host"), ("real", "referee")], indirect=True)
@@ -1456,8 +1504,13 @@ def test_p5_termination_discards_live_state_and_new_lobby_is_fresh(
     engine.start_status("A", old)
     engine._mock_participants.add("B")
     engine._mock_launched.add("A")
+    engine._local_prepared = (old, None)
+    engine._local_preparing = engine._local_waiter = old
+    engine._local_dispatching = engine._local_launch_go = engine.state.start.go
     mono.now += engine.go_timing["go_timeout_s"]
-    assert engine.snapshot()["start"]["timeout_latched"]
+    waiting = engine.snapshot()["start"]
+    assert waiting["deadline_expired"] and not waiting["timeout_latched"]
+    assert waiting["degraded_causes"] == [{"cause": "legacy_bypass", "side": "A"}]
     monkeypatch.setattr(engine._match, "shutdown", lambda: True)
     if termination == "cancel":
         assert engine.action("cancel")[0]
@@ -1491,6 +1544,10 @@ def test_p5_termination_discards_live_state_and_new_lobby_is_fresh(
                      "remaining_s": engine.go_timing["go_timeout_s"],
                      "go_poll_s": engine.go_timing["go_poll_s"],
                      "go_request_timeout_s": engine.go_timing["go_request_timeout_s"]}
+    assert engine._arrival_deadline is None and engine._readiness_deadline is not None
+    assert not engine._go_delivered and not engine._mock_participants and not engine._mock_launched
+    assert engine._local_prepared is engine._local_preparing is None
+    assert engine._local_launch_go is engine._local_dispatching is engine._local_waiter is None
     assert engine._share_token and engine._share_token != "secret-token-B"
     if engine._referee():
         assert engine._share_token_a and engine._share_token_a != "secret-token-A"

@@ -318,8 +318,21 @@ def test_p5_invalidation_is_once_secret_free_and_preserves_history(
     engine._change_state(lambda current: setattr(current, "phase", "lobby"))
     old = engine.state.start.lobby_id
     engine._match.observe(A="legacy")
-    engine.continue_start(old)
+    engine.continue_start(old)  # Keep the genuine manual-bypass approval.
+    # Expiry adds evidence without replacing or erasing that exceptional approval.
+    mono = engine._monotonic()
+    monkeypatch.setattr(engine, "_monotonic", lambda: mono)
+    mono = engine._readiness_deadline
+    waiting = engine.snapshot()["start"]
+    assert waiting["deadline_expired"] and not waiting["timeout_latched"]
+    assert waiting["timeout_missing"] == ["B"]
     engine.submit_ready("B", old)
+    mono = engine._arrival_deadline
+    waiting = engine.start_status("B", old)
+    assert waiting["launch_authorized"] and waiting["deadline_expired"]
+    assert waiting["timeout_missing"] == ["B"]
+    assert [r["data"]["start"] for r in read_journal(journal.path).records] == [
+        "bypass", "continue", "timeout", "ready", "go", "timeout"]
     engine._change_state(lambda current: setattr(current, "phase", "running"))
     assert engine.snapshot()["start"]["degraded_causes"] == [
         {"cause": "legacy_bypass", "side": "A"}
@@ -357,6 +370,12 @@ def test_p5_invalidation_is_once_secret_free_and_preserves_history(
     assert [record["n"] for record in records] == list(range(1, len(records) + 1))
     assert SECRET not in journal.path.read_text(encoding="utf-8")
     assert engine.state.start.degraded_causes == []
+    assert engine.state.start.go is engine.state.start.deadline is engine.state.start.remaining_s is None
+    assert not engine.state.start.deadline_expired and engine.state.start.timeout_missing == []
+    assert engine._readiness_deadline is engine._arrival_deadline is None
+    assert not engine._go_delivered
+    assert engine._local_prepared is engine._local_preparing is None
+    assert engine._local_launch_go is engine._local_dispatching is engine._local_waiter is None
 
 
 def test_p5_queued_evidence_keeps_its_original_lobby_and_journal(journal, runtime, monkeypatch, tmp_path):

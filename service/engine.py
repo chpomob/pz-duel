@@ -25,6 +25,7 @@ import threading
 import time
 import uuid
 from collections import deque
+from concurrent.futures import Future
 from contextlib import contextmanager
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import asdict
@@ -2212,6 +2213,12 @@ class Engine:
         self._pending_start_records: deque = deque()
         self._start_writing = False
         self._start_written = threading.Condition(self.lock)
+        # Le producteur garde le résultat de ses lignes, même si un autre fil
+        # les écrit et termine (ou échoue) avant son entrée dans le flush.
+        self._start_record_receipts = threading.local()
+        # Au plus un timeout par phase ; ses lecteurs attendent aussi sa preuve,
+        # même si un snapshot non bloquant l'a confiée à un autre écrivain.
+        self._start_timeout_receipts: list[Future] = []
         # Tenu par toute mesure et toute écriture du premier lancement, sans `self.lock` : deux
         # préflights simultanés se verraient l'un l'autre comme un port occupé, et celui d'un
         # `start` attend ici qu'une installation ait fini, comme `shutdown`.
@@ -2350,6 +2357,7 @@ class Engine:
             go_request_timeout_s=self.go_timing["go_request_timeout_s"],
         )
         self._readiness_deadline = self._arrival_deadline = None
+        self._start_timeout_receipts.clear()
         self._start_mono_origin = self._start_wall_origin = 0.0
         self._go_delivered.clear()
         self._mock_participants.clear()
@@ -2369,10 +2377,10 @@ class Engine:
         """
         if self.state.start.lobby_id is not None and self._match is not None:
             # Preuve de cycle de vie, distincte des transitions readiness/go.
-            self._pending_start_records.append((self._match, {
+            self._enqueue_start_record({
                 "start_invalidated": True,
                 "lobby_id": self.state.start.lobby_id, "cause": cause,
-            }, None))
+            })
         self._reset_start("terminated")
 
     def _open_start(self) -> None:
@@ -2500,35 +2508,81 @@ class Engine:
         """Fige la transition et son match d'origine sous `self.lock`."""
         if self._match is not None:
             data = {**self._start_record(transition), **details}
-            self._pending_start_records.append((self._match, data, side))
+            receipt = self._enqueue_start_record(data, side)
+            if transition == "timeout":
+                self._start_timeout_receipts.append(receipt)
+
+    def _enqueue_start_record(self, data: dict, side: str | None = None) -> Future:
+        """Lie la ligne figée au journal et à son producteur, sous `self.lock`."""
+        receipt = Future()
+        if not hasattr(self._start_record_receipts, "pending"):
+            self._start_record_receipts.pending = []
+        self._start_record_receipts.pending.append(receipt)
+        self._pending_start_records.append((self._match, data, side, receipt))
+        return receipt
 
     def _flush_start_records(self, *, wait: bool = False) -> None:
         # Un snapshot ou une présence peut découvrir un timeout pendant un fsync sans
         # attendre le disque : l'écrivain actif reprend aussi les nouvelles lignes.
-        # L'appel qui a produit des lignes attend leur écriture, même confiée à un autre
-        # fil. Condition.wait libère `self.lock` pendant cette attente.
-        with self._start_written:
-            while wait and self._start_writing:
-                self._start_written.wait()
-            if self._start_writing or not self._pending_start_records:
-                return
-            self._start_writing = True
+        # Un appel wait=True attend ses lignes et en observe les erreurs, même confiées
+        # à un autre fil. Les reçus appartiennent uniquement à ce flush : un appel non
+        # bloquant ne transmet jamais ses erreurs à une opération ultérieure du même fil.
+        # Condition.wait libère `self.lock` pendant cette attente.
+        receipts = getattr(self._start_record_receipts, "pending", [])
+        self._start_record_receipts.pending = []
         try:
-            while True:
+            with self._start_written:
+                while wait and self._start_writing:
+                    self._start_written.wait()
+                if self._start_writing or not self._pending_start_records:
+                    return
+                self._start_writing = True
+            try:
+                while True:
+                    with self.lock:
+                        if not self._pending_start_records:
+                            # La file vide et la libération de l'écrivain sont atomiques.
+                            self._start_writing = False
+                            self._start_written.notify_all()
+                            return
+                        match, data, side, receipt = self._pending_start_records.popleft()
+                    try:
+                        match._record_state(data, side)
+                    except BaseException as exc:
+                        receipt.set_exception(exc)
+                        raise
+                    else:
+                        receipt.set_result(None)
+            except BaseException:
                 with self.lock:
-                    if not self._pending_start_records:
-                        # Libérer le rôle d'écrivain et constater la file vide dans la même
-                        # section empêche qu'une lecture y abandonne sa dernière transition.
-                        self._start_writing = False
-                        self._start_written.notify_all()
-                        return
-                    match, data, side = self._pending_start_records.popleft()
-                match._record_state(data, side)
-        except BaseException:
-            with self.lock:
-                self._start_writing = False
-                self._start_written.notify_all()
-            raise
+                    self._start_writing = False
+                    self._start_written.notify_all()
+                raise
+        finally:
+            # Vider d'abord la file de cet appel, puis observer tous ses résultats
+            # terminés : une ancienne erreur ne doit pas abandonner les nouvelles lignes.
+            if wait:
+                failure = None
+                for receipt in receipts:
+                    if receipt.done():
+                        try:
+                            receipt.result()
+                        except BaseException as exc:
+                            if failure is None:
+                                failure = exc
+                if failure is not None:
+                    raise failure
+
+    def _pending_start_timeouts(self) -> list[Future]:
+        """Sous `self.lock`, capturer les preuves encore confiées à un écrivain.
+
+        Les appels qui les attendent gardent leur résultat. Les erreurs terminées
+        ne sont pas héritées par un nouvel appel, qui peut retenter le lancement.
+        """
+        self._start_timeout_receipts[:] = [
+            receipt for receipt in self._start_timeout_receipts if not receipt.done()
+        ]
+        return list(self._start_timeout_receipts)
 
     def _maybe_issue_go(self) -> bool:
         start = self.state.start
@@ -2598,16 +2652,19 @@ class Engine:
         self._flush_start_records(wait=timed_out)
         # Après chaque écriture lente, recontrôler l'identité avant de remettre le go.
         # Une expiration découverte ici doit être durable, même si le go reste valable.
-        # Les autres lectures restent disponibles lorsqu'un écrivain porte déjà le fait.
+        # Un timeout confié par un autre appel doit lui aussi précéder la réponse.
         while True:
             with self.lock:
                 self._require_start_lobby(side, lobby_id)
                 if invitation_token is not None:
                     self._require_share_authority(side, lobby_id, invitation_token)
-                timed_out = self._reconcile_start()
-                if not timed_out:
+                self._reconcile_start()
+                timeouts = self._pending_start_timeouts()
+                if not timeouts:
                     return self._side_start_status(side, start_contract=start_contract)
             self._flush_start_records(wait=True)
+            for receipt in timeouts:
+                receipt.result()
 
     def continue_start(self, lobby_id: str) -> dict:
         """Décision locale explicite ; jamais une opération offerte aux invitations.
@@ -2656,14 +2713,18 @@ class Engine:
                     self._project_start()
             finally:
                 self._flush_start_records(wait=True)
-            with self.lock:
-                # L'écriture hors verrou peut avoir traversé une invalidation, ou le
-                # décompte autorisé par cette décision. Ce dernier reste un succès.
-                self._require_start_lobby(HOST_SIDE, lobby_id, allow_started=True)
-                self._reconcile_start()
-                result = self.state.start.to_dict()
-            self._flush_start_records()
-            return result
+            while True:
+                with self.lock:
+                    # Chaque écriture, y compris celle de l'expiration découverte après
+                    # le premier flush, précède la validation finale de l'identité.
+                    self._require_start_lobby(HOST_SIDE, lobby_id, allow_started=True)
+                    self._reconcile_start()
+                    timeouts = self._pending_start_timeouts()
+                    if not timeouts:
+                        return self.state.start.to_dict()
+                self._flush_start_records(wait=True)
+                for receipt in timeouts:
+                    receipt.result()
 
     def _side_start_status(self, side: str, *, start_contract: int = 2) -> dict:
         """Select the representation before counting actual delivery of go.
