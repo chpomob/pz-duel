@@ -111,9 +111,13 @@ def test_mock_admission_survives_pump_and_journal_wait(
             assert waits.get(timeout=WAIT_S) == engine.go_timing["go_poll_s"]
             if action == "continue_start":
                 mono.now += engine.go_timing["go_timeout_s"]
-                assert engine.snapshot()["start"]["timeout_latched"]
-                assert engine.action("ready")[0]
+                expired = engine.snapshot()["start"]
+                assert expired["deadline_expired"] and not expired["timeout_latched"]
+                assert expired["pending_decision"] is None
+                engine._prepare_local(expired["lobby_id"])
                 assert engine.action("simulate_join")[0]
+                # Keep A unready so continuation exercises a real readiness force.
+                assert engine.snapshot()["start"]["explicit_ready"] == {"A": False, "B": True}
             else:
                 first = "ready" if action == "simulate_join" else "simulate_join"
                 assert engine.action(first)[0]
@@ -1832,10 +1836,11 @@ def test_p9_delayed_local_work_rechecks_authority(local_host, monkeypatch, barri
                 engine._open_start()
         else:
             mono.now += 12
-            assert engine.snapshot()["start"]["timeout_latched"]
+            start = engine.snapshot()["start"]
+            assert start["deadline_expired"] and not start["timeout_latched"]
         resume.set()
         result.result(5)
-    assert calls == []
+    assert len(calls) == int(invalidation == "timeout")
     if invalidation != "timeout":
         assert engine.state.start.go is None
     if barrier == "preparation" and invalidation != "timeout":
@@ -1848,25 +1853,26 @@ def test_p9_timeout_continuation_renews_same_go_without_relaunch(local_host):
     engine, mono, calls, process = local_host
     assert engine.action("ready")[0]
     mono.now += 12
-    assert engine.snapshot()["start"]["timeout_latched"]
+    assert engine.snapshot()["start"]["deadline_expired"]
     assert calls == []
-    # Late explicit readiness cannot authorize a launch.
+    # Late readiness issues go automatically, without a degraded cause.
     engine.submit_ready("B", engine.state.start.lobby_id)
-    assert engine.state.start.go is None
-    assert engine.action("continue_start")[0]
-    wait_until(lambda: len(calls) == 1, what="degraded go dispatch")
+    assert engine.state.start.go
+    wait_until(lambda: len(calls) == 1, what="late go dispatch")
     go = engine.state.start.go
+    deadline = engine.snapshot()["start"]["deadline"]
     for _ in range(2):
         mono.now += 12
-        assert engine.snapshot()["start"]["timeout_latched"]
-        assert not engine.start_status("B", engine.state.start.lobby_id)["launch_authorized"]
-        assert engine.action("continue_start")[0]
+        assert engine.snapshot()["start"]["deadline_expired"]
+        assert engine.start_status("B", engine.state.start.lobby_id)["launch_authorized"]
+        assert not engine.action("continue_start")[0]
         start = engine.snapshot()["start"]
-        assert not start["timeout_latched"] and start["remaining_s"] == 12
+        assert not start["timeout_latched"] and start["remaining_s"] == 0
+        assert start["deadline"] == deadline
         assert start["go"] == go and not start["start_eligible"]
         assert len(calls) == 1
     assert engine.state.start.explicit_ready == {"A": True, "B": True}
-    assert {"cause": "timeout_continuation", "phase": "readiness", "missing": ["B"]} in engine.state.start.degraded_causes
+    assert not engine.state.start.degraded and engine.state.start.degraded_causes == []
 
 
 def test_p9_referee_has_no_local_readiness_or_launch(local_host):
@@ -1924,13 +1930,14 @@ def test_p9_native_spawn_has_final_atomic_authority_check(local_host, local_obse
             local_observation.observe(**players)
         else:
             mono.now += 12
-            assert engine.snapshot()["start"]["timeout_latched"]
+            start = engine.snapshot()["start"]
+            assert start["deadline_expired"] and not start["timeout_latched"]
         resume.set()
-        assert not answer.result(5)[0]
-    assert not calls
+        assert answer.result(5)[0] is (decision == "timeout")
+    assert len(calls) == int(decision == "timeout")
     if decision == "timeout":
         go = engine.state.start.go
-        assert engine.action("continue_start")[0]
+        assert not engine.action("continue_start")[0]
         assert engine.state.start.go == go and len(calls) == 1
 
 
@@ -1999,7 +2006,7 @@ def test_p9_existing_service_client_receives_go_and_visible_guidance(local_host,
     assert calls == []
 
 
-@pytest.mark.parametrize("retry", ["ready", "continue_start"])
+@pytest.mark.parametrize("retry", ["ready", "open_game"])
 def test_p9_native_spawn_oserror_leaves_same_go_retryable(local_host, monkeypatch, retry):
     from service import engine as engine_module
 
@@ -2022,9 +2029,10 @@ def test_p9_native_spawn_oserror_leaves_same_go_retryable(local_host, monkeypatc
     assert not engine._client_starting
     assert engine.state.start.explicit_ready == {"A": True, "B": True}
     go = engine.state.start.go
-    if retry == "continue_start":
+    if retry == "open_game":
         mono.now += 12
-        assert engine.snapshot()["start"]["timeout_latched"]
+        assert engine.snapshot()["start"]["deadline_expired"]
+        assert not engine.action("continue_start")[0]
     assert engine.action(retry)[0]
     assert engine._client is process and engine._local_launch_go == go
     assert engine.state.start.go == go and len(calls) == 2
@@ -2104,7 +2112,8 @@ def test_p9_action_polling_and_continuation_journal_are_idempotent(local_host, t
             engine.snapshot()
         mono.now += 12
         for _ in range(3):
-            assert engine.snapshot()["start"]["timeout_latched"]
+            start = engine.snapshot()["start"]
+            assert start["deadline_expired"] and not start["timeout_latched"]
         assert engine.action("continue_start")[0]
         for _ in range(3):
             engine.action("open_game")

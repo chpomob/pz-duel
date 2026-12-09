@@ -3059,7 +3059,10 @@ class Engine:
                 raise ActionRefused("préparation du client PZ en cours")
             self._local_preparing = lobby
         try:
-            prepared = self._prepare_local_client()
+            try:
+                prepared = self._prepare_local_client()
+            except OSError as exc:
+                raise ClientLaunchError(str(exc)) from exc
             with self.lock:
                 self._require_start_lobby(HOST_SIDE, lobby)
                 self._local_prepared = (lobby, prepared)
@@ -3102,7 +3105,7 @@ class Engine:
             return self._start_local_after_go(lobby)
         except ActionRefused as exc:
             return False, str(exc)
-        except (ClientLaunchError, OSError) as exc:
+        except ClientLaunchError as exc:
             return self._local_client_error(exc, lobby)
 
     def _continue_start_action(self, admitted_lobby: str | None) -> tuple[bool, str]:
@@ -3132,7 +3135,7 @@ class Engine:
             return self._start_local_after_go(lobby)
         except ActionRefused as exc:
             return False, str(exc)
-        except (ClientLaunchError, OSError) as exc:
+        except ClientLaunchError as exc:
             return self._local_client_error(exc, lobby)
 
     def _start_local_after_go(self, lobby: str) -> tuple[bool, str]:
@@ -3148,7 +3151,15 @@ class Engine:
                 self._local_waiter = lobby
                 threading.Thread(target=self._wait_local_start, args=(lobby,),
                                  name="duel-local-start", daemon=True).start()
-        return True, "préparation enregistrée ; en attente de l'adversaire ou d'une décision de l'hôte"
+            start = self.state.start
+            decision = start.pending_decision is not None or (
+                start.phase == "readiness" and start.deadline_expired
+                and any(not start.effective_ready(side) for side in SIDES)
+            )
+        message = "préparation enregistrée ; en attente de l'adversaire"
+        if decision:
+            message += " ou d'une décision de l'hôte"
+        return True, message
 
     def _wait_local_start(self, lobby: str) -> None:
         try:
@@ -3159,7 +3170,7 @@ class Engine:
                     return
         except ActionRefused:
             pass
-        except (ClientLaunchError, OSError) as exc:
+        except ClientLaunchError as exc:
             self._local_client_error(exc, lobby)
         finally:
             with self.lock:
@@ -3174,7 +3185,7 @@ class Engine:
             raise ActionRefused("client PZ déjà connecté ou démarrage terminé")
         if (self._referee() or start.go != go or not go
                 or start.pending_decision is not None):
-            raise ActionRefused("lancement local en attente d'une autorisation valide ou d'une décision de l'hôte")
+            raise ActionRefused("lancement local en attente d'une autorisation valide")
 
     def _dispatch_local_client(self, lobby: str) -> tuple[bool, str] | None:
         # Observer un processus peut être lent. Aucune autorisation prise avant cette
@@ -3209,39 +3220,59 @@ class Engine:
             password = self.state.config["host_password"]
             address = self.state.config["host_address"]
         try:
+            # L'inspection peut avoir découvert une expiration. Écrire hors verrou ;
+            # l'autorité sera de nouveau contrôlée après cette attente, avant spawn.
+            self._flush_start_records(wait=True)
             script, folder = found
             args = [NO_STEAM_FLAG, "+connect", address, "+password", password]
-            if self._managed_client_dispatch:
-                # Le spawn réel et la dernière validation sont atomiques face à cancel.
-                # L'observation du processus dans launch_client reste hors verrou.
-                def dispatch(spawn):
+            try:
+                if self._managed_client_dispatch:
+                    # Le spawn réel et la dernière validation sont atomiques face à cancel.
+                    # L'observation du processus dans launch_client reste hors verrou.
+                    def dispatch(spawn):
+                        with self.lock:
+                            self._require_local_go(lobby, go)
+                            if self._local_dispatching != go or self._local_launch_go is not None:
+                                raise ActionRefused("lancement local déjà effectué")
+                            client = spawn()
+                            # Le processus existe avant son observation lente. Le conserver
+                            # dès le spawn évite un second client si le lobby est remplacé
+                            # pendant cette observation et que sa réservation est effacée.
+                            self._client = client
+                            self._local_launch_go = go
+                            self._go_delivered.add(HOST_SIDE)
+                            return client
+                    client = self._client_launcher(script, args, cwd=folder, dispatch=dispatch)
+                else:
+                    # Le lanceur injecté représente l'opération de dispatch complète.
                     with self.lock:
                         self._require_local_go(lobby, go)
-                        if self._local_dispatching != go or self._local_launch_go is not None:
-                            raise ActionRefused("lancement local déjà effectué")
-                        client = spawn()
                         self._local_launch_go = go
                         self._go_delivered.add(HOST_SIDE)
-                        return client
-                client = self._client_launcher(script, args, cwd=folder, dispatch=dispatch)
-            else:
-                # Le lanceur injecté représente l'opération de dispatch complète.
-                with self.lock:
-                    self._require_local_go(lobby, go)
-                    self._local_launch_go = go
-                    self._go_delivered.add(HOST_SIDE)
-                client = self._client_launcher(script, args, cwd=folder)
-        except (ClientLaunchError, OSError) as exc:
-            return self._local_client_error(exc, lobby)
+                    client = self._client_launcher(script, args, cwd=folder)
+            except (ClientLaunchError, OSError) as exc:
+                return self._local_client_error(exc, lobby)
+            message = f"client PZ lancé sans Steam : vérifiez en jeu la connexion à {address}"
+            with self.lock:
+                # Conserver aussi le processus injecté avant tout contrôle ou I/O
+                # susceptible de refuser le résultat d'un ancien lobby.
+                if not self._managed_client_dispatch:
+                    self._client = client
+                self._require_start_lobby(HOST_SIDE, lobby, allow_started=True)
+                if self.state.start.go == go and not self._referee():
+                    self.state.log(message)
         finally:
             with self.lock:
                 if self.state.start.lobby_id == lobby and self._local_dispatching == go:
                     self._local_dispatching = None
-        message = f"client PZ lancé sans Steam : vérifiez en jeu la connexion à {address}"
+            # La dernière autorisation native peut elle-même constater l'expiration.
+            # Une panne du journal reste observable, sans devenir une panne de PZ.
+            self._flush_start_records(wait=True)
         with self.lock:
-            self._client = client
-            if self.state.start.lobby_id == lobby:
-                self.state.log(message)
+            # L'écriture aussi peut traverser une invalidation : aucun succès ancien.
+            self._require_start_lobby(HOST_SIDE, lobby, allow_started=True)
+            if self.state.start.go != go or self._referee():
+                return True, self._already_launched()[1]
         return True, message
 
     @property

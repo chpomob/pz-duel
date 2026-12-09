@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
-from threading import Barrier
+from threading import Barrier, Event
 from types import SimpleNamespace
 
 import pytest
@@ -14,7 +14,8 @@ from service.engine import ActionRefused, _SideShare
 from service.state import MatchState, StartView
 from test_guest_launcher import observable_binary  # noqa: F401
 from test_phase4 import (  # noqa: F401
-    coordinator, local_host, local_observation, open_coordinator, start_records, start_timing,
+    coordinator, local_host, local_observation, open_coordinator, restart_coordinator,
+    start_records, start_timing,
 )
 from test_share import (  # noqa: F401
     port_of, ready_body, start_json, start_request, start_share,
@@ -937,3 +938,592 @@ def test_p4_concurrent_continuations_and_reads_record_one_decision(coordinator, 
     assert approval["data"] == {"start": "continue", "lobby_id": lobby, **(
         {"cause": "bypass_continuation"} if decision == "bypass" else cause)}
     assert engine._client is None and engine._thread is None
+
+
+@pytest.fixture
+def native_local(local_host, local_observation, monkeypatch):
+    """Use native dispatch/authorization, doubling only OS creation and observation."""
+    from service import engine as module
+
+    engine, mono, calls, process = local_host
+    engine.go_timing["go_timeout_s"] = 120
+    engine._match = local_observation
+    monkeypatch.setattr(local_observation, "shutdown", lambda: True)
+    with engine.lock:
+        engine._open_start()
+    engine._managed_client_dispatch = True
+    engine._client_launcher = module.launch_client
+    monkeypatch.setattr(module, "_spawn_detached", lambda *args: calls.append(args) or process)
+
+    def running(timeout):
+        raise module.subprocess.TimeoutExpired("client", timeout)
+
+    process.wait = running
+    yield engine, mono, calls, process
+    engine._match = None
+
+
+def hold_local_work(engine, monkeypatch, barrier):
+    entered, resume = Event(), Event()
+    if barrier == "native":
+        launch = engine._client_launcher
+
+        def delayed(*args, dispatch, **kwargs):
+            def authorize(spawn):
+                entered.set()
+                assert resume.wait(5)
+                return dispatch(spawn)
+            return launch(*args, dispatch=authorize, **kwargs)
+
+        monkeypatch.setattr(engine, "_client_launcher", delayed)
+    else:
+        name = {"preparation": "_prepare_local_client", "process": "_client_alive",
+                "dispatch": "_dispatch_local_client"}[barrier]
+        original = getattr(engine, name)
+
+        def delayed(*args, **kwargs):
+            # In particular, retain a process observation made BEFORE the delay.
+            if barrier == "process":
+                result = original(*args, **kwargs)
+            entered.set()
+            assert resume.wait(5)
+            return result if barrier == "process" else original(*args, **kwargs)
+
+        monkeypatch.setattr(engine, name, delayed)
+    return entered, resume
+
+
+@pytest.mark.parametrize("mode", ["host", "referee"])
+@pytest.mark.parametrize("barrier", ["preparation", "process", "dispatch", "native"])
+@pytest.mark.parametrize("outcome", ["expiry", "cancel", "rematch", "shutdown", "connected", "complete"])
+def test_p5_local_barriers_preserve_only_current_authority(
+    native_local, local_observation, monkeypatch, mode, barrier, outcome,
+):
+    engine, mono, calls, _ = native_local
+    lobby = engine.state.start.lobby_id
+    # Let work enter each real barrier, including final native authorization. Referee
+    # selection while work waits must revoke the local path as well as future actions.
+    engine.submit_ready("B", lobby)
+    entered, resume = hold_local_work(engine, monkeypatch, barrier)
+    with ThreadPoolExecutor(8) as pool:
+        answer = pool.submit(engine.action, "ready")
+        try:
+            assert entered.wait(5)
+            assert calls == []
+            if mode == "referee":
+                engine._change_state(lambda current: current.config.update(mode=mode))
+                assert not engine.action("ready")[0]
+            mono.now += 120
+            expired = engine.snapshot()["start"]
+            assert expired["deadline_expired"] and not expired["timeout_latched"]
+            assert not expired["degraded"] and expired["pending_decision"] is None
+            if outcome == "cancel":
+                assert engine.action("cancel")[0]
+                engine.action("cancel")
+            elif outcome == "rematch":
+                local_observation.enter_phase("over")
+                new = restart_coordinator(engine, monkeypatch, rematch=True)
+                assert new != lobby
+            elif outcome == "shutdown":
+                assert engine.shutdown()
+            elif outcome in ("connected", "complete"):
+                local_observation.observe(A="manual-A", **({"B": "manual-B"} if outcome == "complete" else {}))
+                if outcome == "complete":
+                    local_observation.observe(A=None)
+            # Reads and concurrent protected actions remain safe while the work waits.
+            fresh = engine.snapshot()["start"]
+            assert calls == []
+            concurrent = [pool.submit(engine.action, "ready") for _ in range(6)] if outcome == "expiry" else [
+                pool.submit(engine.snapshot) for _ in range(6)]
+        finally:
+            resume.set()
+        answer.result(5)
+        for future in concurrent:
+            future.result(5)
+    expected = int(mode == "host" and outcome == "expiry")
+    assert len(calls) == expected
+    if outcome == "expiry":
+        go = engine.state.start.go
+        for _ in range(12):
+            engine.action("ready")
+            engine.action("open_game")
+            engine.action("continue_start")
+            engine.start_status("B", lobby)
+        assert engine.state.start.go == go and len(calls) == expected
+        facts = start_records(local_observation._journal.path)
+        assert sum(r["data"]["start"] == "go" for r in facts) == 1
+        assert not any(r["data"]["start"] == "continue" for r in facts)
+    elif outcome in ("cancel", "rematch", "shutdown"):
+        assert not answer.result()[0]
+        assert engine.snapshot()["start"] == fresh
+        assert engine._local_prepared is engine._local_preparing is None
+        assert engine._local_dispatching is engine._local_launch_go is engine._local_waiter is None
+        assert engine._client is None
+        invalidated = [r for r in local_observation._journal.path.read_text().splitlines()
+                       if '"start_invalidated"' in r and lobby in r]
+        assert len(invalidated) == 1
+
+
+@pytest.mark.parametrize("mode", ["host", "referee"])
+@pytest.mark.parametrize("barrier", ["preparation", "process", "dispatch", "native"])
+def test_p5_referee_never_enters_local_launch_work(native_local, monkeypatch, mode, barrier):
+    engine, mono, calls, _ = native_local
+    engine._change_state(lambda current: current.config.update(mode=mode))
+    entered, resume = hold_local_work(engine, monkeypatch, barrier)
+    if mode == "host":
+        # The host case actually crosses this barrier; referee refusal precedes it.
+        engine.submit_ready("B", engine.state.start.lobby_id)
+    with ThreadPoolExecutor(8) as pool:
+        answer = pool.submit(engine.action, "ready")
+        try:
+            if mode == "host":
+                assert entered.wait(5)
+            else:
+                assert not answer.result(5)[0]
+                assert not entered.is_set()
+                for side in ("A", "B"):
+                    engine.submit_ready(side, engine.state.start.lobby_id)
+            mono.now += 120
+            assert engine.snapshot()["start"]["deadline_expired"]
+            assert calls == []
+            polls = [pool.submit(engine.start_status, "B", engine.state.start.lobby_id) for _ in range(12)]
+        finally:
+            resume.set()
+        answer.result(5)
+        for future in polls:
+            future.result(5)
+        list(pool.map(lambda _: engine.action("ready"), range(12)))
+    assert len(calls) == int(mode == "host")
+    if mode == "referee":
+        assert not entered.is_set()
+        assert engine._local_prepared is engine._local_dispatching is engine._local_launch_go is None
+
+
+@pytest.mark.parametrize("elapsed", [0, 120])
+@pytest.mark.parametrize("decision", ["normal", "bypass"])
+def test_p5_local_wait_guidance_mentions_only_actionable_decisions(local_host, local_observation, elapsed, decision):
+    engine, mono, calls, _ = local_host
+    if decision == "bypass":
+        local_observation.observe(B="manual-B")
+    mono.now += elapsed
+    ok, message = engine.action("ready")
+    assert ok and calls == []
+    actionable = decision == "bypass" or elapsed >= 120
+    assert ("décision de l'hôte" in message) is actionable
+
+
+@pytest.mark.parametrize("termination", ["cancel", "rematch", "shutdown", "expiry"])
+@pytest.mark.parametrize("barrier", ["observation", "journal"])
+def test_p5_spawn_handle_survives_slow_observation_without_stale_result(
+    native_local, local_observation, monkeypatch, termination, barrier,
+):
+    from service import engine as module
+
+    engine, mono, calls, process = native_local
+    old = engine.state.start.lobby_id
+    engine.submit_ready("B", old)
+    entered, resume = Event(), Event()
+
+    if barrier == "observation":
+        def observe(timeout):
+            entered.set()
+            assert resume.wait(5)
+            raise module.subprocess.TimeoutExpired("client", timeout)
+
+        process.wait = observe
+    else:
+        launch, record = engine._client_launcher, local_observation._record_state
+
+        def late_launch(*args, **kwargs):
+            mono.now += 120  # Final native authority check queues arrival expiry.
+            return launch(*args, **kwargs)
+
+        def delayed_record(data, side=None):
+            if data.get("start") == "timeout":
+                entered.set()
+                assert resume.wait(5)
+            return record(data, side)
+
+        monkeypatch.setattr(engine, "_client_launcher", late_launch)
+        monkeypatch.setattr(local_observation, "_record_state", delayed_record)
+    with ThreadPoolExecutor(1) as pool:
+        answer = pool.submit(engine.action, "ready")
+        try:
+            assert entered.wait(5) and len(calls) == 1
+            # Retain the process during both observation and final journal I/O.
+            assert engine._client is process
+            if termination == "cancel":
+                assert engine.action("cancel")[0]
+            elif termination == "shutdown":
+                assert engine.shutdown()
+            elif termination == "rematch":
+                local_observation.enter_phase("over")
+                new = restart_coordinator(engine, monkeypatch, rematch=True)
+                if barrier == "observation":
+                    engine.submit_ready("B", new)
+                    assert engine.action("ready")[0]
+                    assert engine._local_launch_go == engine.state.start.go
+            else:
+                mono.now += 120
+                assert engine.snapshot()["start"]["deadline_expired"]
+            fresh = engine.snapshot()["start"]
+        finally:
+            resume.set()
+        assert answer.result(5)[0] is (termination == "expiry")
+    assert engine._client is process and len(calls) == 1
+    assert engine.snapshot()["start"] == fresh
+    if termination == "rematch" and barrier == "journal":
+        engine.submit_ready("B", new)
+        assert engine.action("ready")[0]
+        assert engine._local_launch_go == engine.state.start.go
+        assert len(calls) == 1
+
+
+@pytest.mark.parametrize("mode", ["host", "referee"])
+@pytest.mark.parametrize("barrier,phase", [
+    ("preparation", "arrival"), ("process", "readiness"), ("dispatch", "readiness"),
+])
+def test_p5_local_work_can_cross_either_independent_window(
+    native_local, monkeypatch, mode, barrier, phase,
+):
+    engine, mono, calls, _ = native_local
+    lobby = engine.state.start.lobby_id
+    if phase == "arrival":
+        engine.submit_ready("A", lobby)
+        engine.submit_ready("B", lobby)
+    entered, resume = hold_local_work(engine, monkeypatch, barrier)
+    with ThreadPoolExecutor(1) as pool:
+        answer = pool.submit(engine.action, "ready")
+        try:
+            assert entered.wait(5)
+            if mode == "referee":
+                engine._change_state(lambda current: current.config.update(mode=mode))
+            before = engine.snapshot()["start"]
+            assert before["phase"] == phase
+            mono.now += 120
+            expired = engine.snapshot()["start"]
+            assert expired["deadline_expired"]
+            assert expired["deadline"] == before["deadline"]
+            assert calls == []
+            if phase == "readiness":
+                assert expired["go"] is None
+                engine.submit_ready("B", lobby)
+                fresh = engine.snapshot()["start"]
+                assert fresh["go"] and fresh["remaining_s"] == 120
+        finally:
+            resume.set()
+        answer.result(5)
+    assert len(calls) == int(mode == "host")
+    facts = start_records(engine._match._journal.path)
+    assert sum(r["data"]["start"] == "go" for r in facts) == 1
+    assert [r["data"] for r in facts if r["data"]["start"] == "timeout"] == [{
+        "start": "timeout", "lobby_id": lobby, "phase": phase,
+        "missing": ["B"] if phase == "readiness" else ["A", "B"],
+    }]
+    assert not engine.state.start.degraded
+
+
+@pytest.mark.parametrize("mode", ["host", "referee"])
+@pytest.mark.parametrize("retry", ["ready", "open_game", "waiter"])
+def test_p5_native_oserror_retry_and_polling_keep_same_expired_go(
+    native_local, monkeypatch, mode, retry,
+):
+    from service import engine as module
+
+    engine, mono, calls, process = native_local
+    engine._change_state(lambda current: current.config.update(mode=mode))
+    lobby = engine.state.start.lobby_id
+    engine.submit_ready("B", lobby)
+
+    def spawn(*args):
+        calls.append(args)
+        if len(calls) == 1:
+            raise OSError(11, "temporarily unavailable")
+        return process
+
+    monkeypatch.setattr(module, "_spawn_detached", spawn)
+    assert not engine.action("ready")[0]
+    if mode == "referee":
+        engine.submit_ready("A", lobby)
+    assert engine._client is engine._local_launch_go is engine._local_dispatching is None
+    go = engine.state.start.go
+    deadline = engine.snapshot()["start"]["deadline"]
+    mono.now += 120
+    with ThreadPoolExecutor(12) as pool:
+        replies = list(pool.map(lambda _: engine.start_status("B", lobby), range(12)))
+    assert all(r["go"] == go and r["launch_authorized"] and r["deadline_expired"] for r in replies)
+    assert len(calls) == int(mode == "host")
+    assert not engine.action("continue_start")[0]
+    if retry == "waiter":
+        # Deterministic direct execution of the production waiter with its real status
+        # and dispatch calls. A referee's stale waiter must refuse before spawning.
+        monkeypatch.setattr(engine._stop, "wait", lambda _: False)
+        engine._wait_local_start(lobby)
+    else:
+        with ThreadPoolExecutor(12) as pool:
+            list(pool.map(lambda _: engine.action(retry), range(12)))
+    assert len(calls) == (2 if mode == "host" else 0)
+    assert engine._client is (process if mode == "host" else None)
+    assert engine.state.start.go == go
+    assert engine.snapshot()["start"]["deadline"] == deadline
+    assert engine._local_dispatching is engine._local_waiter is None
+    facts = start_records(engine._match._journal.path)
+    assert [r["data"]["start"] for r in facts].count("go") == 1
+    assert [r["data"]["start"] for r in facts].count("timeout") == 1
+    assert not any(r["data"]["start"] == "continue" for r in facts)
+
+
+@pytest.mark.parametrize("change", ["cancel", "rematch", "shutdown", "go", "referee"])
+def test_p5_injected_launcher_retains_process_after_authority_changes(local_host, monkeypatch, change):
+    engine, _, calls, process = local_host
+    lobby = engine.state.start.lobby_id
+    engine.submit_ready("B", lobby)
+    entered, resume = Event(), Event()
+    launch = engine._client_launcher
+
+    def delayed_launch(*args, **kwargs):
+        client = launch(*args, **kwargs)
+        entered.set()
+        assert resume.wait(5)
+        return client
+
+    monkeypatch.setattr(engine, "_client_launcher", delayed_launch)
+    with ThreadPoolExecutor(1) as pool:
+        answer = pool.submit(engine.action, "ready")
+        try:
+            assert entered.wait(5) and len(calls) == 1
+            if change == "cancel":
+                assert engine.action("cancel")[0]
+            elif change == "shutdown":
+                assert engine.shutdown()
+            elif change == "rematch":
+                engine._change_state(lambda current: setattr(current, "phase", "over"))
+                new = restart_coordinator(engine, monkeypatch, rematch=True)
+                engine.submit_ready("B", new)
+            elif change == "go":
+                engine._change_state(lambda current: setattr(current.start, "go", "f" * 32))
+            else:
+                engine._change_state(lambda current: current.config.update(mode="referee"))
+            fresh = engine.snapshot()["start"]
+        finally:
+            resume.set()
+        ok, message = answer.result(5)
+    assert engine._client is process and engine._client_alive()
+    assert engine.snapshot()["start"] == fresh
+    assert ok is (change in ("go", "referee"))
+    if ok:
+        assert "client PZ déjà lancé" in message
+    if change == "rematch":
+        assert engine.action("ready")[0]
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("change", ["go", "referee"])
+def test_p5_managed_spawn_reports_existing_client_after_authority_changes(native_local, change):
+    from service import engine as module
+
+    engine, _, calls, process = native_local
+    lobby = engine.state.start.lobby_id
+    engine.submit_ready("B", lobby)
+
+    def observe(timeout):
+        assert engine._client is process
+        if change == "go":
+            engine._change_state(lambda current: setattr(current.start, "go", "f" * 32))
+        else:
+            engine._change_state(lambda current: current.config.update(mode="referee"))
+        raise module.subprocess.TimeoutExpired("client", timeout)
+
+    process.wait = observe
+    ok, message = engine.action("ready")
+    assert ok and "client PZ déjà lancé" in message
+    assert engine._client is process and len(calls) == 1
+    assert engine._local_launch_go is not None
+    assert "A" in engine._go_delivered
+    engine.action("ready")
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("entry", ["ready", "open_game", "continue_start", "waiter"])
+@pytest.mark.parametrize("stage", ["before_spawn", "after_spawn"])
+def test_p5_local_journal_oserror_is_not_a_launch_failure(
+    native_local, local_observation, monkeypatch, entry, stage,
+):
+    engine, mono, calls, process = native_local
+    lobby = engine.state.start.lobby_id
+    engine.submit_ready("B", lobby)
+    if entry == "continue_start":
+        mono.now += 120  # A real missing-readiness force, before the arrival window.
+    elif entry == "waiter":
+        engine._prepare_local(lobby)
+        engine.submit_ready("A", lobby)
+        monkeypatch.setattr(engine._stop, "wait", lambda _: False)
+
+    record = local_observation._record_state
+
+    def fail_arrival_timeout(data, side=None):
+        if data.get("start") == "timeout" and data.get("phase") == "arrival":
+            raise OSError("arrival journal unavailable")
+        return record(data, side)
+
+    monkeypatch.setattr(local_observation, "_record_state", fail_arrival_timeout)
+    name = "_client_alive" if stage == "before_spawn" else "_client_launcher"
+    original = getattr(engine, name)
+
+    def cross_deadline(*args, **kwargs):
+        mono.now += 120
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(engine, name, cross_deadline)
+    with pytest.raises(OSError, match="arrival journal unavailable"):
+        if entry == "waiter":
+            engine._wait_local_start(lobby)
+        else:
+            engine.action(entry)
+    assert engine._local_dispatching is engine._local_waiter is None
+    logs = [row["msg"] for row in engine.snapshot()["logs"]]
+    assert not any("lancez PZ à la main" in message for message in logs)
+    assert len(calls) == int(stage == "after_spawn")
+    if stage == "after_spawn":
+        assert engine._client is process
+        assert engine._local_launch_go == engine.state.start.go
+        assert any("client PZ lancé sans Steam" in message for message in logs)
+    else:
+        assert engine._client is engine._local_launch_go is None
+    monkeypatch.setattr(engine, name, original)
+    monkeypatch.setattr(local_observation, "_record_state", record)
+    go = engine.state.start.go
+    assert engine.action("ready")[0] is (stage == "before_spawn")
+    assert len(calls) == 1 and engine.state.start.go == go
+
+
+def test_p5_native_spawn_and_final_check_share_cancellation_lock(native_local, monkeypatch):
+    from service import engine as module
+
+    engine, _, calls, process = native_local
+    lobby = engine.state.start.lobby_id
+    engine.submit_ready("B", lobby)
+    checked, cancel_requested, observed, resume = Event(), Event(), Event(), Event()
+    require_go = engine._require_local_go
+
+    def checked_authority(*args):
+        require_go(*args)
+        if engine._local_dispatching is not None:
+            checked.set()
+
+    def spawn(*args):
+        assert checked.is_set()
+        # Both the final check and OS creation must be in the same critical section.
+        assert engine.lock._is_owned()
+        assert cancel_requested.wait(5)
+        assert engine.state.start.lobby_id == lobby
+        calls.append(args)
+        return process
+
+    def observe(timeout):
+        observed.set()
+        assert resume.wait(5)
+        raise module.subprocess.TimeoutExpired("client", timeout)
+
+    def cancel():
+        cancel_requested.set()
+        return engine.action("cancel")
+
+    monkeypatch.setattr(engine, "_require_local_go", checked_authority)
+    monkeypatch.setattr(module, "_spawn_detached", spawn)
+    process.wait = observe
+    with ThreadPoolExecutor(2) as pool:
+        answer = pool.submit(engine.action, "ready")
+        try:
+            assert checked.wait(5)
+            cancelled = pool.submit(cancel)
+            assert cancelled.result(5)[0]
+            assert observed.wait(5)
+            assert engine.snapshot()["start"]["phase"] == "terminated"
+        finally:
+            resume.set()
+        assert not answer.result(5)[0]
+    assert len(calls) == 1 and engine._client is process
+    assert engine._local_dispatching is engine._local_launch_go is None
+
+
+@pytest.mark.parametrize("barrier", ["preparation", "process", "dispatch", "native"])
+def test_p5_dispatch_discovered_expiry_is_durable_without_polling(native_local, monkeypatch, barrier):
+    engine, mono, calls, _ = native_local
+    lobby = engine.state.start.lobby_id
+    engine.submit_ready("B", lobby)
+    entered, resume = hold_local_work(engine, monkeypatch, barrier)
+    with ThreadPoolExecutor(1) as pool:
+        answer = pool.submit(engine.action, "ready")
+        try:
+            assert entered.wait(5)
+            mono.now += 120
+            # No snapshot or status call: the local path must discover and write expiry.
+        finally:
+            resume.set()
+        assert answer.result(5)[0]
+    assert len(calls) == 1
+    facts = start_records(engine._match._journal.path)
+    assert [r["data"] for r in facts if r["data"]["start"] == "timeout"] == [{
+        "start": "timeout", "lobby_id": lobby,
+        "phase": "readiness" if barrier == "preparation" else "arrival",
+        "missing": ["A"] if barrier == "preparation" else ["A", "B"],
+    }]
+
+
+@pytest.mark.parametrize("outcome", ["expiry", "cancel", "rematch", "shutdown", "journal_error"])
+def test_p5_local_dispatch_rechecks_after_expiry_journal_io(
+    native_local, local_observation, monkeypatch, outcome,
+):
+    engine, mono, calls, _ = native_local
+    lobby = engine.state.start.lobby_id
+    engine.submit_ready("B", lobby)
+    inspected, inspect_resume = hold_local_work(engine, monkeypatch, "process")
+    writing, write_resume = Event(), Event()
+    record = local_observation._record_state
+
+    def delayed_record(data, side=None):
+        if data.get("start") == "timeout":
+            writing.set()
+            assert write_resume.wait(5)
+            if outcome == "journal_error":
+                raise RuntimeError("timeout journal unavailable")
+        return record(data, side)
+
+    monkeypatch.setattr(local_observation, "_record_state", delayed_record)
+    with ThreadPoolExecutor(1) as pool:
+        answer = pool.submit(engine.action, "ready")
+        try:
+            assert inspected.wait(5)
+            go = engine.state.start.go
+            mono.now += 120
+            inspect_resume.set()
+            assert writing.wait(5)
+            waiting = engine.snapshot()["start"]
+            assert waiting["deadline_expired"] and waiting["go"] == go
+            assert calls == []
+            if outcome == "cancel":
+                assert engine.action("cancel")[0]
+            elif outcome == "rematch":
+                local_observation.enter_phase("over")
+                assert restart_coordinator(engine, monkeypatch, rematch=True) != lobby
+            elif outcome == "shutdown":
+                assert engine.shutdown()
+            elif outcome == "expiry":
+                mono.now += 120
+            fresh = engine.snapshot()["start"]
+        finally:
+            inspect_resume.set()
+            write_resume.set()
+        if outcome == "journal_error":
+            with pytest.raises(RuntimeError, match="timeout journal unavailable"):
+                answer.result(5)
+        else:
+            assert answer.result(5)[0] is (outcome == "expiry")
+    assert len(calls) == int(outcome == "expiry")
+    assert engine._local_dispatching is None
+    assert engine.snapshot()["start"] == fresh
+    facts = start_records(local_observation._journal.path)
+    assert sum(r["data"]["start"] == "timeout" for r in facts) == int(outcome != "journal_error")
+    assert sum(r["data"]["start"] == "go" for r in facts) == 1
+    assert not any(r["data"]["start"] == "continue" for r in facts)
