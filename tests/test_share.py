@@ -2191,21 +2191,35 @@ def test_p6_strict_routes_and_verbs(start_share, method, suffix):
     assert not any(engine.state.start.explicit_ready.values())
 
 
-def test_p6_timeout_latch_late_readiness_and_arrival_renewal(start_share):
+@pytest.mark.parametrize("side", ["A", "B"])
+def test_p6_timeout_latch_late_readiness_and_arrival_renewal(start_share, side):
     engine, mono, _ = start_share
     mono.now += 12
-    status = start_json(start_request(engine, method="POST", body=ready_body(engine)))
-    assert status["timeout_latched"] and status["explicit_ready"]
+    status = start_json(start_request(
+        engine, side, method="POST", body=ready_body(engine, side)))
+    # Default HTTP callers receive the legacy projection; the P2 coordinator
+    # still requires continuation of its internal timeout latch.
+    assert status["timeout_latched"] is False and status["timeout_missing"] == []
+    assert "deadline_expired" not in status and status["explicit_ready"]
+    assert status["phase"] == "readiness" and status["remaining_s"] == 0
+    assert engine.state.start.timeout_latched
+    assert engine.state.start.timeout_missing == ["A", "B"]
     assert not status["launch_authorized"] and engine.state.start.go is None
     engine.continue_start(engine.state.start.lobby_id)
-    go = start_json(start_request(engine))["go"]
+    go = start_json(start_request(engine, side))["go"]
     assert go
     mono.now += 12
-    status = start_json(start_request(engine))
-    assert status["timeout_latched"] and not status["launch_authorized"] and status["go"] is None
+    status = start_json(start_request(engine, side))
+    assert status["timeout_latched"] is False and status["timeout_missing"] == []
+    assert "deadline_expired" not in status
+    assert status["phase"] == "arrival" and status["remaining_s"] == 0
+    assert engine.state.start.timeout_latched
+    assert engine.state.start.timeout_missing == ["A", "B"]
+    assert not status["launch_authorized"] and status["go"] is None
     engine.continue_start(engine.state.start.lobby_id)
-    status = start_json(start_request(engine))
+    status = start_json(start_request(engine, side))
     assert status["go"] == go and status["remaining_s"] == 12
+    assert status["launch_authorized"] and not engine.state.start.timeout_latched
     assert status["go_poll_s"] == 0.25 and status["go_request_timeout_s"] == 2
 
 

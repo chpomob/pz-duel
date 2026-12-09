@@ -269,6 +269,12 @@ LAUNCHER_CHECK_REFUSED = "launcher_check refusé : true ou false attendu"
 LOGGER = logging.getLogger(__name__)
 
 
+def _validate_start_contract(start_contract: int) -> None:
+    """Reject unknown representations and values that merely compare equal to 1 or 2."""
+    if type(start_contract) is not int or start_contract not in (1, 2):
+        raise ValueError("start_contract must be the integer 1 or 2")
+
+
 class _SideShare:
     """Façade d'un écouteur : camp, lobby et autorité capturés à son ouverture."""
 
@@ -283,15 +289,19 @@ class _SideShare:
             self._engine._require_share_authority(self._side, self._lobby, self._token)
             return self._engine.side_launcher(self._side)
 
-    def submit_ready(self) -> dict:
+    def submit_ready(self, *, start_contract: int = 1) -> dict:
         try:
-            return self._engine.submit_ready(self._side, self._lobby, invitation_token=self._token)
+            return self._engine.submit_ready(
+                self._side, self._lobby, invitation_token=self._token, start_contract=start_contract
+            )
         except ActionRefused:
             raise LauncherRefused(INVITE_CLOSED) from None
 
-    def start_status(self) -> dict:
+    def start_status(self, *, start_contract: int = 1) -> dict:
         try:
-            return self._engine.start_status(self._side, self._lobby, invitation_token=self._token)
+            return self._engine.start_status(
+                self._side, self._lobby, invitation_token=self._token, start_contract=start_contract
+            )
         except ActionRefused:
             raise LauncherRefused(INVITE_CLOSED) from None
 
@@ -2544,7 +2554,10 @@ class Engine:
             raise ActionRefused("start invitation unavailable")
         self._require_start_lobby(side, lobby_id)
 
-    def submit_ready(self, side: str, lobby_id: str, *, invitation_token: str | None = None) -> dict:
+    def submit_ready(
+        self, side: str, lobby_id: str, *, invitation_token: str | None = None,
+        start_contract: int = 2,
+    ) -> dict:
         """Préparation explicite idempotente du camp déjà autorisé par l'appelant.
 
         Ni présence ni processus ne valent préparation. Mutation et éventuel go sont
@@ -2552,6 +2565,7 @@ class Engine:
         verrou ; la file conserve leur ordre. `_ready_lock` sérialise les soumissions,
         qui attendent leurs écritures avant de répondre, même si un autre fil les porte.
         """
+        _validate_start_contract(start_contract)
         with self._ready_lock:
             with self.lock:
                 self._require_start_lobby(side, lobby_id)
@@ -2566,10 +2580,16 @@ class Engine:
             self._flush_start_records(wait=True)
             # Le fsync a pu traverser l'échéance : ne pas rendre l'autorisation calculée
             # avant cette attente. La préparation explicite reste, elle, enregistrée.
-            return self.start_status(side, lobby_id, invitation_token=invitation_token)
+            return self.start_status(
+                side, lobby_id, invitation_token=invitation_token, start_contract=start_contract
+            )
 
-    def start_status(self, side: str, lobby_id: str, *, invitation_token: str | None = None) -> dict:
+    def start_status(
+        self, side: str, lobby_id: str, *, invitation_token: str | None = None,
+        start_contract: int = 2,
+    ) -> dict:
         """Projection réutilisable par le partage, après son contrôle d'invitation."""
+        _validate_start_contract(start_contract)
         with self.lock:
             self._require_start_lobby(side, lobby_id)
             if invitation_token is not None:
@@ -2584,7 +2604,7 @@ class Engine:
             if invitation_token is not None:
                 self._require_share_authority(side, lobby_id, invitation_token)
             timed_out = self._reconcile_start()
-            status = self._side_start_status(side)
+            status = self._side_start_status(side, start_contract=start_contract)
         if not status["launch_authorized"]:
             self._flush_start_records(wait=timed_out)
         return status
@@ -2649,15 +2669,30 @@ class Engine:
             self._flush_start_records()
             return result
 
-    def _side_start_status(self, side: str) -> dict:
+    def _side_start_status(self, side: str, *, start_contract: int = 2) -> dict:
+        """Select the representation before counting actual delivery of go.
+
+        HTTP-facing facades default to legacy; direct callers use the current view.
+        Legacy expiry belongs only to the reconciled active window: a fresh arrival
+        window after readiness expiry can still authorize the same invitation.
+        """
+        _validate_start_contract(start_contract)
         start = self.state.start
         authorized = bool(
             start.go and start.phase == "arrival"
             and not start.timeout_latched and start.pending_decision is None
         )
-        if authorized:
+        status = start.for_side(side, launch_authorized=authorized)
+        if start_contract == 1:
+            status.pop("deadline_expired")
+            status["timeout_latched"] = False
+            status["timeout_missing"] = []
+            if start.phase in ("readiness", "arrival") and start.remaining_s == 0:
+                status["go"] = None
+                status["launch_authorized"] = False
+        if status["launch_authorized"]:
             self._go_delivered.add(side)
-        return start.for_side(side, launch_authorized=authorized)
+        return status
 
     # -- arrêt sur inactivité (P9F4) -----------------------------------------
     def heartbeat(self) -> None:

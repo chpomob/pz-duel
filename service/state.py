@@ -57,8 +57,12 @@ class StartView:
     `deadline` désigne l'échéance de la phase active en secondes Unix (UTC), ou `None`
     sans échéance active ; aucune valeur monotone interne n'est publiée. Les clients
     utilisent `remaining_s`, calculé par le service, pour afficher le temps restant
-    sans dépendre de leur horloge locale. Un timeout reste verrouillé jusqu'à la décision
-    de l'hôte, avec ses camps manquants. Les causes dégradées publiques portent un motif
+    sans dépendre de leur horloge locale. `deadline_expired` est destiné à décrire
+    l'expiration informative de la phase active. À P2, le moteur conserve encore
+    le verrou de timeout : `timeout_latched` peut être vrai en contrat 2 et bloquer
+    le départ. Le contrat 1 normalise ce champ à faux. P3 supprimera ce verrou
+    et renseignera `deadline_expired` sans bloquer le départ.
+    Les causes dégradées publiques portent un motif
     et, si applicable, un camp ; jetons d'invitation, mots de passe et autorité restent
     dans le moteur. Elles persistent pendant le match actif. À la terminaison, le
     moteur remplace toute la vue (identité comprise) ; le journal conserve l'historique.
@@ -71,6 +75,7 @@ class StartView:
     go: str | None = None
     deadline: float | None = None
     remaining_s: float | None = None
+    deadline_expired: bool = False
     timeout_latched: bool = False
     timeout_missing: list = field(default_factory=list)
     pending_decision: dict | None = None
@@ -99,8 +104,8 @@ class StartView:
         """Condition du coordinateur ; contrat et sondes restent à vérifier par le match."""
         return bool(
             self.go and self.phase in ("arrival", "complete")
-            and not self.timeout_latched and self.pending_decision is None
-            and all(self.connected.values())
+            and self.pending_decision is None
+            and all(self.connected[side] for side in ("A", "B"))
             and self.readiness_approved()
         )
 

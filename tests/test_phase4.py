@@ -186,6 +186,7 @@ def initial_start() -> dict:
         "go": None,
         "deadline": None,
         "remaining_s": None,
+        "deadline_expired": False,
         "timeout_latched": False,
         "timeout_missing": [],
         "pending_decision": None,
@@ -1598,7 +1599,7 @@ def test_p8_generated_gate_reopens_real_latch_and_rejects_rematch(
         def current():
             operation = engine.submit_ready if service.calls[-1][0] == "POST" else engine.start_status
             try:
-                return operation("B", lobby, invitation_token=token)
+                return operation("B", lobby, invitation_token=token, start_contract=1)
             except ActionRefused:
                 return 410, {"ok": False, "error": "invitation_expired"}
 
