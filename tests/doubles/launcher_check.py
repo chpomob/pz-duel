@@ -7,6 +7,7 @@ Python du contrôle ne prouverait que lui-même.
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import os
 import re
@@ -18,6 +19,7 @@ import traceback
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import ModuleType
 from urllib.parse import urlsplit
 
 import pytest
@@ -25,6 +27,27 @@ import pytest
 CODE_REFUSED = b"This is not the code of this file."
 COMMAND = re.compile(rb'-Command "(.*)"\r\n')
 RUN_TIMEOUT_S = 60
+LEGACY_REVISION = "aa8681f883b7e640a14388a164acd2dd0f1d6c5e"
+LEGACY_OBJECT = LEGACY_REVISION + ":service/guest_launcher.py"
+LEGACY_SOURCE_SHA256 = "14a247d2da22287b0d35238808edbc0d9c1788ced1eb144ea3da26c16437ef56"
+
+
+def load_legacy_generator():
+    """Read the fixed git object, never import or fall back to today's generator."""
+    root = Path(__file__).resolve().parents[2]
+    try:
+        result = subprocess.run(["git", "show", LEGACY_OBJECT], cwd=root,
+                                capture_output=True, check=True, timeout=10)
+    except (OSError, subprocess.SubprocessError) as error:
+        raise RuntimeError(f"Required launcher history unavailable: {LEGACY_OBJECT}; "
+                           "use a full-history checkout") from error
+    digest = hashlib.sha256(result.stdout).hexdigest()
+    if digest != LEGACY_SOURCE_SHA256:
+        raise AssertionError(f"Historical launcher source digest mismatch: {LEGACY_OBJECT}")
+    module = ModuleType("phase4_guest_launcher")
+    module.__file__ = LEGACY_OBJECT
+    exec(compile(result.stdout, LEGACY_OBJECT, "exec"), module.__dict__)
+    return module
 
 
 def client_aborted(error):
@@ -377,7 +400,8 @@ class StartService:
 
 def run_embedded_check(
     launcher: bytes, typed: str, folder: Path, *, service=None, wall_offset_s=None,
-    culture=None, timeout_s=RUN_TIMEOUT_S, interrupt_wait=False, elapsed_clock=None
+    culture=None, timeout_s=RUN_TIMEOUT_S, interrupt_wait=False, elapsed_clock=None,
+    unchanged=False,
 ) -> subprocess.CompletedProcess[bytes]:
     """Lance le `.bat` comme `cmd` le ferait après `set /p`, sur un poste sans le jeu."""
     pwsh = shutil.which("powershell.exe" if os.name == "nt" else "pwsh")
@@ -392,15 +416,21 @@ def run_embedded_check(
         with StartService() as local:
             return run_embedded_check(launcher, typed, folder, service=local,
                                       wall_offset_s=wall_offset_s, culture=culture, timeout_s=timeout_s,
-                                      interrupt_wait=interrupt_wait, elapsed_clock=elapsed_clock)
-    from service.guest_launcher import launcher_code
+                                      interrupt_wait=interrupt_wait, elapsed_clock=elapsed_clock,
+                                      unchanged=unchanged)
+    if unchanged:
+        # Compatibility evidence executes the already frozen bytes and command.
+        # In particular, do not route/re-hash them with today's launcher helpers.
+        assert wall_offset_s is culture is elapsed_clock is None and not interrupt_wait
+    else:
+        from service.guest_launcher import launcher_code
 
-    routed = service.launcher(launcher)
-    if "".join(typed.split()).lower() == launcher_code(launcher):
-        code = launcher_code(routed)
-        characters = iter(code.upper() if typed == typed.upper() else code)
-        typed = "".join(char if char.isspace() else next(characters) for char in typed)
-    launcher = routed
+        routed = service.launcher(launcher)
+        if "".join(typed.split()).lower() == launcher_code(launcher):
+            code = launcher_code(routed)
+            characters = iter(code.upper() if typed == typed.upper() else code)
+            typed = "".join(char if char.isspace() else next(characters) for char in typed)
+        launcher = routed
     bat = folder / "pz-duel-join.bat"
     bat.write_bytes(launcher)
     profile = folder / "profile"

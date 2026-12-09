@@ -517,6 +517,12 @@ until it has been run, those boxes stay open — and the documents say so.
 
 ## Tests
 
+Run the suite from a full-history Git checkout. The P11 launcher compatibility tests
+load `service/guest_launcher.py` from commit `aa8681f883b7e640a14388a164acd2dd0f1d6c5e`
+and verify its SHA-256 digest. Missing history causes a test error; there is no fallback
+to the current generator. For a shallow clone, run `git fetch --unshallow` first;
+for a source tarball, use a full Git clone instead.
+
 ```bash
 python3 -m pytest -q                          # without the game (about 2,000 tests, ~2 min 30)
 python3.12 -m pytest -q                       # declared version floor

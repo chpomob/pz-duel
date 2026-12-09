@@ -25,6 +25,7 @@ import pytest
 from doubles.fake_server import compile_windows_client, plan_windows_client
 from doubles.launcher_check import (
     CODE_REFUSED, DelayedBody, StartService, compile_observable_client, observable_client,
+    LEGACY_OBJECT, load_legacy_generator,
     legacy_start_status, run_embedded_check as _run_embedded_check, start_status,
 )
 from doubles.waiting import WAIT_S
@@ -61,6 +62,81 @@ INVITATION = {
     "go_request_timeout_s": 5,
     "guest_wait_s": 900,
 }
+
+# Independent phase-4 context: adding the new ninth key here must fail generation.
+LEGACY_INVITATION = {
+    "side": "B", "lobby_id": "a" * 32, "token": "b" * 32,
+    "ready_url": f"http://{ADDRESS}:18765/" + "b" * 32 + "/ready",
+    "status_url": f"http://{ADDRESS}:18765/" + "b" * 32 + "/start",
+    "go_timeout_s": 120, "go_poll_s": .25, "go_request_timeout_s": 2,
+}
+
+
+@pytest.fixture
+def legacy_generator():
+    return load_legacy_generator()
+
+
+def frozen_legacy_launcher(generator, invitation, origin, check):
+    """Prepare loopback data once; retain every emitted script byte from the git object.
+
+    The historical generator refuses loopback invitation hosts, so the existing
+    harness routes only WAIT's URL data before freezing the file and its code.
+    """
+    from types import SimpleNamespace
+
+    assert set(invitation) == set(LEGACY_INVITATION) and len(invitation) == 8
+    emitted = generator.build_launcher(ADDRESS, 17271, PASSWORD, MOD_SRC,
+                                       check=check, invitation=invitation)
+    assert emitted == generator.build_launcher(ADDRESS, 17271, PASSWORD, MOD_SRC,
+                                               check=check, invitation=invitation)
+    frozen = StartService.launcher(SimpleNamespace(origin=origin), emitted)
+    expected = generator.POWERSHELL if check else generator.POWERSHELL_DIRECT
+    for raw in (emitted, frozen):
+        script = raw.split(b"::PZDUEL-SCRIPT\r\n", 1)[1].split(b"::PZDUEL-DATA\r\n", 1)[0]
+        assert script == expected.replace("\n", "\r\n").encode("ascii") + b"\r\n"
+    before, after = lines_of(emitted), lines_of(frozen)
+    assert len(before) == len(after)
+    assert [a for a, b in zip(before, after) if a != b] == [
+        next(line for line in before if line.startswith(b"::PZDUEL-WAIT "))]
+    context = context_of(frozen)
+    assert set(context) == set(LEGACY_INVITATION)
+    assert context == {**invitation, **{
+        key: origin + urlsplit(invitation[key]).path for key in ("ready_url", "status_url")}}
+    return frozen
+
+
+@pytest.mark.parametrize("check", [False, True])
+def test_p11_historical_generator_provenance_and_emitted_script(
+    legacy_generator, monkeypatch, check,
+):
+    def forbidden(*args, **kwargs):
+        pytest.fail("Compatibility bytes must never use the current generator")
+
+    monkeypatch.setattr(guest_launcher, "build_launcher", forbidden)
+    assert legacy_generator.__file__ == LEGACY_OBJECT
+    assert legacy_generator.build_launcher.__code__.co_filename == LEGACY_OBJECT
+    assert legacy_generator is not guest_launcher
+    frozen = frozen_legacy_launcher(legacy_generator, LEGACY_INVITATION,
+                                    "http://127.0.0.1:18765", check)
+    assert legacy_generator.launcher_code(frozen) == hashlib.sha256(frozen).hexdigest()[:16]
+    assert (b"function Test-Code" in frozen) is check
+    assert b"deadline_expired" not in frozen and b"guest_wait_s" not in frozen
+
+
+@pytest.mark.parametrize("failure", ["missing-history", "different-source"])
+def test_p11_historical_generator_has_no_fallback(monkeypatch, failure):
+    def read_object(command, **options):
+        assert command == ["git", "show", LEGACY_OBJECT]
+        if failure == "missing-history":
+            raise subprocess.CalledProcessError(128, command)
+        return subprocess.CompletedProcess(command, 0, stdout=b"raise RuntimeError('wrong source')")
+
+    monkeypatch.setattr("doubles.launcher_check.subprocess.run", read_object)
+    error, message = ((RuntimeError, "Required launcher history unavailable.*full-history checkout")
+                      if failure == "missing-history" else (AssertionError, "source digest mismatch"))
+    with pytest.raises(error, match=message):
+        load_legacy_generator()
 
 
 def invitation_at(address):
@@ -1370,6 +1446,29 @@ def assert_guest_failure(done, args, mod, before, *, unavailable=False, limit=Fa
         assert b"guest wait limit" in output
     for secret in (PASSWORD, INVITATION["token"], INVITATION["lobby_id"]):
         assert secret.encode() not in done.stdout + done.stderr
+
+
+@pytest.mark.parametrize("check", [False, True])
+@pytest.mark.parametrize("operation", ["POST", "GET"])
+def test_p11_new_launcher_rejects_missing_deadline_expired(
+    port, tmp_path, gate_guest, check, operation,
+):
+    service, args = gate_guest
+    mod, before = posix_guest_mod(tmp_path)
+    reply = legacy_start_status()
+    assert set(start_status()) - set(reply) == {"deadline_expired"}
+    (service.posts if operation == "POST" else service.gets).append(reply)
+    done = execute_gate(gate_launcher(port, check), tmp_path, service)
+    assert done.returncode == 1, (done.stdout, done.stderr)
+    assert launches(args) == [] and mod_fingerprint(mod) == before
+    assert b"compatible contract-2 readiness service" in done.stdout
+    assert b"host" in done.stdout.lower()
+    assert stages_of(tmp_path) == []
+    assert [call[0] for call in service.calls] == (
+        ["POST"] if operation == "POST" else ["POST", "GET"])
+    for headers in service.request_headers:
+        assert [(key.lower(), value) for key, value in headers
+                if key.lower() == "x-pzduel-start-contract"] == [("x-pzduel-start-contract", "2")]
 
 
 @pytest.mark.parametrize("check", [False, True])

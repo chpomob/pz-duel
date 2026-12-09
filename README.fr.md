@@ -536,6 +536,13 @@ plus bas ; tant qu'elle n'a pas été déroulée, ces cases restent ouvertes, et
 
 ## Tests
 
+Lancez la suite depuis un clone Git avec l'historique complet. Les tests de compatibilité
+du lanceur P11 chargent `service/guest_launcher.py` depuis le commit
+`aa8681f883b7e640a14388a164acd2dd0f1d6c5e` et vérifient son empreinte SHA-256.
+Un historique manquant provoque une erreur de test, sans recours au générateur actuel.
+Pour un clone superficiel, lancez d'abord `git fetch --unshallow` ; pour une archive
+des sources, utilisez plutôt un clone Git complet.
+
 ```bash
 python3 -m pytest -q                          # sans le jeu (environ 2 000 tests, ~2 min 30)
 python3.12 -m pytest -q                       # plancher de version déclaré
