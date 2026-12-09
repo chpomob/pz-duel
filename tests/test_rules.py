@@ -8,11 +8,15 @@ règle déclenchée est un élément rendu par `feed`.
 from __future__ import annotations
 
 import json
+import pickle
+import sys
 from pathlib import Path
+from types import MappingProxyType
 
 import pytest
 
 from service import rules
+from service.engine import Engine
 from service.journal import Journal, read_journal
 from service.rules import RuleEvaluator, load_effects, load_runtime, load_table
 
@@ -88,6 +92,89 @@ def test_load_runtime_accepts_go_timing(tmp_path, monkeypatch, runtime, values):
     loaded = rules.load_runtime()
     assert rules.go_timing_seconds(loaded) == (values or GO_DEFAULTS)
     assert loaded["upnp"]["request_timeout_s"] == 3
+
+
+def test_guest_wait_shipped_default_and_existing_timings(runtime):
+    assert rules.GUEST_WAIT_DEFAULT_S == 900
+    assert rules.GUEST_WAIT_MAX_S == 3600
+    assert runtime["guest_wait_s"] == rules.GUEST_WAIT_DEFAULT_S
+    assert rules.guest_wait_seconds(runtime) == rules.GUEST_WAIT_DEFAULT_S
+    assert rules.GO_TIMING_DEFAULTS == GO_DEFAULTS
+    assert rules.go_timing_seconds(runtime) == GO_DEFAULTS
+    assert runtime["countdown_s"] == 3
+
+
+GUEST_WAIT_VALUES = [{}, {"guest_wait_s": 0.05}, {"guest_wait_s": 900}, {"guest_wait_s": 3600}]
+INVALID_GUEST_DURATIONS = [
+    *INVALID_GO_DURATIONS,
+    pytest.param(3600.01, id="above-maximum"),
+    pytest.param("secret-guest-value", id="secret-string"),
+]
+
+
+@pytest.mark.parametrize("values", GUEST_WAIT_VALUES, ids=["missing", "fraction", "default", "maximum"])
+@pytest.mark.parametrize("source", ["loaded", "mock", "real"])
+def test_guest_wait_accepts_values_without_mutation(tmp_path, monkeypatch, runtime, source, values):
+    runtime.pop("guest_wait_s", None)
+    for key in GO_DEFAULTS:
+        runtime.pop(key)
+    runtime.update(values)
+    before = json.dumps(runtime).encode("utf-8")
+    supplied = MappingProxyType(runtime)
+    expected = values.get("guest_wait_s", rules.GUEST_WAIT_DEFAULT_S)
+    assert rules.guest_wait_seconds(supplied) == expected
+    if source == "loaded":
+        path = tmp_path / "runtime.json"
+        path.write_bytes(before)
+        monkeypatch.setattr(rules, "RUNTIME_PATH", path)
+        resolved = rules.load_runtime()
+        assert path.read_bytes() == before
+    else:
+        engine = Engine(source, runtime=supplied, matches_dir=tmp_path / "matches")
+        assert engine.guest_wait_s == expected
+        assert engine.runtime is supplied
+        assert engine.go_timing == GO_DEFAULTS
+        resolved = engine.runtime
+    assert rules.guest_wait_seconds(resolved) == expected
+    assert rules.go_timing_seconds(resolved) == GO_DEFAULTS
+    assert resolved["countdown_s"] == 3
+    assert json.dumps(dict(resolved)).encode("utf-8") == before
+    assert json.dumps(runtime).encode("utf-8") == before
+
+
+@pytest.mark.parametrize("value", INVALID_GUEST_DURATIONS)
+@pytest.mark.parametrize("source", ["validator", "loaded", "mock", "real"])
+def test_guest_wait_rejects_invalid_values(tmp_path, monkeypatch, runtime, source, value):
+    runtime["guest_wait_s"] = value
+    before = pickle.dumps(runtime)
+    supplied = MappingProxyType(runtime)
+    if source == "loaded":
+        path = tmp_path / "runtime.json"
+        # Exercise real JSON parsing even for an integer beyond the digit limit.
+        # Injected cases retain the normal limit to catch accidental repr calls.
+        digit_limit = sys.get_int_max_str_digits()
+        try:
+            sys.set_int_max_str_digits(0)
+            encoded = json.dumps(runtime)
+            path.write_text(encoded, encoding="utf-8")
+            monkeypatch.setattr(rules, "RUNTIME_PATH", path)
+            with pytest.raises(rules.TableError, match="guest_wait_s") as refused:
+                rules.load_runtime()
+        finally:
+            sys.set_int_max_str_digits(digit_limit)
+        assert path.read_text(encoding="utf-8") == encoded
+    else:
+        with pytest.raises(rules.TableError, match="guest_wait_s") as refused:
+            if source == "validator":
+                rules.guest_wait_seconds(supplied)
+            else:
+                Engine(source, runtime=supplied, matches_dir=tmp_path / "matches")
+    message = str(refused.value)
+    assert "secret-guest-value" not in message
+    assert "reçu" not in message
+    assert len(message) < 150
+    assert pickle.dumps(runtime) == before
+    assert not (tmp_path / "matches").exists()
 
 
 def make_table(*rule_list: dict, modifiers: dict | None = None) -> dict:

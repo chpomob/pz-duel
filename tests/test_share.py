@@ -25,6 +25,7 @@ from test_contract import Lobby
 from test_guest_launcher import run_embedded_check
 from test_match import Duel, launcher_checked  # noqa: F401
 from test_modes import FastClock, settle, wait_phase
+from test_preflight import free_ports
 from test_snapshots import PLAYER_PASSWORD, engine_rig, free_port  # noqa: F401
 from service import engine as engine_module
 from service.api import CONNECTIONS_MAX, LAUNCHER_NAME, make_server
@@ -895,6 +896,11 @@ def test_p9f18_option_gives_back_the_code_and_the_same_join_line(engine_rig, mon
         assert word in checked, word
     leave_lobby(rig)
 
+    # These ephemeral control ports were released by the fixture before the first
+    # start. They can be claimed meanwhile; only the game port belongs to JOIN.
+    fresh_ports = free_ports(rig.runtime)
+    for side, ports in fresh_ports.items():
+        rig.runtime["ports"][side]["rcon"] = ports["rcon"]
     state = start_lobby(rig, password=PLAYER_PASSWORD, launcher_check=False)
     direct = engine.guest_launcher()
     assert state["config"]["launcher_check"] is False

@@ -69,6 +69,7 @@ from .rules import (
     MatchCore,
     TableError,
     go_timing_seconds,
+    guest_wait_seconds,
     idle_quit_seconds,
     load_effects,
     load_runtime,
@@ -2165,6 +2166,7 @@ class Engine:
         self.runtime = load_runtime() if runtime is None else runtime
         # Valider aussi les mappings injectés, avant toute préparation du duel.
         self.go_timing = go_timing_seconds(self.runtime)
+        self.guest_wait_s = guest_wait_seconds(self.runtime)
         self.effects = load_effects() if effects is None else effects
         self.matches_dir = MATCHES_DIR if matches_dir is None else Path(matches_dir)
         self._proofs = HookProofs(

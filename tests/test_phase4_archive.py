@@ -29,6 +29,15 @@ def git_paths(*args: str) -> list[str]:
     return sorted(normalized_path(path) for path in paths)
 
 
+def git_blob(revision: str, path: str) -> bytes:
+    result = subprocess.run(
+        ["git", "show", f"{revision}:{path}"], cwd=ROOT, capture_output=True,
+    )
+    if result.returncode:
+        pytest.fail(f"Historical Git blob unavailable: {revision}:{path}")
+    return result.stdout
+
+
 @pytest.mark.parametrize("path", ["tests/test_share.py", r"tests\test_share.py"])
 def test_archive_paths_have_the_same_spelling_on_every_platform(path):
     assert normalized_path(path) == "tests/test_share.py"
@@ -132,16 +141,25 @@ def test_p21_reviewed_tree_integrity_and_scope():
     audit = json.loads(report.split('<!-- P21-GATE\n', 1)[1].split('\n-->', 1)[0])
     plan = (root / 'docs/campaigns/phase4/plan.md').read_text(encoding='utf-8')
     assert audit['status'] == 'blocked' and 'P19: BLOCKED' in plan
-    changed = set(git_paths('diff', '--name-only', audit['base'], '--'))
+    # reviewed_head precedes P21's implementation. The recorded digests and CI
+    # results pin validated_implementation, which also includes that reviewed head.
+    revision = audit['validated_implementation']
+    for ancestor in (audit['base'], audit['reviewed_head']):
+        result = subprocess.run(
+            ['git', 'merge-base', '--is-ancestor', ancestor, revision],
+            cwd=root, capture_output=True,
+        )
+        assert result.returncode == 0, f'Historical Git ancestry unavailable: {ancestor} -> {revision}'
+    changed = set(git_paths('diff', '--name-only', audit['base'], revision, '--'))
     assert changed == {normalized_path(path) for path in audit['reviewed_paths']}
     def tree_digest(*folders):
-        paths = git_paths('ls-files', '--', *folders)
-        return hashlib.sha256(b''.join(p.encode() + b'\0' + (root / p).read_bytes() + b'\0' for p in paths)).hexdigest()
-    assert tree_digest('service', 'ui', 'mods') == audit['production_sha256']
-    assert tree_digest('tests') == audit['tests_sha256']
+        paths = git_paths('ls-tree', '-r', '--name-only', revision, '--', *folders)
+        return hashlib.sha256(b''.join(p.encode() + b'\0' + git_blob(revision, p) + b'\0' for p in paths)).hexdigest()
+    assert tree_digest('service', 'ui', 'mods') == audit['production_sha256'], 'Historical production tree differs'
+    assert tree_digest('tests') == audit['tests_sha256'], 'Historical tests tree differs'
     assert {'P17', 'P18', 'P19-RUNNER', 'P19-ALLOWLIST'} <= set(audit['blockers'])
     assert 'AC18: INCOMPLETE' in report and 'Actual attempts executed: 0 / 3' in report
-    assert not any(x in changed for x in git_paths('ls-files', '.github', 'packaging', 'service/presets', 'service/effects.json'))
+    assert not any(x in changed for x in git_paths('ls-tree', '-r', '--name-only', revision, '--', '.github', 'packaging', 'service/presets', 'service/effects.json'))
     def test_names(source):
         return {node.name for node in ast.walk(ast.parse(source)) if isinstance(node, ast.FunctionDef) and node.name.startswith('test_')}
     spec = (root / 'docs/campaigns/phase4/spec.md').read_text(encoding='utf-8')
@@ -149,10 +167,25 @@ def test_p21_reviewed_tree_integrity_and_scope():
     missing = set()
     for path in sorted(changed):
         if path.startswith('tests/') and path.endswith('.py'):
-            old = subprocess.run(['git', 'show', audit['base'] + ':' + path], cwd=ROOT, capture_output=True, encoding='utf-8')
-            if old.returncode == 0:
-                missing.update(path + '::' + name for name in test_names(old.stdout) - test_names((root / path).read_text(encoding='utf-8')))
+            old_paths = git_paths('ls-tree', '--name-only', audit['base'], '--', path)
+            if old_paths:
+                old = git_blob(audit['base'], path).decode('utf-8')
+                reviewed = git_blob(revision, path).decode('utf-8')
+                missing.update(path + '::' + name for name in test_names(old) - test_names(reviewed))
     assert missing - allowed == set(audit['non_allowlisted_renames'])
+
+
+@pytest.mark.parametrize('path, tree', [('service/rules.py', 'production'), ('tests/test_share.py', 'tests')])
+def test_p21_frozen_integrity_rejects_altered_blobs(monkeypatch, path, tree):
+    read_blob = git_blob
+
+    def altered_blob(revision, name):
+        blob = read_blob(revision, name)
+        return blob + b'\n# altered historical blob\n' if name == path else blob
+
+    monkeypatch.setitem(globals(), 'git_blob', altered_blob)
+    with pytest.raises(AssertionError, match=f'Historical {tree} tree differs'):
+        test_p21_reviewed_tree_integrity_and_scope()
 
 
 def test_archive_traceability_selectors_exist():

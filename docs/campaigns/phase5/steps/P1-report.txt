@@ -1,0 +1,54 @@
+P1 review fix round 2
+
+A1 — Report the default-suite failure.
+The preceding round's full suite failed at
+tests/test_phase4_archive.py::test_p21_reviewed_tree_integrity_and_scope.
+The post-fix gate also failed at
+tests/test_share.py::test_p9f18_option_gives_back_the_code_and_the_same_join_line
+because a reused ephemeral RCON port was occupied on the second lobby start.
+The gate reported 2 failed, 4596 passed and 6 skipped.
+
+A2 — Named guest-wait bounds.
+Round 1 already introduced GUEST_WAIT_DEFAULT_S = 900 and
+GUEST_WAIT_MAX_S = 3600. The validator uses both constants, including the
+upper-bound error message. Existing tests pin their values and the shipped
+runtime default. The focused validation below confirms the change remains valid.
+
+GATE-VERIFICATION — Fix both reported failures.
+The archive test now reads historical paths, exact blob bytes and removed test
+names from explicit revisions. It retains all recorded digests, scope checks,
+allowlists, blocked status, live archive hashes and selector checks, and adds
+ancestry verification.
+Two added regressions prove altered historical production/test blob streams fail.
+
+Manifest correction required when implementing the historical-tree check:
+reviewed_head (7c3310de5c4e68a10545d66af4be4b10cfca4c67) predates the P21
+implementation and matches neither recorded P21 digest nor its path manifest.
+The same unchanged manifest's validated_implementation
+(de0c3fac56cd00bbc48c90bc22d4a7842d79bfd3) matches both digests and the exact
+reviewed_paths set. The test uses this revision and verifies that reviewed_head
+and base are its ancestors. No historical campaign artifact or hash was edited.
+This advances the necessary archive-test repair from P17 to resolve the gate
+requested in this review round.
+
+The launcher test now allocates fresh private RCON ports before its second
+lobby. Its game ports, JOIN equality, optional-code assertions, distinct lobby
+authorities and mod-byte equality assertions are retained. The change addresses
+the fixture's stale ephemeral-port reuse without relaxing the real preflight.
+
+Validation:
+Environment: Linux, CPython 3.14.7.
+- Focused rules, loader, archive, launcher and stdlib checks: 467 passed.
+- Original launcher test before the change: 50 isolated repetitions passed;
+  the gate's second failure was intermittent.
+- Deterministic check reclaiming the former B RCON port after cancellation:
+  the fixed launcher test passes; restoring stale-port reuse fails at the
+  second preflight as expected. Logs for the expected failure:
+  /tmp/pz-duel-phase5-p1-stale-rcon-regression.log.
+- Missing historical revision: fails with a message naming the Git blob.
+- Altered archived BRIEF.md in a temporary fixture: rejected by its live hash
+  check. Historical campaign files on disk remain unchanged.
+- git diff --check: passed.
+- Full .venv/bin/python -m pytest -q -p no:cacheprovider:
+  4600 passed, 6 skipped in 853.82s (0:14:13), exit 0. No failures remain.
+  Log: /tmp/pz-duel-phase5-p1-fix2-pytest.log.

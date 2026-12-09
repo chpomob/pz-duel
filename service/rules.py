@@ -207,6 +207,7 @@ def load_runtime() -> dict:
     with open(RUNTIME_PATH, encoding="utf-8") as fh:
         runtime = json.load(fh)
     go_timing_seconds(runtime)
+    guest_wait_seconds(runtime)
     return runtime
 
 
@@ -237,6 +238,28 @@ def go_timing_seconds(runtime: Mapping[str, Any]) -> dict[str, float]:
             _fail("runtime.json", key, "nombre strictement positif attendu")
         timings[key] = float(value)
     return timings
+
+
+GUEST_WAIT_DEFAULT_S = 900
+GUEST_WAIT_MAX_S = 3600
+
+
+def guest_wait_seconds(runtime: Mapping[str, Any]) -> float:
+    """Budget invité indépendant, fini et dans ]0, 3600] ; ne modifie pas le runtime."""
+    key = "guest_wait_s"
+    value = runtime.get(key, GUEST_WAIT_DEFAULT_S)
+    if type(value) is not int and type(value) is not float:
+        _fail("runtime.json", key, "nombre attendu")
+    try:
+        finite = math.isfinite(value)
+    except OverflowError:
+        finite = False
+    if not finite:
+        _fail("runtime.json", key, "nombre fini attendu")
+    if not 0 < value <= GUEST_WAIT_MAX_S:
+        _fail("runtime.json", key,
+              f"nombre strictement positif et au plus égal à {GUEST_WAIT_MAX_S} attendu")
+    return float(value)
 
 
 # Arrêt sur inactivité (P9F4) : la valeur livrée quand `runtime.json` ne la donne pas.
