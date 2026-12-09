@@ -767,6 +767,7 @@ def test_p3_late_readiness_latches_before_mutation_and_continues_once(
 
 @pytest.mark.parametrize("start_timing", [{}, GO_OVERRIDES], indirect=True)
 def test_p3_arrival_continuations_renew_from_decision_and_keep_go(coordinator, start_timing):
+    # Historical selector name: arrival continuation is refused and its window stays fixed.
     engine, wall, mono, path = coordinator
     lobby = open_coordinator(engine)
     budget = engine.go_timing["go_timeout_s"]
@@ -774,53 +775,41 @@ def test_p3_arrival_continuations_renew_from_decision_and_keep_go(coordinator, s
     go = engine.submit_ready("B", lobby)["go"]
     engine.start_status("A", lobby)
     readiness_deadline = engine._readiness_deadline
+    arrival_deadline = engine._arrival_deadline
+    deadline = engine.snapshot()["start"]["deadline"]
     engine._match.observe(A="arrived-A")
-    for renewal in range(2):
-        mono.now += budget - 1
-        assert engine.start_status("B", lobby)["remaining_s"] == 1
-        assert engine.start_status("B", lobby)["go"] == go
-        mono.now += 1
+    mono.now += budget - 1
+    assert engine.start_status("B", lobby)["remaining_s"] == 1
+    for elapsed in (1, 17, budget):
+        mono.now += elapsed
+        # A refused continuation must still discover an independently due timeout.
+        with pytest.raises(ActionRefused):
+            engine.continue_start(lobby)
         status = engine.start_status("B", lobby)
         public = engine.snapshot()["start"]
         assert status["phase"] == "arrival"
-        assert status["timeout_latched"] is True and status["remaining_s"] == 0
+        assert status["deadline_expired"] and not status["timeout_latched"]
+        assert status["remaining_s"] == 0 and status["deadline"] == deadline
         assert status["timeout_missing"] == ["B"]
-        assert status["pending_decision"] == {
-            "cause": "timeout", "phase": "arrival", "missing": ["B"]
-        }
-        assert status["go"] is None and status["launch_authorized"] is False
-        # The issued go remains historical fact, even while fresh delivery is suspended.
-        assert public["go"] == go and public["start_eligible"] is False
+        assert status["pending_decision"] is None
+        assert status["go"] == go and status["launch_authorized"]
+        assert public["go"] == go and not public["start_eligible"]
+        assert public["explicit_ready"] == {"A": True, "B": True}
+        assert public["connected"] == {"A": True, "B": False}
+        assert not public["degraded"] and public["degraded_causes"] == []
+        assert engine._arrival_deadline == arrival_deadline
+        assert engine._readiness_deadline == readiness_deadline
         before = path.read_bytes()
         for _ in range(5):
-            assert engine.snapshot()["start"]["timeout_latched"] is True
-            assert engine.start_status("A", lobby)["launch_authorized"] is False
-            assert engine.submit_ready("B", lobby)["launch_authorized"] is False
-        assert path.read_bytes() == before
-        mono.now += 17  # continuing from the original go would already be overdue
-        decision = mono.now
-        continued = engine.continue_start(lobby)
-        assert continued["go"] == go and continued["remaining_s"] == budget
-        assert continued["timeout_latched"] is False
-        assert continued["timeout_missing"] == [] and continued["pending_decision"] is None
-        assert continued["explicit_ready"] == {"A": True, "B": True}
-        assert continued["connected"] == {"A": True, "B": False}
-        assert continued["start_eligible"] is False
-        assert continued["degraded"] is True
-        assert engine._arrival_deadline == decision + budget
-        assert engine._readiness_deadline == readiness_deadline
-        assert engine.start_status("B", lobby)["go"] == go
-        assert engine.start_status("B", lobby)["launch_authorized"] is True
-        before = path.read_bytes()
-        with pytest.raises(ActionRefused):
-            engine.continue_start(lobby)
+            assert engine.start_status("A", lobby)["launch_authorized"]
+            assert engine.submit_ready("B", lobby)["launch_authorized"]
+            with pytest.raises(ActionRefused):
+                engine.continue_start(lobby)
         assert path.read_bytes() == before
     records = start_records(path)
-    assert [r["data"]["start"] for r in records] == [
-        "ready", "ready", "go", "timeout", "continue", "timeout", "continue"
-    ]
-    assert all(r["data"]["phase"] == "arrival" for r in records[3:])
-    assert all(r["data"]["missing"] == ["B"] for r in records[3:])
+    assert [r["data"]["start"] for r in records] == ["ready", "ready", "go", "timeout"]
+    assert records[-1]["data"]["phase"] == "arrival"
+    assert records[-1]["data"]["missing"] == ["B"]
     assert all(secret not in path.read_text() for secret in (
         "secret-A", "secret-B", "secret-token-A", "secret-token-B"
     ))
@@ -843,33 +832,51 @@ def test_p3_readiness_continuation_renews_while_another_decision_blocks_go(
         engine.submit_ready("A", lobby)
         engine.submit_ready("B", lobby)
     budget = engine.go_timing["go_timeout_s"]
+    deadline = engine._readiness_deadline
     mono.now += budget
-    assert engine.snapshot()["start"]["timeout_latched"] is True
+    expired = engine.snapshot()["start"]
+    assert expired["deadline_expired"] and not expired["timeout_latched"]
+    assert expired["pending_decision"] == pending
+    assert expired["timeout_missing"] == ([] if both_ready else ["A", "B"])
     mono.now += 7
-    decision = mono.now
     continued = engine.continue_start(lobby)
-    assert continued["phase"] == "readiness" and continued["go"] is None
-    assert continued["timeout_latched"] is False
-    assert continued["timeout_missing"] == []
-    assert continued["pending_decision"] == pending
-    assert continued["remaining_s"] == budget and continued["degraded"] is True
-    assert engine._readiness_deadline == decision + budget
-    before = path.read_bytes()
-    for elapsed in (0, budget - 1):
-        mono.now = decision + elapsed
-        engine._match.observe()
-        assert engine.snapshot()["start"]["timeout_latched"] is False
-        status = engine.start_status("B", lobby)
-        assert status["remaining_s"] == budget - elapsed
-        assert status["launch_authorized"] is False
-        assert status["pending_decision"] == pending
-    assert path.read_bytes() == before
-    mono.now = decision + budget
-    assert engine.start_status("B", lobby)["timeout_latched"] is True
-    assert [r["data"]["start"] for r in start_records(path)] == (
+    assert continued["pending_decision"] is None and continued["degraded"]
+    assert continued["implicit_ready"] == {"A": True, "B": False}
+    assert continued["explicit_ready"] == {"A": both_ready, "B": both_ready}
+    assert continued["degraded_causes"] == [pending]
+    if both_ready:
+        assert continued["go"] and continued["remaining_s"] == budget
+        assert not continued["deadline_expired"] and continued["timeout_missing"] == []
+        with pytest.raises(ActionRefused):
+            engine.continue_start(lobby)
+    else:
+        assert continued["phase"] == "readiness" and continued["go"] is None
+        assert continued["deadline_expired"] and continued["remaining_s"] == 0
+        assert continued["timeout_missing"] == ["A", "B"]
+        assert engine._readiness_deadline == deadline
+        before = path.read_bytes()
+        for elapsed in (0, budget - 1, budget):
+            mono.now = deadline + 7 + elapsed
+            engine._match.observe()
+            status = engine.start_status("B", lobby)
+            assert status["remaining_s"] == 0 and status["deadline_expired"]
+            assert not status["launch_authorized"] and status["pending_decision"] is None
+            assert engine._readiness_deadline == deadline
+        assert path.read_bytes() == before
+        forced = engine.continue_start(lobby)
+        assert forced["go"] and forced["remaining_s"] == budget
+        assert forced["explicit_ready"] == {"A": False, "B": False}
+        assert forced["degraded_causes"] == [pending, {
+            "cause": "timeout_continuation", "phase": "readiness", "missing": ["B"]}]
+    records = start_records(path)
+    assert [r["data"]["start"] for r in records] == (
         ["bypass"] + (["ready", "ready"] if both_ready else [])
-        + ["timeout", "continue", "timeout"]
+        + ["timeout", "continue"] + ([] if both_ready else ["continue"]) + ["go"]
     )
+    approvals = [r for r in records if r["data"]["start"] == "continue"]
+    assert approvals[0]["side"] == "A"
+    assert approvals[0]["data"]["cause"] == "bypass_continuation"
+    assert engine._client is None and engine._thread is None
 
 
 @pytest.mark.parametrize("operation", ["ready", "continue", "status"])
@@ -1184,32 +1191,35 @@ def test_p4_timeout_and_bypass_each_require_a_decision(coordinator, timeout_firs
     lobby = open_coordinator(engine)
     if timeout_first:
         mono.now += 120
-        assert engine.snapshot()["start"]["timeout_latched"] is True
+        assert engine.snapshot()["start"]["deadline_expired"]
     engine._match.observe(A="manual-A")
     if not timeout_first:
         mono.now += 120
     engine.submit_ready("A", lobby)
     engine.submit_ready("B", lobby)
-    timeout = {"cause": "timeout", "phase": "readiness", "missing": ["A", "B"]}
-    assert engine.snapshot()["start"]["pending_decision"] == timeout
+    pending = {"cause": "legacy_bypass", "side": "A"}
+    assert engine.snapshot()["start"]["pending_decision"] == pending
     for side in ("A", "B"):
         status = engine.start_status(side, lobby)
-        assert status["timeout_latched"] is True
-        assert status["pending_decision"] == timeout
-    first = engine.continue_start(lobby)
-    assert first["timeout_latched"] is False
-    assert first["pending_decision"] == {"cause": "legacy_bypass", "side": "A"}
-    assert first["go"] is None
-    assert engine.start_status("B", lobby)["launch_authorized"] is False
-    second = engine.continue_start(lobby)
-    assert second["go"] and second["pending_decision"] is None
-    assert second["start_eligible"] is False
-    assert any(c["cause"] == "timeout_continuation" for c in second["degraded_causes"])
-    assert sum(r["data"]["start"] == "timeout" for r in start_records(path)) == 1
-    assert [r["data"]["cause"] for r in start_records(path)
-            if r["data"]["start"] == "continue"] == [
-        "timeout_continuation", "bypass_continuation"
-    ]
+        assert status["deadline_expired"] and not status["timeout_latched"]
+        assert status["pending_decision"] == pending
+        assert not status["launch_authorized"]
+    approved = engine.continue_start(lobby)
+    assert approved["go"] and approved["pending_decision"] is None
+    assert not approved["start_eligible"]
+    assert approved["degraded_causes"] == [pending]
+    assert approved["explicit_ready"] == {"A": True, "B": True}
+    assert approved["remaining_s"] == 120 and not approved["deadline_expired"]
+    before = path.read_bytes()
+    with pytest.raises(ActionRefused):
+        engine.continue_start(lobby)
+    assert path.read_bytes() == before
+    records = start_records(path)
+    assert [r["data"]["start"] for r in records] == (
+        ["timeout", "bypass"] if timeout_first else ["bypass", "timeout"]
+    ) + ["ready", "ready", "continue", "go"]
+    assert [r["data"]["cause"] for r in records if r["data"]["start"] == "continue"] == [
+        "bypass_continuation"]
 
 
 @pytest.mark.parametrize("coordinator", [("mock", "host"), ("mock", "referee")], indirect=True)
@@ -1261,12 +1271,23 @@ def test_p4_bypass_approval_does_not_extend_readiness_expiration(coordinator):
     engine, wall, mono, path = coordinator
     lobby = open_coordinator(engine)
     engine._match.observe(A="manual-A")
+    deadline = engine._readiness_deadline
     mono.now += 119
-    assert engine.continue_start(lobby)["remaining_s"] == 1
+    approved = engine.continue_start(lobby)
+    assert approved["remaining_s"] == 1 and approved["go"] is None
+    assert engine._readiness_deadline == deadline
     mono.now += 1
     status = engine.submit_ready("B", lobby)
-    assert status["timeout_latched"] is True and status["go"] is None
-    assert engine.continue_start(lobby)["go"]
+    assert not status["timeout_latched"] and status["go"]
+    assert not status["deadline_expired"] and status["remaining_s"] == 120
+    assert status["degraded_causes"] == [{"cause": "legacy_bypass", "side": "A"}]
+    assert engine.snapshot()["start"]["explicit_ready"] == {"A": False, "B": True}
+    with pytest.raises(ActionRefused):
+        engine.continue_start(lobby)
+    records = start_records(path)
+    assert [r["data"]["start"] for r in records] == [
+        "bypass", "continue", "timeout", "ready", "go"]
+    assert records[2]["data"]["missing"] == ["B"]
 
 
 def test_p4_both_bypasses_and_repeated_telemetry_are_idempotent(coordinator):

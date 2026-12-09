@@ -2382,7 +2382,7 @@ class Engine:
 
     def _pending_bypass(self) -> dict | None:
         start = self.state.start
-        if start.go is None:
+        if start.phase == "readiness" and start.go is None:
             for cause in start.degraded_causes:
                 if cause.get("cause") == "legacy_bypass" and not start.implicit_ready[cause["side"]]:
                     return dict(cause)
@@ -2399,7 +2399,7 @@ class Engine:
             return
         start.connected = {side: bool(self.state.players.get(side)) for side in SIDES}
         for side in SIDES:
-            # Une continuation de timeout peut avoir autorisé ce go sans readiness.
+            # Après go, une connexion sans remise réelle garde sa cause, sans décision.
             if not start.connected[side] or side in self._go_delivered:
                 continue
             cause = {"cause": "legacy_bypass", "side": side}
@@ -2407,8 +2407,7 @@ class Engine:
                 start.degraded = True
                 start.degraded_causes.append(cause)
                 self._queue_start_record("bypass", side, cause="legacy_bypass")
-        if start.pending_decision is None:
-            start.pending_decision = self._pending_bypass()
+        start.pending_decision = self._pending_bypass()
         if self._maybe_issue_go():
             self._queue_start_record("go")
         self._project_start()
@@ -2613,34 +2612,37 @@ class Engine:
         with self._ready_lock:
             try:
                 with self.lock:
-                    self._require_start_lobby(HOST_SIDE, lobby_id)
+                    # Même un refus peut découvrir une expiration indépendante ; seule
+                    # l'identité courante peut ensuite recevoir une décision.
                     self._reconcile_start()
+                    self._require_start_lobby(HOST_SIDE, lobby_id)
                     start = self.state.start
-                    if (start.phase == "readiness" and start.deadline_expired
-                            and start.pending_decision is None and not start.readiness_approved()):
+                    if start.phase != "readiness" or start.go is not None:
+                        raise ActionRefused("no start decision awaiting continuation")
+                    pending = self._pending_bypass()
+                    if pending is not None:
+                        # Une seule approbation par appel, avant tout forçage séparé.
+                        side = pending["side"]
+                        start.implicit_ready[side] = True
+                        self._queue_start_record("continue", side, cause="bypass_continuation")
+                        start.pending_decision = self._pending_bypass()
+                        # L'approbation ne renouvelle jamais le budget de readiness.
+                    else:
+                        missing = [side for side in SIDES if not start.effective_ready(side)]
+                        if not start.deadline_expired or not missing:
+                            raise ActionRefused("no start decision awaiting continuation")
                         # Le timeout garde son instantané historique ; la décision
                         # force seulement les préparations encore manquantes maintenant.
                         cause = {
                             "cause": "timeout_continuation", "phase": "readiness",
-                            "missing": [side for side in SIDES if not start.effective_ready(side)],
+                            "missing": missing,
                         }
                         start.degraded = True
                         if cause not in start.degraded_causes:
                             start.degraded_causes.append(cause)
                         self._queue_start_record("continue", **cause)
-                        if self._maybe_issue_go():
-                            self._queue_start_record("go")
-                    else:
-                        pending = start.pending_decision or {}
-                        if start.go is not None or pending.get("cause") != "legacy_bypass":
-                            raise ActionRefused("no start decision awaiting continuation")
-                        side = pending["side"]
-                        start.implicit_ready[side] = True
-                        self._queue_start_record("continue", side, cause="bypass_continuation")
-                        start.pending_decision = self._pending_bypass()
-                        if self._maybe_issue_go():
-                            self._queue_start_record("go")
-                        # L'approbation ne renouvelle jamais le budget de readiness.
+                    if self._maybe_issue_go():
+                        self._queue_start_record("go")
                     self._project_start()
             finally:
                 self._flush_start_records(wait=True)
