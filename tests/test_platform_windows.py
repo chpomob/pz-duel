@@ -386,6 +386,8 @@ HOOK = "hook"
 
 # Empreinte de ce que produit le rejeu de chaque fixture, relevée sous Linux (AC17).
 REPLAY_DIGESTS = {
+    # Capturé avec les imports isolés de aa8681f883b7e640a14388a164acd2dd0f1d6c5e.
+    "phase4_start_coordinator": "39a00ba191f39377df7426bcdd022e7432ac27fd208dd93ed5b447e79e9ce1c5",
     "replay_1000": "608f15f956fb2cf5cc1e0da618532020358c16419ce08019bdeb54878b7b7503",
     "replay_clock": "e2949c613b7156e551d5536342938aae4e2b6575ead176740261f7f58827403d",
     "restart_records": "83a56e543fca6a8e60040d19b1f97ff5d04aa8e8c11bca5267a904b36c8d76b2",
