@@ -10,3 +10,4 @@
 [12-09 03:34:50] P3 — démarrage (Replace latched expiry with phase-local reconciliation)
 [12-09 05:46:58] P3 — échec de la boucle (exit 3), tentative 1/3
 [12-09 05:47:02] P3 — ÉCHEC réel (Codex répond), voir /home/chpo/pz-duel/docs/campaigns/phase5/loop-out/P3.log
+[12-09 05:59:46] P3 — boucle REJECT sur gate global (98 échecs différés, allowlist) ; gate par étape vert (4658 passed, 364 deselected) ; branche reprise, fusionnée et poussée
