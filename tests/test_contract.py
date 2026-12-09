@@ -317,10 +317,19 @@ class Lobby:
             for side in SIDES:
                 self.engine.submit_ready(side, lobby)
         while self.state()["start"]["pending_decision"] is not None:
+            assert self.state()["start"]["pending_decision"]["cause"] == "legacy_bypass"
             self.engine.continue_start(lobby)
+        start = self.state()["start"]
+        assert start["lobby_id"] == lobby and start["go"] is not None
+        if start["phase"] == "complete":
+            return  # Le go est acquis ; les routes d'invitation ferment au décompte.
         statuses = [self.engine.start_status(side, lobby) for side in SIDES]
-        assert statuses[0]["go"] is not None
-        assert statuses[0]["go"] == statuses[1]["go"]
+        for status in statuses:
+            assert status["lobby_id"] == lobby
+            if status["phase"] == "complete":
+                assert status["go"] is None and not status["launch_authorized"]
+            else:
+                assert status["go"] == start["go"] and status["launch_authorized"]
 
 
 def crash(lobby: Lobby, side: str) -> None:

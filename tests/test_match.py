@@ -622,12 +622,21 @@ class Duel(Lobby):
             for side in SIDES:
                 self.engine.submit_ready(side, lobby, **authority.get(side, {}))
         while self.state()["start"]["pending_decision"] is not None:
+            assert self.state()["start"]["pending_decision"]["cause"] == "legacy_bypass"
             self.engine.continue_start(lobby)
+        start = self.state()["start"]
+        assert start["lobby_id"] == lobby and start["go"] is not None
+        if start["phase"] == "complete":
+            return  # Le go est acquis ; les routes d'invitation ferment au décompte.
         statuses = [
             self.engine.start_status(side, lobby, **authority.get(side, {})) for side in SIDES
         ]
-        assert all(status["launch_authorized"] for status in statuses)
-        assert statuses[0]["go"] == statuses[1]["go"]
+        for status in statuses:
+            assert status["lobby_id"] == lobby
+            if status["phase"] == "complete":
+                assert status["go"] is None and not status["launch_authorized"]
+            else:
+                assert status["go"] == start["go"] and status["launch_authorized"]
 
     def start_match(self, lobby_s: float = 0) -> None:
         self.t0_s = lobby_s + self.rig.runtime["countdown_s"]
@@ -3615,26 +3624,24 @@ def test_p12_two_late_arrivals_cannot_clear_a_timeout(engine_rig, expired_phase)
         duel.engine.submit_ready("A", lobby)
         go = None
     duel.at(119)
-    assert not duel.state()["start"]["timeout_latched"]
+    assert not duel.state()["start"]["deadline_expired"]
     duel.at(120)
     state = duel.state()["start"]
-    assert state["timeout_latched"]
+    assert state["deadline_expired"] and not state["timeout_latched"]
     assert state["timeout_missing"] == (["B"] if go is None else list(SIDES))
     if go is None:
-        duel.engine.submit_ready("B", lobby)
+        go = duel.engine.submit_ready("B", lobby)["go"]
+        assert duel.engine.start_status("A", lobby)["go"] == go
+    assert go
     p12_resolve_arrivals(duel)
-    assert duel.state()["phase"] == "lobby"
-    assert duel.state()["start"]["timeout_latched"]
-    continued = duel.engine.continue_start(lobby)
-    if go:
-        assert continued["go"] == go
-    else:
-        # Pre-go arrivals are also bypasses: timeout approval cannot approve them silently.
-        while continued["pending_decision"]:
-            continued = duel.engine.continue_start(lobby)
-        assert continued["go"] is not None
     assert engine_rig.wait("countdown", "error")["phase"] == "countdown"
-    assert len([r for r in duel.records("state") if r["data"].get("start") == "go"]) == 1
+    assert duel.state()["start"]["go"] == go
+    facts = [r["data"] for r in duel.records("state") if "start" in r["data"]]
+    expected = (["ready", "timeout", "ready", "go"] if expired_phase == "readiness"
+                else ["ready", "ready", "go", "timeout"])
+    assert [r["start"] for r in facts] == expected
+    assert not duel.state()["start"]["degraded"]
+    assert duel.engine._client is None
 
 
 @pytest.mark.parametrize("backlog", [False, True])
@@ -3710,40 +3717,46 @@ def test_p12_disconnection_at_countdown_cannot_wait_past_arrival_deadline(
     assert [entry["msg"] for entry in duel.state()["logs"]].count(reason) == 1
     if late_return:
         poll = match._poll_out
+        returned = []
 
         def return_at_deadline(now_ms):
-            if now_ms >= (L_S + deadline_s) * MS:
+            if now_ms >= (L_S + deadline_s) * MS and not returned:
+                returned.append(True)
                 duel.mods["A"].beat(players=(PLAYERS["A"],))
             poll(now_ms)
 
         monkeypatch.setattr(match, "_poll_out", return_at_deadline)
     duel.at(deadline_s)
-    state = engine_rig.wait("lobby", "error")
-    assert state["phase"] == "lobby", state["error"]
-    assert state["start"]["lobby_id"] == lobby
-    assert state["start"]["go"] == go
-    assert state["start"]["timeout_latched"]
-    assert "countdown" not in state["clock"]
-    assert match._countdown_end_ms is None
-    assert match._core is None
-    assert "running" not in duel.phases()
-    timeouts = [r for r in duel.records("state") if r["data"].get("start") == "timeout"]
-    assert len(timeouts) == 1
-    assert timeouts[0]["data"]["missing"] == ["A"]
     if late_return:
+        assert engine_rig.wait("running", "error")["phase"] == "running"
         monkeypatch.setattr(match, "_poll_out", poll)
-    for side in SIDES:
-        duel.mods[side].beat(players=(PLAYERS[side],))
-    duel.sync_pump()
-    assert duel.state()["phase"] == "lobby"
-    assert duel.state()["start"]["timeout_latched"]
-    continued = duel.engine.continue_start(lobby)
-    assert continued["go"] == go and not continued["timeout_latched"]
-    assert engine_rig.wait("countdown", "error")["phase"] == "countdown"
-    duel.t0_s = deadline_s + engine_rig.runtime["countdown_s"]
-    duel.at_match(0)
-    assert engine_rig.wait("running", "error")["phase"] == "running"
+    else:
+        assert duel.state()["phase"] == "countdown"
+        assert match._core is None
+        assert "running" not in duel.phases()
+    start = duel.state()["start"]
+    assert start["lobby_id"] == lobby and start["go"] == go
+    assert start["phase"] == "complete"
+    assert start["deadline"] is start["remaining_s"] is None
+    assert not start["deadline_expired"] and not start["timeout_latched"]
+    assert duel.engine._arrival_deadline is None
+    assert match._countdown_end_ms is not None
+    assert not [r for r in duel.records("state") if r["data"].get("start") == "timeout"]
+    if not late_return:
+        for side in SIDES:
+            with pytest.raises(engine_module.ActionRefused):
+                duel.engine.start_status(side, lobby)
+            with duel.engine.lock:
+                status = duel.engine._side_start_status(side)
+                assert not status["launch_authorized"] and status["go"] is None
+        with pytest.raises(engine_module.ActionRefused):
+            duel.engine.continue_start(lobby)
+        duel.mods["A"].beat(players=(PLAYERS["A"],))
+        assert engine_rig.wait("running", "error")["phase"] == "running"
+    duel.t0_s = deadline_s
+    assert duel.phases().count("countdown") == 1
     assert len([r for r in duel.records("state") if r["data"].get("start") == "go"]) == 1
+    assert duel.engine._client is None
     duel.at_match(duel.state()["config"]["duration_s"])
     duel.finish()
     assert duel.replays()
@@ -3839,23 +3852,27 @@ def test_p12_arrival_renewals_keep_one_go_and_require_presence(engine_rig):
     go = authorize_no_hold_start(duel)
     lobby = duel.state()["start"]["lobby_id"]
     p12_resolve_arrivals(duel, ("A",))
+    deadline = duel.state()["start"]["deadline"]
     for seconds in (120, 240):
         duel.at(seconds - 1)
         assert not duel.state()["start"]["timeout_latched"]
         duel.at(seconds)
         assert duel.state()["start"]["timeout_missing"] == ["B"]
+        assert duel.state()["start"]["deadline_expired"]
         for _ in range(3):
-            assert not duel.engine.start_status("B", lobby)["launch_authorized"]
+            status = duel.engine.start_status("B", lobby, start_contract=2)
+            assert status["launch_authorized"] and status["go"] == go
+            assert status["remaining_s"] == 0 and status["deadline"] == deadline
         assert duel.state()["phase"] == "lobby"
-        continued = duel.engine.continue_start(lobby)
-        assert continued["remaining_s"] == 120
-        assert continued["go"] == go and not continued["timeout_latched"]
-        assert duel.engine.start_status("B", lobby)["go"] == go
+        with pytest.raises(engine_module.ActionRefused):
+            duel.engine.continue_start(lobby)
         duel.sync_pump()
         assert duel.state()["phase"] == "lobby"
     p12_resolve_arrivals(duel, ("B",))
     assert engine_rig.wait("countdown", "error")["phase"] == "countdown"
-    assert len([r for r in duel.records("state") if r["data"].get("start") == "go"]) == 1
+    facts = [r["data"] for r in duel.records("state") if "start" in r["data"]]
+    assert [r["start"] for r in facts] == ["ready", "ready", "go", "timeout"]
+    assert facts[-1]["phase"] == "arrival" and facts[-1]["missing"] == ["B"]
     assert duel.engine._client is None
 
 

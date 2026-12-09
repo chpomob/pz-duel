@@ -951,13 +951,13 @@ class RealMatch:
         return self._core is None and end_ms is not None and now_ms >= end_ms
 
     def _start_allowed(self, state: MatchState, phase: str) -> bool:
-        """Dernière garde sous Engine.lock, avec la publication de la transition."""
+        """Garde actuelle sous Engine.lock ; l'expiration informative n'y intervient pas."""
         return bool(
             not self._stop.is_set() and state.phase == phase
             and state.match_id == self.match_id
             and self._start_lobby is not None and state.start.lobby_id == self._start_lobby
             and all(self.players.values()) and all(state.players.values())
-            and state.start.start_eligible() and self._probes_resolved()
+            and state.start.start_eligible() and self.window.closed and self._probes_resolved()
         )
 
     def _start_refusal(self) -> _Refusal | None:
@@ -967,7 +967,12 @@ class RealMatch:
 
     def _wait_for_start(self, state: MatchState, reason: str) -> None:
         """Dit une attente une seule fois, jusqu'à sa résolution ou un nouveau motif."""
-        if not self._stop.is_set() and self._start_wait_reason != reason:
+        if (
+            not self._stop.is_set() and state.phase in ("lobby", "countdown")
+            and state.match_id == self.match_id
+            and self._start_lobby is not None and state.start.lobby_id == self._start_lobby
+            and self._start_wait_reason != reason
+        ):
             state.log(reason, "warn")
             state.set_step(STEP_LOBBY, "running", reason)
             self._start_wait_reason = reason
@@ -993,10 +998,13 @@ class RealMatch:
                 if (state.match_id != self.match_id or state.phase != "countdown"
                         or state.start.lobby_id != self._start_lobby or not state.start.go):
                     blocked = _Refusal(STEP_LOBBY, "départ abandonné : lobby remplacé ou autorisation révoquée")
-                elif all(self.players.values()) and all(state.players.values()):
-                    blocked = _Refusal(STEP_LOBBY, "départ abandonné : conditions de départ non satisfaites")
-                else:
+                elif not (
+                    all(self.players.values()) and all(state.players.values())
+                    and all(state.start.connected.values())
+                ):
                     self._wait_for_start(state, "départ en attente : présence des deux joueurs requise")
+                else:
+                    blocked = _Refusal(STEP_LOBBY, "départ abandonné : conditions de départ non satisfaites")
                 return
             entered = True
             self._start_wait_reason = None
@@ -1797,7 +1805,7 @@ class RealMatch:
             self._publish(now_ms)
             return refusal
         self._publish(now_ms)
-        if self.window.closed and both_here:
+        if self.window.closed and both_here and self._probes_resolved():
             return self._enter_countdown(now_ms)
         return None
 
@@ -1972,6 +1980,8 @@ class RealMatch:
                     reason = "départ en attente : décision de l'hôte requise"
                 elif not state.start.go:
                     reason = "départ en attente : préparation des joueurs et go requis"
+                elif not (all(self.players.values()) and all(state.players.values())):
+                    reason = "départ en attente : présence des deux joueurs requise"
                 else:
                     reason = "départ en attente : conditions de départ non satisfaites"
                 self._wait_for_start(state, reason)
