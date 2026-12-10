@@ -136,7 +136,7 @@ Add a focused `guest_wait_seconds(runtime)` validator alongside the existing thr
 
 ### P17: Evaluate phase-4 integrity against its frozen git tree (R8)
 - **Files:** [tests/test_phase4_archive.py]
-- **Description:** Revise only the allowlisted `test_p21_reviewed_tree_integrity_and_scope` to use unchanged `P21-GATE` manifest `reviewed_head` (`7c3310de5c4e68a10545d66af4be4b10cfca4c67`) and `base` for historical diff scope, tracked-path enumeration, blob bytes, digests and historical test-name removal analysis. Use explicit revision-to-revision git commands and `git show revision:path`/tree object reads with normalized POSIX paths and exact bytes; never hash today's production/tests as the old tree. Retain live archive byte/hash checks, recorded blocked/evidence status and current selector-presence checks. Do not edit phase-4 manifests, evidence, hashes or any historical campaign file.
+- **Description:** Revise only the allowlisted `test_p21_reviewed_tree_integrity_and_scope` to use the unchanged `P21-GATE` manifest's `validated_implementation` (`de0c3fac56cd00bbc48c90bc22d4a7842d79bfd3`, the tree the `v0.0.0-phase4-test1` tag ships) and its `base` for historical diff scope, tracked-path enumeration, blob bytes, digests and historical test-name removal analysis. The manifest's recorded digests and path list match `validated_implementation`, not `reviewed_head` (`7c3310d…`, whose production/tests blobs differ and whose scope includes `pytest.ini` and lacks `tests/test_phase4_archive.py`) — see Amendment A3. Use explicit revision-to-revision git commands and `git show revision:path`/tree object reads with normalized POSIX paths and exact bytes; never hash today's production/tests as the old tree. Retain live archive byte/hash checks, recorded blocked/evidence status and current selector-presence checks. Do not edit phase-4 manifests, evidence, hashes or any historical campaign file.
 - **Dependencies:** [P16]
 - **Tests:** AC21: frozen scope/digests match the original recorded values even with legitimate phase-5 edits in today's tree. Recompute the same byte recipe and assert it rejects a locally altered blob stream; preserve recorded path allowlists and historical renamed-test checks. Existing fixed archive hashes must continue detecting altered on-disk historical artifact bytes. Missing git history must fail clearly rather than skip or replace expected hashes. Run the entire `tests/test_phase4_archive.py` module and ensure archived traceability names still exist.
 - **Risks:** Using an unqualified `git diff base --` still compares the current tree. Mixing historical path lists with present-day file bytes silently corrupts the integrity check. CRLF conversion or path-order differences must not change the recorded digest recipe.
@@ -295,3 +295,19 @@ External HTTP consumers and arbitrary dynamic dispatch are not statically enumer
 | Existing selector | Owning step | Replacement and retained guarantee |
 |-------------------|-------------|------------------------------------|
 | `tests/test_phase4.py::test_p13_ui_cancel_pending_decision_invalidates_without_go` | P15 | After expiry with readiness still missing, the force and cancel controls still render; cancel invalidates without go. |
+
+### Amendement A3 — la révision gelée de P17 est `validated_implementation` (09/12/2026)
+
+Le DEV de P17 a arrêté l'étape, à raison, sur une contradiction du plan : le manifeste `P21-GATE`
+enregistre des digestes et une liste de chemins qui correspondent à `validated_implementation`
+(`de0c3fac…`), pas à `reviewed_head` (`7c3310de…`). Mesuré avec la recette d'octets du manifeste :
+
+| Digest | Enregistré | À `reviewed_head` |
+|---|---|---|
+| Production | `954e42006f3a…` | `87a9e661c188…` |
+| Tests | `2c1f2adb690d…` | `ad7ef54ea176…` |
+
+La portée diffère aussi : `reviewed_head` contient `pytest.ini` et n'a pas `tests/test_phase4_archive.py`.
+P17 évalue donc la révision `validated_implementation` (l'arbre que le tag `v0.0.0-phase4-test1`
+livre), conformément à R8/AC21 (« historical scope/hash tests pass against their frozen revision »).
+Aucun manifeste, hash ni fichier d'archive n'est modifié.
