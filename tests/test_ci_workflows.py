@@ -744,7 +744,8 @@ START_TERMS = {
         "share port": r"share port",
         "bat ban": r"Do not post or distribute the `\.bat`",
         "rematch renews": (
-            r"game credentials are retained, but each phase-4 invitation is renewed"
+            r"game credentials are retained, and a new phase-5 invitation is generated"
+            r" for each remote side"
         ),
         "old phase-4 revoked": r"The old link and phase-4 file no longer authorize launch",
         "legacy reuse only": (
@@ -760,7 +761,8 @@ START_TERMS = {
         "share port": r"port de partage",
         "bat ban": r"Ne publiez pas et ne diffusez pas le `\.bat`",
         "rematch renews": (
-            r"les identifiants de jeu sont conservés, mais chaque invitation phase-4 est renouvelée"
+            r"les identifiants de jeu sont conservés et une nouvelle invitation phase-5"
+            r" est générée pour chaque camp distant"
         ),
         "old phase-4 revoked": r"L'ancien lien et le fichier phase-4 n'autorisent plus le lancement",
         "legacy reuse only": (

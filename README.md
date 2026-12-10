@@ -5,6 +5,7 @@
 > ⚠️ **Concept prototype — no qualifying phase-4 two-player round has been verified yet.**
 > The servers, mod and contract have been tested against the real game on Linux. The complete phase-4
 > flow with two players and real Windows desktop play still require verification.
+> No new real-duel evidence is claimed for phase-5.
 
 Two separate Project Zomboid solo games, linked by a local referee: the players never meet, but
 **every action on one side becomes pressure in the other player's world**. One zombie killed on A
@@ -87,7 +88,7 @@ ships (`jre64\bin\java.exe`) and uses `StartServer64.bat` when that script is pr
    code is folded away behind
    *Show the QR code (phone)*: it only helps a phone. The invitation token is no longer shown.
    Click `Ready` to record your readiness and wait for the common go; the detailed
-   [readiness and recovery flow](#readiness-go-and-recovery-phase-4) below applies to both players.
+   [readiness and recovery flow](#readiness-go-and-recovery-phase-5) below applies to both players.
 7. **Leave with `Quit`** in the page. If you just close the browser tab, PZ Duel closes by itself
    once nobody has looked at it for `idle_quit_s` (120 s by default, set in `service/runtime.json`;
    `0` turns it off): closing the tab is enough to start that countdown. It **never** happens during
@@ -124,7 +125,7 @@ single-instance lock (with the port it listens on).
    then **Run anyway**. Only do this for a file from someone you trust. By default it asks nothing.
    If the host announced a code, it asks for the code again: type it, then press Enter; in that
    case, a launcher that does not ask for it was replaced.
-4. It finds the game, validates/stages the mod, records readiness and displays the remaining wait
+4. It finds the game, validates/stages the mod, records readiness and displays waiting for the host
    outside the worlds. After go, it installs the mod, starts the game connected to the host, and
    waits a few seconds to check that the game keeps running. If it cannot find the game, it asks
    for the folder. If anything fails, or the game closes at once, your existing mod is put back as
@@ -134,70 +135,128 @@ single-instance lock (with the port it listens on).
    `Zomboid\duelcore.previous`, in your user folder, and the window says how to go back to it.
 5. **Delete `pz-duel-join.bat` after the game**: it contains the server password.
 
-### Readiness, go and recovery (phase-4)
+### Readiness, go and recovery (phase-5)
 
 In host mode, click **`Ready`** even if the guest is not connected. It checks the local game and
 installed mod, then records side A's readiness. The button becomes `Waiting for opponent readiness`,
 then `Starting the game` after the common go. In referee mode the operator sends a separate invitation
-to A and B, watches both readiness states and makes the same timeout/bypass decisions; there is no
-local launch (`no_local_player`).
+to A and B, watches both readiness states and handles exceptional approvals; there is no local launch
+(`no_local_player`).
 
-New launchers, **with and without code verification**, find the game and validate/stage the mod,
-submit readiness, then visibly wait outside the worlds for the service's go. No supported path runs
-`+connect` before authorization. The optional SHA-256 check stays off by default; when enabled, a
-wrong code is refused before installation, readiness or launch. Readiness, permission to launch, a
-running process and an observed connection are separate facts.
+New phase-5 launchers, **with and without code verification**, find the game and validate/stage the
+mod, submit readiness, then visibly wait outside the worlds for the service's go. No supported path
+runs `+connect` before authorization. The optional SHA-256 check stays off by default; when enabled,
+a wrong code is refused before installation, readiness or launch. Readiness, permission to launch,
+a running process and an observed connection are separate facts.
 
 The countdown starts only when **both players are currently observed connected**, the common go is
-issued, contract/probe checks pass and no decision is pending. Presence is checked again **before
-entering running**. Go releases both paths; it cannot make loading times identical.
+issued, current invitation/start authority is valid, contract/probe checks pass and no decision is
+pending. Presence and start authority are checked again **before entering running**. Go releases both
+paths; it cannot make loading times identical.
 **Once a player connects, their world runs and can injure them before countdown.**
 `PauseEmpty=true` pauses only an empty server: there is **no injury protection** for a connected
-player, during arrival or countdown. The old movement/health/time hold has been removed.
+player, during arrival or countdown. The old movement/health/time hold has been removed. Completion
+clears active timing; a countdown disconnect still requires current presence but opens no new arrival
+window and authorizes no replacement launch.
 
 Defaults in `service/runtime.json` (the service computes remaining time with its monotonic clock):
 
-- `go_timeout_s` = `120 s`: readiness from the opening of the playable lobby, then a separate arrival
-  interval from go. Opening a launcher later does not start a new readiness budget.
-- `go_poll_s` = `1 s`: start-status polling.
-- `go_request_timeout_s` = `5 s`: each readiness/status request; separate from UPnP's request timeout.
+- `go_timeout_s` = `120 s`: two independent 120-second informative windows, readiness from playable
+  lobby opening and arrival from the unique go. Opening a launcher later does not start a new readiness budget.
+- `go_poll_s` = `1 s`: saved start-status polling interval.
+- `go_request_timeout_s` = `5 s`: saved limit for each readiness/status request; separate from UPnP's timeout.
+- `guest_wait_s` = `900 s`: independent guest attempt, default also when absent, maximum `3600 s`.
+  Configuration accepts finite numbers with `0 < guest_wait_s <= 3600`, including fractional seconds
+  (for example `0.05`); booleans and nonnumeric values are rejected, both on load and when injected.
 - `countdown_s` = `3 s`: countdown after the connection and start checks above.
 
-At either 120-second expiry, the lobby latches the timeout and names the missing readiness or
-connections. Choose **`Cancel start`** or **`Continue in degraded mode`** explicitly. A **late readiness**
-signal is recorded but never clears the latch or starts the game automatically. A readiness-timeout
-continuation permits go even with missing readiness, and stays degraded even if everyone became ready
-late; any pending bypass still needs its own approval. An arrival-timeout continuation opens another
-120-second arrival interval from that decision and restores access to the **same go**. Each further
-expiry requires **another host decision**. It never issues another go or repeats a service-managed
-client launch. An expiry **does not recall** a client launch already authorized. Both connections are
-still required for countdown.
+During an active window the lobby displays service remaining seconds; after expiration it displays
+`Still waiting` with the **current** missing readiness or connections. The timeout fact preserves the
+sides missing at expiration, but expiration alone is not degradation, creates no pending decision and
+does not revoke current authority. When both sides have effective readiness and no bypass is pending,
+late readiness automatically permits the unique go;
+go at 150 seconds opens arrival until 270 seconds. Late connections progress automatically when the
+checks above pass: no host decision is required for normal late progress. Further waiting never
+requires another host decision. An expiry **does not recall** a client launch already authorized.
 
-A launcher that sees a latched timeout ends its wait without launching. Contact the host; after
-continuation, reopen the **same current-lobby file** to submit readiness idempotently and retrieve
-current authorization. On a **network failure** or invalid response, it reports failure and does not
-launch: check connectivity with the host, then reopen that file to retry. If the lobby was cancelled,
-ended, failed, shut down or replaced, ask for the **new file and optional code** instead.
+`Cancel start` stays available throughout readiness and arrival, before and after expiration.
+`Continue in degraded mode` is exceptional: under `Force readiness`, the host can force only missing
+readiness in the current lobby after its deadline, without fabricating explicit readiness. It records
+`continue` with cause `timeout_continuation`, phase `readiness` and the sides missing **at the decision**.
+A forced start stays degraded even if everyone became ready late; any pending bypass still needs its own approval.
+The host must approve each pre-go bypass separately before any readiness force. The force does not
+renew timing, bypass the two-connection prerequisite or emit a second go. In particular,
+arrival continuation is unavailable and cannot renew the window. It never issues another go or repeats a service-managed client launch.
+Non-applicable or stale continuation is refused without a continuation fact or decision mutation.
 
 A manual join or pre-phase-4 (**legacy**) launcher can connect early. The service accepts the
-connection without kicking solely for bypass, marks its side/cause as degraded, and, before go,
-blocks supported launches pending explicit cancel/continue approval, even with two explicit readiness
-signals. Approving bypass counts that side as implicitly ready only while connected, leaves explicit
-readiness unchanged and does not reset the **original readiness deadline**. A bypass first observed
-after go records a degraded cause without a new go or renewed arrival interval. Causes persist through
-the match and remain in its journal.
+connection without kicking solely for bypass, and retains a per-side `legacy_bypass` degraded cause.
+Before go it blocks supported launches pending that side's explicit approval, even with two explicit readiness signals
+and regardless of expiration. `Approve bypass for side A` (or B) labels the pending approval above
+`Continue in degraded mode`. Approving bypass counts that side as implicitly ready only while connected,
+leaves explicit readiness unchanged and does not reset the **original readiness deadline**.
+A post-go bypass is recorded without approval: a side observed connected without actual go delivery
+has no pending decision, including after arrival expiration. It keeps other current invitation authority
+and connection-based progression, without a new go or renewed arrival interval, and cannot authorize a duplicate local launch;
+a connection after actual go delivery is not a new bypass. Real forced/bypass causes persist through
+the match and remain in its journal; ordinary delay creates none.
 
-On **every rematch**, download and send the new phase-4 file and optional code for each remote side.
-Old phase-4 files refuse the ended lobby even with **retained game credentials**; their bytes and
-verification codes change with the invitation. Only legacy files/manual joins can reuse those
-credentials while address/ports still match, with the bypass handling above. Re-entering an old
-password on a new duel cannot revive phase-4 authority.
+The guest budget, polling interval and request timeout are saved in the generated invitation.
+One attempt starts immediately before readiness submission, after successful local preparation and
+any optional code check, and covers the POST, status requests and intervening waits. The first status GET is immediate
+after a successful readiness response if budget remains. Each later GET waits at least the saved
+`go_poll_s` after the preceding status response. Every request is bounded by the saved request timeout and remaining attempt budget;
+service timing, response timing, polling count and wall-clock changes cannot extend the attempt.
+New launchers continue through valid expired-but-pending replies and launch once only on current valid
+authorization received before their local limit. They display waiting for the host, not a service-window launch cutoff.
 
-For API users: protected `POST /api/action` actions `ready` and compatibility `open_game` use the same
-host gate; `continue_start` and `cancel` make the operator decisions. Invitation-scoped
-`POST /<token>/ready` and `GET /<token>/start` serve only that side/current lobby and never offer host
-continuation. `/api/state` exposes explicit/approved implicit readiness, presence, phase, go, remaining
-time, latch, pending decision and persistent degraded causes. Readiness, go, timeout, bypass and
+On local limit exhaustion, a **network failure**, HTTP error or invalid response, the launcher explains
+why and does not launch: check with the host, then reopen the **same current-lobby file** to retry with
+a new independent attempt while that invitation remains valid. Readiness submission is idempotent.
+Cancellation, end, failure, shutdown or replacement invalidates the invitation: request the **new file and optional code**.
+An incompatible service also requires a service update and new file; do not use a malformed or replaced file.
+
+Older gated phase-4 files and callers omitting selection keep limited compatibility: old phase-4 files retain the fast path
+on valid authority before expiration, but refuse an expired active window or invalid invitation.
+Expiration is assessed per active phase: a fresh arrival window after late go can authorize a
+still-polling or retried old file. However, an exited invocation is never resumed automatically, and
+pre-phase-5 files do not support the extended guest wait. Ask for a newly generated file to get that budget.
+
+On **every rematch**, download and send the newly generated phase-5 file and optional code for each remote side.
+Invitation authority, file bytes and optional verification code refresh, even with **retained game credentials**.
+Old phase-4 files refuse the ended lobby; old phase-5 files also cannot authorize the replacement lobby.
+Only legacy files/manual joins can reuse those credentials while address/ports still match, with the
+bypass handling above. Re-entering an old password on a new duel cannot revive an ended invitation.
+
+Local controls and their API actions (decision labels appear above `Continue in degraded mode`):
+
+| Control / decision | Request | Action |
+| --- | --- | --- |
+| `Ready` | `POST /api/action` | `ready` |
+| `Force readiness` / `Continue in degraded mode` | `POST /api/action` | `continue_start` |
+| `Approve bypass for side A` / `Continue in degraded mode` | `POST /api/action` | `continue_start` |
+| `Approve bypass for side B` / `Continue in degraded mode` | `POST /api/action` | `continue_start` |
+| `Cancel start` | `POST /api/action` | `cancel` |
+
+For API users: protected `POST /api/action` action `ready` records local readiness; compatibility
+`open_game` uses the same host gate. `continue_start` performs only the applicable exceptional approval
+or readiness force; `cancel` cancels waiting in either phase. Invitation-scoped `POST /<token>/ready`
+requires exactly `side` and `lobby_id`; `GET /<token>/start` has no body. Neither offers host continuation.
+New launchers send one `X-PZDuel-Start-Contract: 2` on both readiness and status operations. A caller
+omitting selection receives the legacy 18-key shape; contract 2 has 19 keys including `deadline_expired`.
+Other or duplicate selectors are refused. Selection grants no authority: token, side, lobby, route,
+HTTP method/body limits and cancellation/replacement checks remain mandatory. Validators reject inconsistent
+identity, shape, types and authority; `remaining_s = 0` can authorize arrival only with valid current contract-2 authority.
+Legacy replies hide go/authorization during an expired active window, keep `timeout_latched = false`
+and `timeout_missing = []`, and do not count a concealed go as delivered.
+Readiness POST and status GET responses can both deliver go: a response with `launch_authorized = true`
+and go counts as actual delivery for bypass detection, including the readiness POST that issues go.
+Phase-5 launchers ignore go in the POST response and require a confirming status GET before launching;
+older phase-4 launchers and API callers can act on the POST authorization.
+`/api/state` exposes the 17 common fields, with A/B maps for explicit/approved implicit readiness and
+current presence, plus `lobby_id`, phase, go, deadline, remaining time, expiration, false compatibility latch,
+timeout missing-side snapshot, pending decision, `degraded`, persistent degraded causes, eligibility and polling/request settings.
+The guest-only fields are `side` and `launch_authorized`. Readiness, go, timeout, bypass and exceptional
 continuation transitions are journaled without invitation secrets; polling does not repeat them.
 
 ### The launcher code (optional, off by default)
@@ -410,17 +469,18 @@ defaults), and `Valeurs par défaut` puts them back.
 
 ### Rematch or new duel
 
-- **Rematch** (`Revanche`): game credentials are retained, but each phase-4 invitation is renewed.
-  Download and send the new `.bat` and optional verification code to every remote player. The old
-  link and phase-4 file no longer authorize launch.
-- **New duel** (`Nouveau duel`): send the new phase-4 file and optional code too. Reusing the previous
+- **Rematch** (`Revanche`): game credentials are retained, and a new phase-5 invitation is generated
+  for each remote side. Download and send the new `.bat`
+  and optional verification code to every remote player. The old link and phase-4 file no longer authorize launch.
+  Old phase-5 files also cannot authorize the new lobby.
+- **New duel** (`Nouveau duel`): send the new phase-5 file and optional code too. Reusing the previous
   server password does not restore an ended lobby's authority.
 - **Legacy compatibility only**: a legacy `.bat` you already sent stays valid while its
   address, ports and retained credentials still match. For legacy files, a new duel can make a
   `.bat` you already sent stale by changing the server password; then send the new `.bat` again.
   Manual joins can also reuse
   retained credentials. These bypasses stay visibly degraded and need approval before go.
-  This reuse never applies to phase-4 files.
+  This reuse never applies to invitation-bound phase-4/phase-5 files.
 
 The [phase-4 campaign archive](docs/campaigns/phase4/plan.md) keeps the approved spec/plan beside the
 unchanged brief/findings and the [real-duel evidence record](docs/campaigns/phase4/real-duel.md)

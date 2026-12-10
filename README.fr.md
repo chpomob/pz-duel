@@ -5,6 +5,7 @@
 > ⚠️ **Prototype de concept — aucune manche phase-4 à deux joueurs n'a encore été validée.**
 > Les serveurs, le mod et le contrat ont été testés sur le vrai jeu sous Linux. Le parcours phase-4
 > complet à deux joueurs et le jeu sur un vrai bureau Windows restent à vérifier.
+> Aucune nouvelle preuve de duel réel n'est revendiquée pour la phase-5.
 
 Deux parties solo de Project Zomboid, reliées par un arbitre local : les joueurs ne se croisent
 jamais, mais **chaque action de l'un devient une pression dans le monde de l'autre**. Un zombie tué
@@ -91,7 +92,7 @@ sert de `StartServer64.bat` quand ce script existe.
    Le QR est replié derrière *Show the QR code (phone)* : il ne sert qu'à un téléphone. Le jeton
    d'invitation n'est plus affiché.
    Cliquez sur `Ready` pour enregistrer votre préparation et attendre le go commun ; le
-   [parcours de préparation et de reprise](#préparation-go-et-reprise-phase-4) ci-dessous vaut pour les deux joueurs.
+   [parcours de préparation et de reprise](#préparation-go-et-reprise-phase-5) ci-dessous vaut pour les deux joueurs.
 7. **Partez par `Quit`** dans la page. Si vous fermez simplement l'onglet du navigateur, PZ Duel se
    ferme seul quand plus personne ne l'a regardé depuis `idle_quit_s` (120 s par défaut, réglé dans
    `service/runtime.json` ; `0` le désactive) : fermer l'onglet suffit à déclencher ce compte à
@@ -133,7 +134,7 @@ dossier `matches` et le verrou d'instance unique (avec le port où il écoute).
    code, il redemande le code : tapez-le, puis Entrée ; dans ce cas, un lanceur qui ne le demande pas
    a été remplacé.
 4. Il trouve le jeu, valide le mod dans un dossier temporaire, enregistre la préparation et affiche
-   le temps restant hors des mondes. Après go, il installe le mod, lance le jeu connecté à l’hôte
+   l'attente de l'hôte hors des mondes. Après go, il installe le mod, lance le jeu connecté à l’hôte
    et attend quelques secondes pour vérifier que le jeu tourne toujours. S'il ne trouve pas le jeu, il demande le dossier. En cas d'échec, ou si le jeu
    se ferme aussitôt, votre mod existant est remis tel quel et la fenêtre reste ouverte le temps de
    lire pourquoi : 30 secondes par défaut, jusqu'à l'appui sur une touche quand le code est allumé.
@@ -141,79 +142,140 @@ dossier `matches` et le verrou d'instance unique (avec le port où il écoute).
    `Zomboid\duelcore.previous`, dans votre dossier utilisateur, et la fenêtre dit comment y revenir.
 5. **Supprimez `pz-duel-join.bat` après la partie** : il contient le mot de passe du serveur.
 
-### Préparation, go et reprise (phase-4)
+### Préparation, go et reprise (phase-5)
 
 En mode hôte, cliquez sur **`Ready`** même sans invité connecté. Les contrôles du jeu local et du mod
 installé précèdent l'enregistrement de la préparation de A. Le bouton devient
 `Waiting for opponent readiness`, puis `Starting the game` après le go commun. En mode arbitre,
-l'opérateur envoie une invitation distincte à A et B, suit leurs deux préparations et prend les mêmes
-décisions de délai/contournement ; aucun lancement local n'est proposé (`no_local_player`).
+l'opérateur envoie une invitation distincte à A et B, suit leurs deux préparations et gère les
+approbations exceptionnelles ; aucun lancement local n'est proposé (`no_local_player`).
 
-Les nouveaux lanceurs, **avec et sans vérification du code**, trouvent le jeu, valident le mod dans un
-dossier temporaire, signalent la préparation puis affichent l'attente hors des mondes jusqu'au go du
-service. Aucun parcours pris en charge n'exécute `+connect` avant autorisation. La vérification
+Les nouveaux lanceurs phase-5, **avec et sans vérification du code**, trouvent le jeu, valident le mod
+dans un dossier temporaire, signalent la préparation puis affichent l'attente hors des mondes jusqu'au
+go du service. Aucun parcours pris en charge n'exécute `+connect` avant autorisation. La vérification
 SHA-256 reste éteinte par défaut ; activée, elle refuse un code erroné avant installation, préparation
 ou lancement. Préparation, permission de lancer, processus actif et connexion observée sont distincts.
 
 Le décompte ne commence que si les **deux joueurs sont actuellement observés connectés**, le go commun
-est émis, les contrôles de contrat et les sondes réussissent et aucune décision n'est en attente.
-La présence est revérifiée **avant de passer en running**. Le go libère les deux parcours sans rendre
-leurs temps de chargement identiques. **Dès qu'un joueur se connecte, son monde tourne et peut le
-blesser avant le décompte.** `PauseEmpty=true` ne met en pause qu'un serveur vide : il n'y a **aucune
-protection contre les blessures** pour un joueur connecté, pendant l'arrivée ou le décompte.
-L'ancien maintien du mouvement, de la santé et du temps a été retiré.
+est émis, l'autorité actuelle d'invitation/de départ est valide, les contrôles de contrat et les sondes
+réussissent et aucune décision n'est en attente. La présence et l'autorité de départ sont revérifiées
+**avant de passer en running**. Le go libère les deux parcours sans rendre leurs temps de chargement identiques.
+**Dès qu'un joueur se connecte, son monde tourne et peut le blesser avant le décompte.**
+`PauseEmpty=true` ne met en pause qu'un serveur vide : il n'y a **aucune protection contre les blessures**
+pour un joueur connecté, pendant l'arrivée ou le décompte. L'ancien maintien du mouvement, de la santé
+et du temps a été retiré. La fin de l'arrivée efface les délais actifs ; une déconnexion pendant le
+décompte exige toujours une présence actuelle, sans rouvrir de fenêtre ni autoriser un lancement de remplacement.
 
-Valeurs par défaut dans `service/runtime.json` (le service calcule le temps restant avec son horloge
-monotone) :
+Valeurs par défaut dans `service/runtime.json` (le service calcule le temps restant avec son horloge monotone) :
 
-- `go_timeout_s` = `120 s` : préparation depuis l'ouverture du lobby jouable, puis intervalle d'arrivée
-  distinct depuis le go. Ouvrir le lanceur plus tard ne redonne pas un délai de préparation entier.
-- `go_poll_s` = `1 s` : interrogation du statut de départ.
-- `go_request_timeout_s` = `5 s` : chaque requête de préparation/statut ; distinct du délai UPnP.
+- `go_timeout_s` = `120 s` : deux fenêtres informatives indépendantes de 120 secondes, préparation depuis
+  l'ouverture du lobby jouable et arrivée depuis le go unique. Ouvrir le lanceur plus tard ne redonne pas un délai de préparation entier.
+- `go_poll_s` = `1 s` : intervalle enregistré d'interrogation du statut de départ.
+- `go_request_timeout_s` = `5 s` : limite enregistrée par requête de préparation/statut ; distincte du délai UPnP.
+- `guest_wait_s` = `900 s` : tentative invitée indépendante, valeur par défaut aussi si absente, maximum `3600 s`.
+  La configuration accepte les nombres finis avec `0 < guest_wait_s <= 3600`, y compris les secondes fractionnaires
+  (par exemple `0.05`) ; les booléens et valeurs non numériques sont refusés, au chargement comme à l'injection.
 - `countdown_s` = `3 s` : décompte après les contrôles de connexion et de départ ci-dessus.
 
-À chaque expiration de 120 secondes, le lobby verrouille le dépassement et nomme les préparations ou
-connexions manquantes. Choisissez explicitement **`Cancel start`** (annuler) ou
-**`Continue in degraded mode`** (continuer en mode dégradé). Une **préparation tardive** est enregistrée
-sans lever le verrou ni lancer automatiquement le jeu. Continuer après expiration de la préparation
-permet le go même avec une préparation manquante et reste dégradé même si tout le monde est devenu prêt
-entre-temps ; tout contournement en attente exige encore son approbation propre. Continuer après
-expiration de l'arrivée ouvre un nouvel intervalle d'arrivée de 120 secondes depuis cette décision
-et redonne accès au **même go**. Toute expiration suivante exige une **nouvelle décision de l’hôte**.
-Cela n'émet jamais un autre go et ne répète aucun lancement de client géré par le service.
-Une expiration **ne rappelle pas** un lancement de client déjà autorisé. Les deux connexions restent
-nécessaires pour le décompte.
+Pendant une fenêtre active, le lobby affiche les secondes restantes du service ; après expiration,
+il affiche `Still waiting` avec les préparations ou connexions **actuellement** manquantes. Le fait
+historique de dépassement conserve les camps manquants à l'expiration, mais l'expiration seule ne rend pas le départ dégradé,
+ne crée aucune décision en attente et ne révoque pas l'autorité actuelle. Quand les deux camps sont
+effectivement prêts et qu'aucun contournement n'est en attente, la préparation tardive permet automatiquement le go unique ; un go à 150 secondes ouvre l'arrivée jusqu'à 270 secondes.
+Les connexions tardives progressent automatiquement si les contrôles ci-dessus passent :
+aucune décision de l'hôte n'est requise pour une progression tardive normale. Attendre encore n'exige
+jamais une nouvelle décision de l’hôte. Une expiration **ne rappelle pas** un lancement de client déjà autorisé.
 
-Un lanceur qui voit le délai verrouillé termine son attente sans lancer le jeu. Contactez l'hôte ;
-après continuation, rouvrez le **même fichier du lobby courant** pour enregistrer la préparation de
-façon idempotente et récupérer l'autorisation actuelle. Une **erreur réseau** ou une réponse invalide
-est expliquée et n'autorise aucun lancement : vérifiez la connexion avec l'hôte, puis rouvrez ce
-fichier pour réessayer. Si le lobby a été annulé, terminé, arrêté, remplacé ou mis en erreur, demandez
-le **nouveau fichier et le code optionnel**.
+`Cancel start` reste disponible pendant la préparation et l'arrivée, avant et après expiration.
+`Continue in degraded mode` est exceptionnel : sous `Force readiness`, l'hôte peut forcer uniquement
+la préparation manquante du lobby courant après son échéance, sans fabriquer de préparation explicite.
+Cela consigne `continue` avec la cause `timeout_continuation`, la phase `readiness` et les camps manquants
+**au moment de la décision**. Un départ forcé reste dégradé même si tout le monde est devenu prêt entre-temps ;
+tout contournement en attente exige encore son approbation propre. L'hôte doit approuver séparément chaque contournement avant go, avant tout forçage de préparation.
+Le forçage ne renouvelle aucun délai, ne dispense pas des deux connexions et n'émet pas de second go.
+En particulier, la continuation d'arrivée est indisponible et ne peut pas renouveler la fenêtre.
+Cela n'émet jamais un autre go et ne répète aucun lancement de client géré par le service.
+Une continuation sans objet ou périmée est refusée sans fait de continuation ni mutation de décision.
 
 Une connexion manuelle ou un lanceur antérieur à la phase-4 (**legacy**) peut arriver trop tôt.
-Le service accepte la connexion sans expulsion au seul motif du contournement, marque le camp et la
-cause comme dégradés et, avant go, bloque les parcours pris en charge jusqu'à l'approbation explicite
-annuler/continuer, même avec deux préparations explicites. Approuver le contournement ne compte ce camp
-comme implicitement prêt que pendant sa connexion, sans changer sa préparation explicite ni
-l'**échéance initiale de préparation**. Un contournement observé pour la première fois après go
-consigne sa cause sans nouveau go ni renouvellement de l'intervalle d'arrivée. Les causes persistent
-pendant le match et restent dans son journal.
+Le service accepte la connexion sans expulsion au seul motif du contournement et conserve une cause
+dégradée `legacy_bypass` par camp. Avant go, il bloque les lancements pris en charge jusqu'à l'approbation
+explicite de ce camp, même avec deux préparations explicites et indépendamment de l'expiration.
+`Approve bypass for side A` (ou B) indique l'approbation en attente au-dessus de `Continue in degraded mode`.
+Approuver le contournement ne compte ce camp comme implicitement prêt que pendant sa connexion,
+sans changer sa préparation explicite ni l'**échéance initiale de préparation**.
+Le traitement distingue le moment de la connexion : le contournement après go est consigné sans approbation
+pour un camp connecté sans remise effective du go, sans aucune décision en attente, même après expiration de l'arrivée.
+Il conserve l'autorité des autres invitations actuelles et la progression par les connexions,
+sans nouveau go ni renouvellement de l'intervalle d'arrivée, et ne peut pas autoriser un lancement local en double ;
+une connexion après remise effective du go n'est pas un nouveau contournement. Les causes réelles de
+forçage/contournement persistent pendant le match et restent dans son journal ; un simple retard n'en crée pas.
 
-À **chaque revanche**, téléchargez et envoyez le nouveau fichier phase-4 et son code optionnel pour
-chaque camp distant. Les anciens fichiers phase-4 refusent le lobby terminé malgré les **identifiants
-de jeu conservés** ; leurs octets et codes changent avec l'invitation. Seuls les fichiers legacy ou
-les connexions manuelles réutilisent ces identifiants si l'adresse et les ports correspondent encore,
-avec le traitement du contournement ci-dessus. Retaper l'ancien mot de passe dans un nouveau duel
-ne réactive pas l'autorité phase-4.
+Le budget invité, l'intervalle d'interrogation et le délai de requête sont enregistrés dans l'invitation générée.
+Une tentative commence juste avant l'envoi de la préparation, après préparation locale réussie et
+éventuelle vérification du code, et couvre le POST, les requêtes de statut et les attentes intermédiaires.
+Le premier GET de statut est immédiat après une réponse de préparation réussie s'il reste du budget.
+Chaque GET suivant attend au moins le `go_poll_s` enregistré après la réponse de statut précédente.
+Chaque requête est bornée par le délai de requête enregistré et le budget restant de la tentative ;
+temps du service, durée des réponses, nombre de requêtes et changements d'horloge civile ne peuvent pas prolonger la tentative.
+Les nouveaux lanceurs continuent sur les réponses valides expirées mais en attente et lancent une seule
+fois sur autorisation actuelle valide reçue avant leur limite locale. Ils affichent l'attente de l'hôte,
+sans présenter la fenêtre du service comme une limite de lancement.
 
-Pour l'API : les actions locales protégées de `POST /api/action`, `ready` et la compatibilité
-`open_game`, utilisent la même autorisation de départ ; `continue_start` et `cancel` portent les
-décisions de l'opérateur. `POST /<token>/ready` et `GET /<token>/start` ne servent que le camp et le
-lobby courant de l'invitation et n'offrent jamais la continuation de l'hôte. `/api/state` expose
-préparations explicites/implicites approuvées, présence, phase, go, temps restant, verrou, décision en
-attente et causes dégradées persistantes. Préparation, go, dépassement, contournement et continuation
-sont journalisés sans secrets d'invitation ; les interrogations ne répètent pas ces transitions.
+À épuisement du budget local, sur **erreur réseau**, erreur HTTP ou réponse invalide, le lanceur explique
+la cause et ne lance pas : vérifiez avec l'hôte, puis rouvrez le **même fichier du lobby courant** pour
+réessayer avec une nouvelle tentative indépendante tant que cette invitation reste valide. La préparation
+est idempotente. Annulation, fin, erreur du lobby, arrêt ou remplacement invalident l'invitation :
+demandez le **nouveau fichier et le code optionnel**. Un service incompatible exige aussi sa mise à jour
+et un nouveau fichier ; n'utilisez pas un fichier endommagé ou remplacé.
+
+Les anciens fichiers à autorisation phase-4 et les appels sans sélection gardent une compatibilité limitée :
+les anciens fichiers phase-4 gardent le parcours rapide sur autorité valide avant expiration, mais
+refusent une fenêtre active expirée ou une invitation invalide. L'expiration s'évalue par phase active :
+une nouvelle fenêtre d'arrivée après un go tardif peut autoriser un ancien fichier encore en attente ou relancé.
+Cependant, une invocation terminée ne reprend jamais automatiquement, et les fichiers antérieurs à la phase-5 ne prennent pas en charge l'attente invitée prolongée.
+Demandez un fichier nouvellement généré pour obtenir ce budget.
+
+À **chaque revanche**, téléchargez et envoyez le nouveau fichier phase-5 et son code optionnel pour chaque camp distant.
+Autorité d'invitation, octets du fichier et code optionnel sont renouvelés, malgré les **identifiants de jeu conservés**.
+Les anciens fichiers phase-4 refusent le lobby terminé ; les anciens fichiers phase-5 ne peuvent pas non plus autoriser le lobby de remplacement.
+Seuls les fichiers legacy ou les connexions manuelles réutilisent ces identifiants si l'adresse et les
+ports correspondent encore, avec le traitement du contournement ci-dessus. Retaper l'ancien mot de
+passe dans un nouveau duel ne réactive pas une invitation terminée.
+
+Commandes locales et actions API correspondantes (les libellés de décision apparaissent au-dessus de `Continue in degraded mode`) :
+
+| Commande / décision | Requête | Action |
+| --- | --- | --- |
+| `Ready` | `POST /api/action` | `ready` |
+| `Force readiness` / `Continue in degraded mode` | `POST /api/action` | `continue_start` |
+| `Approve bypass for side A` / `Continue in degraded mode` | `POST /api/action` | `continue_start` |
+| `Approve bypass for side B` / `Continue in degraded mode` | `POST /api/action` | `continue_start` |
+| `Cancel start` | `POST /api/action` | `cancel` |
+
+Pour l'API : l'action locale protégée `ready` de `POST /api/action` enregistre la préparation locale ;
+la compatibilité `open_game` utilise la même autorisation de départ. `continue_start` réalise uniquement
+l'approbation exceptionnelle ou le forçage de préparation applicable ; `cancel` annule l'attente dans les deux phases.
+`POST /<token>/ready` exige exactement `side` et `lobby_id` ; `GET /<token>/start` n'a pas de corps.
+Ces routes d'invitation n'offrent jamais la continuation de l'hôte. Les nouveaux lanceurs envoient un seul
+`X-PZDuel-Start-Contract: 2` pour la préparation et le statut. Un appel sans sélection reçoit la forme legacy à 18 clés ;
+le contrat 2 a 19 clés, dont `deadline_expired`. Toute autre sélection ou sélection répétée est refusée.
+La sélection n'accorde aucune autorité : jeton, camp, lobby, route, méthode HTTP, limites du corps et
+contrôles d'annulation/remplacement restent obligatoires. La validation refuse identité, forme, types
+et autorité incohérents ; `remaining_s = 0` peut autoriser l'arrivée uniquement avec une autorité actuelle valide du contrat 2.
+Les réponses legacy masquent go/autorisation pendant une fenêtre active expirée, gardent `timeout_latched = false`
+et `timeout_missing = []` et ne comptent pas un go masqué comme remis.
+Les réponses au POST de préparation et au GET de statut peuvent toutes deux remettre le go : une réponse
+avec `launch_authorized = true` et go compte comme remise effective pour la détection des contournements,
+y compris le POST de préparation qui émet le go. Les lanceurs phase-5 ignorent le go dans la réponse au POST
+et exigent un GET de statut de confirmation avant de lancer ; les anciens lanceurs phase-4 et les appels API
+peuvent utiliser l'autorisation du POST.
+`/api/state` expose les 17 champs communs, avec des dictionnaires A/B de préparation explicite/implicite
+approuvée et de présence actuelle, ainsi que `lobby_id`, phase, go, échéance, temps restant, expiration, verrou de
+compatibilité faux, camps manquants au premier dépassement, décision en attente, `degraded`, causes dégradées persistantes,
+éligibilité et réglages d'interrogation/requête. Les champs propres aux invités sont `side` et `launch_authorized`.
+Préparation, go, dépassement, contournement et continuation exceptionnelle sont journalisés sans secrets
+d'invitation ; les interrogations ne répètent pas ces transitions.
 
 ### Le code du lanceur (en option, éteint par défaut)
 
@@ -431,17 +493,19 @@ les défauts de ce preset), et `Valeurs par défaut` les remet.
 
 ### Revanche ou nouveau duel
 
-- **Revanche** (`Revanche`) : les identifiants de jeu sont conservés, mais chaque invitation phase-4
-  est renouvelée. Téléchargez et envoyez le nouveau `.bat` et son code optionnel à chaque joueur
-  distant. L'ancien lien et le fichier phase-4 n'autorisent plus le lancement.
-- **Nouveau duel** (`Nouveau duel`) : envoyez aussi le nouveau fichier phase-4 et son code optionnel.
+- **Revanche** (`Revanche`) : les identifiants de jeu sont conservés et une nouvelle invitation phase-5
+  est générée pour chaque camp distant.
+  Téléchargez et envoyez le nouveau `.bat` et son code optionnel à chaque joueur distant.
+  L'ancien lien et le fichier phase-4 n'autorisent plus le lancement.
+  Les anciens fichiers phase-5 ne peuvent pas non plus autoriser le nouveau lobby.
+- **Nouveau duel** (`Nouveau duel`) : envoyez aussi le nouveau fichier phase-5 et son code optionnel.
   Réutiliser l'ancien mot de passe du serveur ne rétablit pas l'autorité d'un lobby terminé.
 - **Compatibilité legacy uniquement** : un fichier legacy `.bat` déjà envoyé reste valide
   si adresse, ports et identifiants conservés correspondent encore. Pour les fichiers legacy, un
   nouveau duel peut périmer un `.bat` déjà envoyé en changeant le mot de passe ; il faut alors
   renvoyer le nouveau `.bat`. Les connexions manuelles peuvent aussi réutiliser les identifiants.
   Ces contournements restent dégradés et exigent une approbation avant go.
-  Cette réutilisation ne s'applique jamais aux fichiers phase-4.
+  Cette réutilisation ne s'applique jamais aux fichiers phase-4/phase-5 liés à une invitation.
 
 Les [archives de campagne phase-4](docs/campaigns/phase4/plan.md) réunissent la spec/le plan approuvés,
 le brief et les constats inchangés et le [registre de duel réel](docs/campaigns/phase4/real-duel.md)
