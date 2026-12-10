@@ -2371,7 +2371,8 @@ def test_p13_mock_ui_timeout_partial_arrival_and_continuation(coordinator, monke
     expired = engine.snapshot()
     [result] = run_lobby_ui([expired])
     html = result["html"]
-    assert "Timeout latched: readiness; missing readiness: A, B" in html
+    assert "Still waiting: readiness; missing readiness: A, B" in html
+    assert "Force readiness" in html
     assert 'data-action="continue-start"' in html and 'data-action="cancel"' in html
     assert engine._mock_launched == set()
     assert click("continue-start")[0]
@@ -2391,19 +2392,28 @@ def test_p13_mock_ui_timeout_partial_arrival_and_continuation(coordinator, monke
     mono.now += 120
     expired = engine.snapshot()
     [result] = run_lobby_ui([expired])
-    assert "Timeout latched: arrival; missing connections: B" in result["html"]
-    assert click("simulate")[0]  # Late readiness cannot clear the latch or authorize a launch.
-    assert engine._mock_launched == {"A"}
-    assert click("continue-start")[0]
+    assert "Still waiting: arrival; missing connections: B" in result["html"]
+    assert 'data-action="continue-start"' not in result["html"]
+    assert 'data-action="cancel"' in result["html"]
+    records = start_records(path)
+    [result] = run_lobby_ui([expired], ["continue-start"])
+    assert result["requests"] == []  # A stale delegated click sends no continuation.
+    assert not engine.action("continue_start")[0]
+    assert start_records(path) == records
+    assert click("simulate")[0]  # Ordinary late arrival progresses under the same go.
     [result] = run_lobby_ui([engine.snapshot()])
     assert "Degraded start" in result["html"]
-    assert "Timeout continuation (arrival; missing: B)" in result["html"]
+    assert "Timeout continuation (readiness; missing: A, B)" in result["html"]
+    assert "Timeout continuation (arrival" not in result["html"]
+    assert engine.state.start.degraded_causes == [{
+        "cause": "timeout_continuation", "phase": "readiness", "missing": ["A", "B"]}]
     assert engine.state.start.go == go
     assert engine._mock_launched == {"A", "B"} and engine._client is None
     records = start_records(path)
     for _ in range(3):
-        run_lobby_ui([engine.snapshot()])
-        assert not click("continue-start")[0]
+        [result] = run_lobby_ui([engine.snapshot()], ["continue-start"])
+        assert result["requests"] == []
+        assert not engine.action("continue_start")[0]
     assert start_records(path) == records
     assert len([r for r in records if r["data"]["start"] == "go"]) == 1
     assert click("cancel")[0]

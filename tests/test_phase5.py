@@ -3134,3 +3134,251 @@ def test_p12_concurrent_force_actions_and_polls_share_one_durable_go_and_spawn(
     assert engine._local_dispatching is engine._local_launch_go is engine._local_waiter is None
     for secret in ("secret-A", "secret-B", "secret-token-A", "secret-token-B"):
         assert secret not in local_observation._journal.path.read_text()
+
+
+# P15: render the service's live state, including ordinary late progress and real decisions.
+def assert_p15_waiting_safety(html):
+    assert "Once a player connects, their world runs and can injure them before countdown." in html
+    assert 'data-action="cancel"' in html
+    assert '>Cancel start</button>' in html
+    for claim in ("frozen", "freeze", "invisible", "invulnerable", "protected",
+                  "protection", "cannot be hurt", "cannot injure", "cannot take damage"):
+        assert claim not in html.lower()
+
+
+@pytest.mark.parametrize("phase", ["readiness", "arrival"])
+def test_p15_actual_windows_render_119_120_130_and_late_progress(coordinator, phase):
+    from test_phase3_p9f21 import run_lobby_ui
+
+    engine, wall, mono, path = coordinator
+    lobby = open_coordinator(engine)
+    engine.submit_ready("A", lobby)
+    if phase == "arrival":
+        engine.submit_ready("B", lobby)
+        engine.start_status("A", lobby)  # Actual delivery, so A's arrival is ordinary.
+    origin = mono.now
+    snapshots = []
+    for elapsed in (119, 120, 130):
+        mono.now = origin + elapsed
+        if phase == "arrival" and elapsed == 130:
+            engine._match.observe(A='<élève & "ami">')
+        snapshot = engine.snapshot()
+        start = snapshot["start"]
+        assert start["phase"] == phase
+        assert start["remaining_s"] == max(0, 120 - elapsed)
+        assert start["deadline_expired"] is (elapsed >= 120)
+        assert start["pending_decision"] is None and not start["degraded"]
+        snapshots.append(snapshot)
+    records = start_records(path)
+    results = run_lobby_ui(snapshots, ["continue-start"] * 3)
+    for elapsed, result in zip((119, 120, 130), results):
+        html = result["html"]
+        assert_p15_waiting_safety(html)
+        actionable = phase == "readiness" and elapsed >= 120
+        assert html.count('data-action="continue-start"') == int(actionable)
+        assert result["requests"] == ([{
+            "path": "/api/action", "body": {"action": "continue_start"}}] if actionable else [])
+        if elapsed == 119:
+            assert "Remaining: 1 s (service)" in html
+            assert "Still waiting" not in html
+        else:
+            missing = "A, B" if phase == "arrival" and elapsed == 120 else "B"
+            kind = "connections" if phase == "arrival" else "readiness"
+            assert f"Still waiting: {phase}; missing {kind}: {missing}" in html
+            assert 'id="start-remaining"' not in html
+        if actionable:
+            assert "Force readiness" in html
+            assert 'aria-describedby="start-decision-label">Continue in degraded mode</button>' in html
+        for stale_label in ("Timeout latched", "Degraded start", "host decision", "failed"):
+            assert stale_label.lower() not in html.lower()
+        if engine.state.config["mode"] == "host":
+            label = "Waiting for opponent readiness" if phase == "readiness" else "Starting the game"
+            assert f'disabled>{label}</button>' in html
+            if actionable:
+                assert ('You can keep waiting or use Continue in degraded mode below to force readiness.'
+                        in html)
+            else:
+                assert 'below to force readiness' not in html
+        else:
+            assert 'data-action="open-game"' not in html
+            assert 'class="primary' not in html
+    assert start_records(path) == records
+    if phase == "arrival":
+        assert snapshots[-1]["start"]["timeout_missing"] == ["A", "B"]
+        assert "&lt;élève &amp; &quot;ami&quot;&gt;" in results[-1]["html"]
+        engine._match.observe(B="late-B")
+    else:
+        engine.submit_ready("B", lobby)  # Late ordinary readiness issues go automatically.
+    progressed = engine.snapshot()
+    [result] = run_lobby_ui([progressed], ["continue-start"])
+    assert "Once a player connects, their world runs and can injure them before countdown." in result["html"]
+    assert result["requests"] == []
+    assert "Common go: issued" in result["html"]
+    assert "Degraded start" not in result["html"] and "host decision" not in result["html"]
+    assert 'data-action="continue-start"' not in result["html"]
+    if engine.state.config["mode"] == "host":
+        assert 'disabled>Starting the game</button>' in result["html"]
+    assert not progressed["start"]["degraded_causes"]
+    facts = start_records(path)
+    assert sum(r["data"]["start"] == "go" for r in facts) == 1
+    assert not any(r["data"]["start"] == "continue" for r in facts)
+
+
+def test_p15_expired_readiness_guidance_tracks_current_missing_sides(coordinator):
+    from test_phase3_p9f21 import run_lobby_ui
+
+    engine, wall, mono, path = coordinator
+    lobby = open_coordinator(engine)
+    mono.now += 120
+    expired = engine.snapshot()
+    mono.now += 10
+    engine.submit_ready("A", lobby)
+    current = engine.snapshot()
+    assert current["start"]["timeout_missing"] == ["A", "B"]
+    first, second = run_lobby_ui([expired, current])
+    assert "Still waiting: readiness; missing readiness: A, B" in first["html"]
+    assert "Still waiting: readiness; missing readiness: B" in second["html"]
+    for result in (first, second):
+        assert_p15_waiting_safety(result["html"])
+        assert "Force readiness" in result["html"]
+        assert "host decision" not in result["html"]
+        assert "Degraded start" not in result["html"]
+
+
+@pytest.mark.parametrize("elapsed", [0, 120, 130])
+@pytest.mark.parametrize("explicit", [False, True])
+@pytest.mark.parametrize("windows_locale", [False, True])
+def test_p15_two_bypass_approvals_precede_separate_current_readiness_force(
+    coordinator, monkeypatch, elapsed, explicit, windows_locale,
+):
+    import subprocess
+
+    from test_phase3_p9f21 import run_lobby_ui
+
+    if windows_locale:
+        monkeypatch.setattr(subprocess, "_text_encoding", lambda: "cp1252")
+    engine, wall, mono, path = coordinator
+    lobby = open_coordinator(engine)
+    origin = mono.now
+    engine._match.observe(A='<élève & "ami">', B="<ancien>")
+    if explicit:
+        engine.submit_ready("A", lobby)
+        engine.submit_ready("B", lobby)
+    mono.now = origin + elapsed
+
+    def render(click=False):
+        snapshot = engine.snapshot()
+        [result] = run_lobby_ui([snapshot], ["continue-start"] if click else [])
+        html = result["html"]
+        if snapshot["start"]["phase"] in ("readiness", "arrival"):
+            assert_p15_waiting_safety(html)
+        else:
+            assert "Once a player connects, their world runs and can injure them before countdown." in html
+        assert "Degraded start" in html
+        assert "Legacy/manual bypass (side A)" in html
+        assert "Legacy/manual bypass (side B)" in html
+        assert "<ancien>" not in html and "&lt;ancien&gt;" in html
+        if snapshot["players"]["A"]:
+            assert "&lt;élève &amp; &quot;ami&quot;&gt;" in html
+        return snapshot, result
+
+    for side in SIDES:
+        snapshot, result = render(click=True)
+        assert snapshot["start"]["pending_decision"] == {"cause": "legacy_bypass", "side": side}
+        assert f"Approve bypass for side {side}" in result["html"]
+        assert 'aria-describedby="start-decision-label">Continue in degraded mode</button>' in result["html"]
+        assert "Force readiness" not in result["html"]
+        assert result["html"].count('data-action="continue-start"') == 1
+        assert result["requests"] == [{"path": "/api/action", "body": {"action": "continue_start"}}]
+        engine.continue_start(lobby)
+        if side == "A" and not explicit:
+            engine._match.observe(A=None)  # Approved implicit readiness requires current presence.
+    if not explicit:
+        snapshot, result = render()
+        assert snapshot["start"]["pending_decision"] is None
+        assert snapshot["start"]["implicit_ready"] == {"A": False, "B": True}
+        assert snapshot["start"]["go"] is None
+        assert "host decision required" not in result["html"]
+        if elapsed == 0:
+            assert 'data-action="continue-start"' not in result["html"]
+            mono.now = origin + 130
+        snapshot, result = render(click=True)
+        assert "Still waiting: readiness; missing readiness: A" in result["html"]
+        assert "Force readiness" in result["html"]
+        assert "Approve bypass" not in result["html"]
+        assert result["requests"] == [{"path": "/api/action", "body": {"action": "continue_start"}}]
+        engine.continue_start(lobby)
+    snapshot, result = render(click=True)
+    go = snapshot["start"]["go"]
+    assert go and snapshot["start"]["phase"] in ("arrival", "complete")
+    assert result["requests"] == []
+    assert 'data-action="continue-start"' not in result["html"]
+    causes = [{"cause": "legacy_bypass", "side": side} for side in SIDES]
+    if not explicit:
+        causes.append({"cause": "timeout_continuation", "phase": "readiness", "missing": ["A"]})
+        assert "Timeout continuation (readiness; missing: A)" in result["html"]
+        mono.now += 130
+        snapshot, result = render(click=True)
+        assert "Still waiting: arrival; missing connections: A" in result["html"]
+        assert snapshot["start"]["go"] == go and result["requests"] == []
+        assert 'data-action="continue-start"' not in result["html"]
+    assert snapshot["start"]["degraded_causes"] == causes
+    assert snapshot["start"]["explicit_ready"] == dict.fromkeys(SIDES, explicit)
+    facts = start_records(path)
+    assert sum(r["data"]["start"] == "go" for r in facts) == 1
+    assert [r["side"] for r in facts if r["data"].get("cause") == "bypass_continuation"] == list(SIDES)
+    forces = [r["data"] for r in facts if r["data"].get("cause") == "timeout_continuation"]
+    assert forces == ([] if explicit else [{"start": "continue", "lobby_id": lobby, **causes[-1]}])
+
+
+@pytest.mark.parametrize("phase", ["readiness", "arrival"])
+@pytest.mark.parametrize("elapsed", [119, 120, 130])
+def test_p15_waiting_cancel_dispatches_before_and_after_expiry(coordinator, monkeypatch, phase, elapsed):
+    from test_phase3_p9f21 import run_lobby_ui
+
+    engine, wall, mono, path = coordinator
+    lobby = open_coordinator(engine)
+    monkeypatch.setattr(engine._match, "shutdown", lambda: True)
+    if phase == "arrival":
+        engine.submit_ready("A", lobby)
+        engine.submit_ready("B", lobby)
+    mono.now += elapsed
+    snapshot = engine.snapshot()
+    [result] = run_lobby_ui([snapshot], ["cancel"])
+    assert_p15_waiting_safety(result["html"])
+    assert result["requests"] == [{"path": "/api/action", "body": {"action": "cancel"}}]
+    assert engine.action(result["requests"][0]["body"]["action"])[0]
+    assert engine.snapshot()["start"]["phase"] == "terminated"
+    with pytest.raises(ActionRefused):
+        engine.continue_start(lobby)
+    facts = start_records(path)
+    assert sum(r["data"]["start"] == "go" for r in facts) == int(phase == "arrival")
+    assert not any(r["data"]["start"] == "continue" for r in facts)
+
+
+@pytest.mark.parametrize("elapsed", [119, 120, 130])
+def test_p15_post_go_bypass_cause_never_offers_approval_or_arrival_force(coordinator, elapsed):
+    from test_phase3_p9f21 import run_lobby_ui
+
+    engine, wall, mono, path = coordinator
+    lobby = open_coordinator(engine)
+    engine.submit_ready("A", lobby)
+    go = engine.submit_ready("B", lobby)["go"]  # Only B has actually received go.
+    mono.now += elapsed
+    engine._match.observe(A='<élève & "ami">')
+    snapshot = engine.snapshot()
+    assert snapshot["start"]["pending_decision"] is None
+    assert snapshot["start"]["degraded_causes"] == [{"cause": "legacy_bypass", "side": "A"}]
+    [result] = run_lobby_ui([snapshot], ["continue-start"])
+    html = result["html"]
+    assert_p15_waiting_safety(html)
+    assert "Degraded start" in html and "Legacy/manual bypass (side A)" in html
+    assert "&lt;élève &amp; &quot;ami&quot;&gt;" in html
+    assert 'data-action="continue-start"' not in html and result["requests"] == []
+    assert "host decision" not in html
+    assert engine.start_status("B", lobby)["go"] == go
+    assert engine.snapshot()["start"]["deadline"] == snapshot["start"]["deadline"]
+    with pytest.raises(ActionRefused):
+        engine.continue_start(lobby)
+    assert sum(r["data"]["start"] == "go" for r in start_records(path)) == 1
+    assert not any(r["data"]["start"] == "continue" for r in start_records(path))

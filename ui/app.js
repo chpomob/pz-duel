@@ -710,30 +710,32 @@ function startNotice() {
   const start = S.start || {};
   const phase = start.phase || 'idle';
   const sides = ['A', 'B'];
-  const missingReady = sides.filter(side => !(start.explicit_ready || {})[side] && !(start.implicit_ready || {})[side]);
+  const missingReady = missingStartReadiness(start);
   const missingConnections = sides.filter(side => !(start.connected || {})[side]);
   const pending = start.pending_decision;
+  const waiting = phase === 'readiness' || phase === 'arrival';
+  const decision = startDecision();
   const parts = [
     `<p class="notice" id="start-warning">${START_WARNING}</p>`,
     `<p class="hint" id="start-phase">Start phase: ${esc(phase)}; Common go: ${start.go ? 'issued' : 'waiting'}</p>`,
   ];
   if (!(S.config && S.config.mode === 'referee')) parts.push(...sides.map(startSide));
   parts.push(`<p class="hint">Missing readiness: ${esc(missingReady.join(', ') || 'none')}; Missing connections: ${esc(missingConnections.join(', ') || 'none')}</p>`);
-  if (Number.isFinite(start.remaining_s)) {
+  if (waiting && start.deadline_expired) {
+    const missing = (phase === 'arrival' ? missingConnections : missingReady).join(', ') || 'none';
+    parts.push(`<p class="hint" id="start-waiting">Still waiting: ${esc(phase)}; missing ${phase === 'arrival' ? 'connections' : 'readiness'}: ${esc(missing)}</p>`);
+  } else if (Number.isFinite(start.remaining_s)) {
     parts.push(`<p class="hint" id="start-remaining">Remaining: ${esc(start.remaining_s)} s (service)</p>`);
   }
-  if (start.timeout_latched) {
-    const missing = (start.timeout_missing || []).join(', ') || 'none';
-    parts.push(`<p class="err" id="start-timeout">Timeout latched: ${esc(phase)}; missing ${phase === 'arrival' ? 'connections' : 'readiness'}: ${esc(missing)}</p>`);
-  }
-  if (pending && pending.cause === 'legacy_bypass') {
+  if (decision && decision.kind === 'bypass') {
     parts.push(`<p class="err" id="start-bypass">Legacy/manual bypass: ${esc(pending.side)}; host decision required</p>`);
   }
   if (start.degraded) {
     parts.push(`<div class="notice" id="start-degraded">Degraded start<ul>${(start.degraded_causes || []).map(cause => `<li>${esc(startCause(cause))}</li>`).join('')}</ul></div>`);
   }
-  if (start.timeout_latched || pending) {
-    parts.push(`<div class="actions" id="start-decision"><button class="ghost" data-action="continue-start">Continue in degraded mode</button><button class="danger" data-action="cancel">Cancel start</button></div>`);
+  if (waiting) {
+    if (decision) parts.push(`<p class="hint" id="start-decision-label">${esc(decision.label)}</p>`);
+    parts.push(`<div class="actions" id="start-decision">${decision ? '<button class="ghost" data-action="continue-start" aria-describedby="start-decision-label">Continue in degraded mode</button>' : ''}<button class="danger" data-action="cancel">Cancel start</button></div>`);
   }
   return parts.join('');
 }
@@ -756,13 +758,36 @@ function announceNotice(view) {
 
 // One primary action submits local readiness; only the service can authorize launch.
 const DUEL_STARTING = 'Common go issued. Waiting for both players to connect and start checks to pass.';
+
+// Keep readiness decisions with the primary action so invitation rendering includes both.
+function missingStartReadiness(start) {
+  return ['A', 'B'].filter(side => !(start.explicit_ready || {})[side]
+    && !((start.implicit_ready || {})[side] && (start.connected || {})[side]));
+}
+
+// Approval and forcing are separate decisions. Recheck the latest state at click time too.
+function startDecision() {
+  const start = S.start || {};
+  if (S.phase !== 'lobby' || start.phase !== 'readiness' || start.go) return null;
+  const pending = start.pending_decision;
+  if (pending) {
+    return pending.cause === 'legacy_bypass'
+      ? { kind: 'bypass', label: `Approve bypass for side ${pending.side}` } : null;
+  }
+  return start.deadline_expired && missingStartReadiness(start).length
+    ? { kind: 'force', label: 'Force readiness' } : null;
+}
+
 function primaryAction() {
   const start = S.start || {};
   if (start.go) return { label: 'Starting the game', disabled: true, why: DUEL_STARTING, id: 'duel-starting' };
   if ((start.explicit_ready || {}).A) {
-    const why = start.pending_decision || start.timeout_latched
+    const pending = start.pending_decision;
+    const why = pending && pending.cause === 'legacy_bypass'
       ? 'Your readiness is recorded. A host decision is required before launch.'
-      : 'Your readiness is recorded. Waiting for the other side to be ready.';
+      : startDecision()?.kind === 'force'
+        ? 'Your readiness is recorded. You can keep waiting or use Continue in degraded mode below to force readiness.'
+        : 'Your readiness is recorded. Waiting for the other side to be ready.';
     return { label: 'Waiting for opponent readiness', disabled: true, why, id: 'readiness-wait' };
   }
   return { label: 'Ready', disabled: false, why: '', id: '' };
@@ -1144,7 +1169,7 @@ document.addEventListener('click', async (ev) => {
   if (a === 'cancel') { return act('cancel'); }
   if (a === 'simulate') { return act('simulate_join'); }
   if (a === 'open-game') { return act('ready'); }
-  if (a === 'continue-start') { return act('continue_start'); }
+  if (a === 'continue-start' && startDecision()) { return act('continue_start'); }
 });
 
 // The QR fold keeps the host's choice: `shell` rewrites the card at each change (P9F13).

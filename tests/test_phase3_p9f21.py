@@ -95,18 +95,19 @@ def test_start_view_distinguishes_explicit_implicit_and_connected_sides():
 def test_lobby_renders_waiting_start_and_escaped_user_content():
     from service.state import StartView
 
-    start = StartView(phase="readiness", remaining_s=0, timeout_latched=True,
-                      timeout_missing=["B"], pending_decision={"cause": "timeout", "phase": "readiness"},
+    start = StartView(phase="readiness", remaining_s=0, deadline_expired=True,
+                      timeout_missing=["A", "B"], explicit_ready={"A": True, "B": False},
                       degraded=True, degraded_causes=[{"cause": "<échec>&", "side": "A"}]).to_dict()
     [html] = render_lobbies([{"start": start, "players": {"A": '<élève & "ami">'}}])
     assert "${startNotice()}${announceNotice(" in UI_SCRIPT.read_text(encoding="utf-8")
     assert "&lt;élève &amp; &quot;ami&quot;&gt;" in html
     assert "&lt;échec&gt;&amp;" in html and "<échec>" not in html
-    assert "Timeout latched: readiness; missing readiness: B" in html
-    assert 'data-action="continue-start"' in html and "Continue in degraded mode" in html
+    assert "Still waiting: readiness; missing readiness: B" in html
+    assert 'data-action="continue-start"' in html and "Force readiness" in html
     assert 'data-action="cancel"' in html
     assert "Once a player connects, their world runs and can injure them before countdown." in html
-    assert "Remaining: 0 s (service)" in html
+    assert 'id="start-remaining"' not in html
+    assert "host decision is required" not in html
     assert "Degraded start" in html
     for claim in ("frozen", "invisible", "invulnerable", "protected", "cannot be hurt", "tenu :"):
         assert claim not in html.lower()
@@ -123,9 +124,13 @@ def test_p9f23_waiting_start_notice_survives_a_windows_locale(monkeypatch):
 @pytest.mark.parametrize("go", [None, "issued"])
 def test_timeout_label_follows_the_service_phase(phase, missing_kind, go):
     [html] = render_lobbies([{"start": {
-        "phase": phase, "go": go, "timeout_latched": True, "timeout_missing": ["B"],
+        "phase": phase, "go": go, "deadline_expired": True, "timeout_missing": ["A", "B"],
+        "explicit_ready": {"A": True, "B": False}, "connected": {"A": True, "B": False},
     }}])
-    assert f"Timeout latched: {phase}; missing {missing_kind}: B" in html
+    assert f"Still waiting: {phase}; missing {missing_kind}: B" in html
+    assert "Timeout latched" not in html
+    assert html.count('data-action="continue-start"') == int(phase == "readiness" and go is None)
+    assert 'data-action="cancel"' in html
 
 
 # -- P9F24 : l'attente bornée -----------------------------------------------------------------
