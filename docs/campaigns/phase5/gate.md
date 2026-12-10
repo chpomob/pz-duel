@@ -35,25 +35,43 @@ cas que A2 couvrait (même attente, condition d'affichage différente).
 
 ## 4. Suite complète locale
 
-`python docs/campaigns/phase5/scaffolding/gate.py --step P18` (aucune désélection) :
+`python docs/campaigns/phase5/scaffolding/gate.py --step P18` (aucune désélection) sur `e1ca453` :
 
-TO_FILL (nombre passed/skipped, durée).
+    6293 passed, 6 skipped in 1673.35s (0:27:53)
 
 ## 5. CI au HEAD final
 
-TO_FILL : run id, 6 combinaisons pytest (Linux/Windows × 3.12/3.13/3.14), build Windows + smoke.
+Run **48508048717** sur `7fb1dc1`, 7/7 jobs verts :
 
+| Job | Résultat |
+|---|---|
+| `pytest (3.12)`, `pytest (3.13)`, `pytest (3.14)` | success |
+| `pytest-windows (3.12)`, `pytest-windows (3.13)`, `pytest-windows (3.14)` | success |
+| `build-windows` + `test-build` (smoke) | success |
+
+Le job 3.13 est celui qui avait révélé le test instable F2 ; il est vert après la correction.
 Historique : runs P13–P15 rouges **comme prévu par le plan** (assertions allowlistées rouges jusqu'à
-leur étape propriétaire), P16 vert, puis F1/F2 corrigés au HEAD.
+leur étape propriétaire), P16 vert, puis F1/F2 corrigés et revérifiés au HEAD.
 
-## 6. Parcours utilisateur
+## 6. Parcours utilisateur (navigateur réel, Chrome headless via CDP)
 
-TO_FILL : démarrage, attente informative après expiration, go automatique à l'arrivée tardive,
-décompte à la dernière connexion, sans clic « mode dégradé » ; captures et journal.
+Service réel en mode simulé sur `127.0.0.1:8767`, preset « Démo 90 s », parcours piloté au clic
+(scripts `~/.hermes/cache/scratch/ux-cdp.mjs` et `ux-expiry.mjs`, captures dans `ux/`).
+
+| Instant | État mesuré (/api/state) | Écran |
+|---|---|---|
+| lancement | `phase=lobby`, `start.phase=readiness`, `go=null` | Lobby « en attente de l'adversaire » |
+| +8 s, hôte prêt | `remaining_s=116.4` | « Waiting for opponent readiness », A prêt, B non |
+| **+120,1 s, aucun clic** | `deadline_expired=true`, `timeout_latched=false`, `pending_decision=null`, `degraded=false`, `go=null` | « Start phase: readiness; Common go: waiting », « Missing readiness: B », **« Still waiting: readiness; missing readiness: B »**, forçage proposé, annulation disponible |
+| invité simulé | `go` émis immédiatement, `connected={A:true,B:true}` | décompte puis match, joueurs « hôte (toi) » + « joueur B (sim) » |
+
+Aucune fenêtre modale, aucun verrou, aucun clic de « mode dégradé » nécessaire : l'expiration est
+purement informative et le départ part seul à l'arrivée de l'invité. Capture de référence :
+`ux/08-expired-full.png`.
 
 ## 7. Suites proposées (hors livraison)
 
-- Renommer le contrôle de forçage (« Force readiness ») dans l'UI, les docs et les trois tests qui
-  portent le libellé actuel.
-- `campaign.log` tracké : réconcilié depuis `runner.log` après la campagne.
-- Phase 4 : P18/AC18 toujours INCOMPLETE (0/3 manches à deux humains), P19 BLOCKED — inchangé.
+- Le bouton de forçage s'intitule encore « Continue in degraded mode » alors que l'état n'est pas
+  dégradé (`degraded=false`) et que l'infobulle dit « Force readiness » ; le libellé est inscrit au
+  contrat documentaire (READMEs FR/EN, `test_phase4_archive`), donc son renommage touche docs +
+  trois tests. Proposé en suivi, pas fait dans cette livraison.
