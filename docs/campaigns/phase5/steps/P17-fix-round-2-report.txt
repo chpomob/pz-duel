@@ -1,0 +1,38 @@
+P17 review fix round 2
+
+Finding source:
+docs/campaigns/phase5/loop-out/P17/phase5-p17/02_review_2.json
+
+A1 — UNRESOLVED: historical commit subject
+
+The implementation commit a935f805a6ecf02225d3e5fbcabd892e94547165
+still has the placeholder subject "build: phase5-p17 — ---".
+Round 1 documented a replacement subject, but its actual commit,
+052a9b4ef158a1a3dd97fb74971b6a70f544b346, was titled
+"fix: phase5-p17 — round 1". A report proposing a subject does not
+change Git history and must not be counted as resolving this finding.
+
+The requested replacement subject is:
+
+feat(phase5): P17 — Evaluate the frozen tree using validated_implementation
+
+This names Amendment A3's change in tests/test_phase4_archive.py:
+the frozen-tree evaluation uses P21-GATE.validated_implementation
+(de0c3fac56cd00bbc48c90bc22d4a7842d79bfd3) for historical scope,
+exact blob digests and historical test-name removal analysis.
+
+Resolution requires the commit-producing workflow to apply the subject.
+docs/campaigns/phase5/run-steps.py already rewrites the final squash
+commit to "feat(phase5): P17 — <plan title>" after loop approval and
+a successful gate. That existing post-review step can supply the
+descriptive final campaign entry. Renaming a935f80 itself would instead
+require rewriting it and its descendants; a new fix-round commit cannot
+rename an ancestor. No history rewrite was performed in this round.
+
+No test or implementation edit is justified by this metadata finding.
+Phase-4 archives, evidence and recorded hashes are unchanged.
+
+Validation:
+.venv/bin/python -m pytest -q tests/test_phase4_archive.py
+19 passed in 1.43s.
+The full suite was not rerun for this report-only change.

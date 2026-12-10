@@ -235,37 +235,66 @@ def test_p21_reviewed_tree_integrity_and_scope():
     audit = json.loads(report.split('<!-- P21-GATE\n', 1)[1].split('\n-->', 1)[0])
     plan = (root / 'docs/campaigns/phase4/plan.md').read_text(encoding='utf-8')
     assert audit['status'] == 'blocked' and 'P19: BLOCKED' in plan
-    # reviewed_head precedes P21's implementation. The recorded digests and CI
-    # results pin validated_implementation, which also includes that reviewed head.
+    # Amendment A3: the manifest's paths and digests describe the shipped
+    # validated implementation, not reviewed_head or today's working tree.
+    base = audit['base']
     revision = audit['validated_implementation']
-    for ancestor in (audit['base'], audit['reviewed_head']):
+    assert revision == 'de0c3fac56cd00bbc48c90bc22d4a7842d79bfd3'
+    for ancestor in (base, audit['reviewed_head']):
         result = subprocess.run(
             ['git', 'merge-base', '--is-ancestor', ancestor, revision],
             cwd=root, capture_output=True,
         )
         assert result.returncode == 0, f'Historical Git ancestry unavailable: {ancestor} -> {revision}'
-    changed = set(git_paths('diff', '--name-only', audit['base'], revision, '--'))
+    def historical_paths(*args):
+        result = subprocess.run(['git', *args], cwd=root, capture_output=True)
+        if result.returncode:
+            pytest.fail(
+                f'Historical Git paths unavailable: {args!r}: '
+                f'{result.stderr.decode("utf-8", errors="replace")}'
+            )
+        # -z avoids Git quoting paths; decode only names, never blob contents.
+        return sorted(normalized_path(p.decode('utf-8')) for p in result.stdout.split(b'\0') if p)
+
+    changed = set(historical_paths('diff', '--no-renames', '--name-only', '-z', base, revision, '--'))
     assert changed == {normalized_path(path) for path in audit['reviewed_paths']}
+
     def tree_digest(*folders):
-        paths = git_paths('ls-tree', '-r', '--name-only', revision, '--', *folders)
-        return hashlib.sha256(b''.join(p.encode() + b'\0' + git_blob(revision, p) + b'\0' for p in paths)).hexdigest()
+        paths = historical_paths('ls-tree', '-r', '--name-only', '-z', revision, '--', *folders)
+        # Preserve the recorded recipe: sorted POSIX UTF-8 path, NUL, exact
+        # Git blob bytes, NUL. Checkout line-ending conversion is irrelevant.
+        digest = hashlib.sha256()
+        for path in paths:
+            digest.update(path.encode('utf-8') + b'\0')
+            digest.update(git_blob(revision, path))
+            digest.update(b'\0')
+        return digest.hexdigest()
+
     assert tree_digest('service', 'ui', 'mods') == audit['production_sha256'], 'Historical production tree differs'
     assert tree_digest('tests') == audit['tests_sha256'], 'Historical tests tree differs'
     assert {'P17', 'P18', 'P19-RUNNER', 'P19-ALLOWLIST'} <= set(audit['blockers'])
     assert 'AC18: INCOMPLETE' in report and 'Actual attempts executed: 0 / 3' in report
-    assert not any(x in changed for x in git_paths('ls-tree', '-r', '--name-only', revision, '--', '.github', 'packaging', 'service/presets', 'service/effects.json'))
+    protected = set()
+    for tree in (base, revision):
+        protected.update(historical_paths(
+            'ls-tree', '-r', '--name-only', '-z', tree, '--',
+            '.github', 'packaging', 'service/presets', 'service/effects.json',
+        ))
+    assert not changed & protected
+
     def test_names(source):
         return {node.name for node in ast.walk(ast.parse(source)) if isinstance(node, ast.FunctionDef) and node.name.startswith('test_')}
-    spec = (root / 'docs/campaigns/phase4/spec.md').read_text(encoding='utf-8')
+
+    spec = git_blob(revision, 'docs/campaigns/phase4/spec.md').decode('utf-8')
     allowed = set(re.findall(r'^- `(tests/[^`]+)`', spec.split('## Test failure allowlist', 1)[1], re.M))
+    old_paths = set(historical_paths('ls-tree', '-r', '--name-only', '-z', base, '--', 'tests'))
+    reviewed_paths = set(historical_paths('ls-tree', '-r', '--name-only', '-z', revision, '--', 'tests'))
     missing = set()
     for path in sorted(changed):
-        if path.startswith('tests/') and path.endswith('.py'):
-            old_paths = git_paths('ls-tree', '--name-only', audit['base'], '--', path)
-            if old_paths:
-                old = git_blob(audit['base'], path).decode('utf-8')
-                reviewed = git_blob(revision, path).decode('utf-8')
-                missing.update(path + '::' + name for name in test_names(old) - test_names(reviewed))
+        if path.startswith('tests/') and path.endswith('.py') and path in old_paths:
+            old = test_names(git_blob(base, path).decode('utf-8'))
+            reviewed = test_names(git_blob(revision, path).decode('utf-8')) if path in reviewed_paths else set()
+            missing.update(path + '::' + name for name in old - reviewed)
     assert missing - allowed == set(audit['non_allowlisted_renames'])
 
 

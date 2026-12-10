@@ -1,0 +1,25 @@
+P17 review fix round 1
+
+Finding source:
+docs/campaigns/phase5/loop-out/P17/phase5-p17/02_review_1.json
+
+A1 — commit subject and traceability
+
+Use this subject for the new fix-round commit:
+
+feat(phase5): P17 — Evaluate the frozen tree using validated_implementation
+
+This subject follows the campaign's feat(phase5): Pn — <title> convention
+and explicitly identifies Amendment A3. The P17 implementation in
+tests/test_phase4_archive.py evaluates the unchanged P21-GATE manifest's
+validated_implementation (de0c3fac56cd00bbc48c90bc22d4a7842d79bfd3),
+using its base for historical scope and exact Git blob bytes for digests
+and test-name removal analysis. Live archive checks remain in place.
+
+The original placeholder subject, "build: phase5-p17 — ---" (a935f80),
+is retained in history; the new commit supplies the descriptive P17 entry.
+No implementation change is needed for this metadata-only finding.
+
+Validation:
+.venv/bin/python -m pytest -q tests/test_phase4_archive.py
+19 passed in 1.39s.
