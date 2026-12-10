@@ -1711,7 +1711,7 @@ def test_p5_delayed_mock_arrival_cannot_apply_to_new_lobby(coordinator, monkeypa
 @pytest.mark.parametrize("coordinator", [("real", "host"), ("real", "referee")], indirect=True)
 @pytest.mark.parametrize("start_timing", [{}, GO_OVERRIDES], indirect=True)
 @pytest.mark.parametrize("check", [False, True])
-def test_p8_generated_gate_waits_through_expiry_and_rejects_rematch(
+def test_p8_generated_gate_reopens_real_latch_and_rejects_rematch(
     coordinator, start_timing, check, tmp_path, monkeypatch, observable_binary
 ):
     from doubles.launcher_check import observable_client

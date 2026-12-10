@@ -327,10 +327,21 @@ def test_action_name_of_a_wrong_type_is_refused(name, runtime):
 
 
 def test_second_start_is_refused_at_once(zomboid_home, runtime):
-    engine = real_engine(zomboid_home, runtime)
+    # Le préflight réel échoue vite avec une fabrique interdite : le fil peut passer en
+    # `error` avant le second appel, où un `start` est légitime. On tient le préflight ouvert
+    # pour éprouver la garde elle-même, sans course.
+    holding = threading.Event()
 
-    assert engine.action("start", {"preset": "demo"})[0]
-    assert engine.action("start", {"preset": "demo"})[0] is False
+    def waiting_factory(*args, **kwargs):
+        holding.wait(WAIT_S)
+        raise RuntimeError("lancement interdit dans ce test")
+
+    engine = real_engine(zomboid_home, runtime, server_factory=waiting_factory)
+    try:
+        assert engine.action("start", {"preset": "demo"})[0]
+        assert engine.action("start", {"preset": "demo"})[0] is False
+    finally:
+        holding.set()
     settle(engine)
 
 

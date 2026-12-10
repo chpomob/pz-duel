@@ -49,6 +49,12 @@ targets:
     description: "Replace obsolete timeout-latch UI assertions with informative expiration and actionable forcing assertions; retain escaping and locale checks."
   - file: tests/test_phase4_archive.py
     description: "Update live documentation contracts and evaluate historical tree assertions against their frozen phase-4 revision."
+  - file: tests/doubles/start_projection.py
+    description: "Shared double for the 18-key start projection used by the share and security suites (P6)."
+  - file: tests/test_ci_workflows.py
+    description: "Keep the documentation-term checks aligned with the phase-5 bilingual contract (P16)."
+  - file: tests/test_platform_windows.py
+    description: "Record the new pre-phase-5 fixture's replay digest alongside the existing ones (P13)."
   - file: tests/test_replay.py
     description: "Verify unchanged replay results for pre-phase-5 records, including start-coordinator facts."
   - file: README.md
@@ -252,3 +258,19 @@ l'annulation — le comportement attendu reste donc le même, mais le libellé e
 d'affichage changent (`deadline_expired` remplace `timeout_latched`). Propriétaire : **P15**.
 Remplacement : après expiration, les contrôles de forçage et d'annulation s'affichent ; annuler
 invalide sans go ; la garantie « aucun go » est conservée.
+
+## Amendment A4 — trois fichiers de support hors liste initiale (10/12/2026)
+
+Constat de la porte P18 (comparaison `git diff --name-only c8e2ffb..HEAD` avec les `targets`) :
+
+- `tests/doubles/start_projection.py` (nouveau, 20 lignes) — double partagé qui fabrique les
+  projections de départ attendues par `tests/test_share.py` et `tests/test_api_security.py`
+  (P6). Sans lui, ces deux suites dupliquent le même littéral de 18 clés.
+- `tests/test_ci_workflows.py` (2 lignes) — P16 : les termes imposés aux READMEs (« rematch
+  renews ») suivent le contrat phase 5 ; le test qui vérifie la documentation devait suivre.
+- `tests/test_platform_windows.py` (2 lignes) — P13 : digest de rejeu de la nouvelle fixture
+  `phase4_start_coordinator`, même empreinte que les fixtures existantes.
+
+Aucun de ces fichiers ne touche à la production ; les trois restent couverts par les mêmes
+garanties (double de test, contrôle documentaire, empreinte de rejeu). La fixture
+`tests/fixtures/phase4_start_coordinator.jsonl` reste couverte par l'amendement A1.
