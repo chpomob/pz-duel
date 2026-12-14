@@ -415,6 +415,9 @@ def test_unauthenticated_camp_brings_no_event(engine_rig):
     lobby.mods["B"].emit("zombie_kill", {"player": "intrus", **KILL})
     lobby.mods["B"].emit("zombie_kill", KILL, side=None)
     lobby.mods["B"].hook_seen()
+    lobby.sync_pump()
+    assert not lobby.records("early_death")
+    lobby.mods["B"].join(PLAYERS["B"])
 
     engine_rig.until(lambda _: len(lobby.records("event_refused")) == 3)
     engine_rig.until(
@@ -423,12 +426,12 @@ def test_unauthenticated_camp_brings_no_event(engine_rig):
 
     refused = lobby.records("event_refused")
     assert [(r["side"], r["data"]["kind"], r["data"]["player"]) for r in refused] == [
-        ("B", "player_death", "intrus"),
         ("B", "zombie_kill", "intrus"),
         ("B", "zombie_kill", None),
+        ("B", "player_death", "intrus"),
     ]
     entered = {r["data"]["kind"] for r in lobby.records("event") if r["data"]["src"] == "B"}
-    assert entered == {"caps", "hook_seen"}
+    assert entered == {"caps", "hook_seen", "beat"}
 
 
 def test_refused_player_cannot_decide_the_match(engine_rig):
@@ -633,7 +636,7 @@ class Duel(Lobby):
         ]
         for status in statuses:
             assert status["lobby_id"] == lobby
-            if status["phase"] == "complete":
+            if status["phase"] == "complete" or status["connected"]:
                 assert status["go"] is None and not status["launch_authorized"]
             else:
                 assert status["go"] == start["go"] and status["launch_authorized"]
@@ -3784,6 +3787,7 @@ def test_p12_disconnection_at_countdown_cannot_wait_past_arrival_deadline(
     assert duel.step("lobby")["detail"] == reason
     deadline_s = duel.engine.go_timing["go_timeout_s"]
     duel.at(deadline_s - 1)
+    duel.beat("B")
     assert duel.state()["phase"] == "countdown"
     assert [entry["msg"] for entry in duel.state()["logs"]].count(reason) == 1
     if late_return:
@@ -3926,6 +3930,7 @@ def test_p12_arrival_renewals_keep_one_go_and_require_presence(engine_rig):
     deadline = duel.state()["start"]["deadline"]
     for seconds in (120, 240):
         duel.at(seconds - 1)
+        duel.beat("A")
         assert not duel.state()["start"]["timeout_latched"]
         duel.at(seconds)
         assert duel.state()["start"]["timeout_missing"] == ["B"]
@@ -4484,3 +4489,50 @@ def test_p14_caller_inventory_is_migrated():
     for path, entry in inventory:
         for name in re.findall(r"`([^`]+)`", entry.split(" → ", 1)[0]):
             assert name in functions[Path(path).name] or f"{path}::{name}" in replaced, (path, name)
+
+
+def test_silent_player_must_return_before_late_start(engine_rig):
+    duel = Duel(engine_rig, "duel_rapide")
+    duel.authorize_start()
+    duel.mods["A"].cmd_result(duel.join("A"), "applied", spawned=1)
+    duel.sync_pump()
+    duel.at(150)
+    duel.mods["B"].cmd_result(duel.join("B"), "applied", spawned=1)
+    duel.sync_pump()
+    assert duel.state()["phase"] == "lobby"
+    assert duel.state()["start"]["connected"] == {"A": False, "B": True}
+    duel.beat("A")
+    assert engine_rig.wait("countdown", "error")["phase"] == "countdown"
+    duel.at(155)
+    assert duel.state()["phase"] == "running"
+    assert duel.state()["players"] == PLAYERS
+
+
+def test_identified_death_before_first_beat_decides_match(engine_rig):
+    duel = Duel(engine_rig)
+    duel.authorize_start()
+    duel.mods["A"].emit("player_death", {"player": PLAYERS["A"]})
+    duel.sync_pump()
+    assert not duel.records("early_death")
+    duel.t0_s = engine_rig.runtime["countdown_s"]
+    duel.join_and_resolve()
+    assert engine_rig.wait("countdown", "error")["phase"] == "countdown"
+    duel.at_match(0)
+    assert duel.finish()["result"]["winner"] == "B"
+    assert len(duel.records("early_death")) == 1
+    assert duel.replays()
+
+
+def test_kill_after_observed_death_does_not_change_score(engine_rig):
+    duel = Duel(engine_rig)
+    duel.start_match()
+    duel.at_match(2)
+    duel.mods["A"].emit("player_death", {})
+    duel.sync_pump()
+    duel.at_match(2.5)
+    duel.mods["B"].emit("zombie_kill", KILL)
+    duel.sync_pump()
+    duel.at_match(3)
+    assert duel.finish()["result"]["outcome"] == "death"
+    assert duel.match_end()["data"]["score"] == {"A": 0, "B": 0}
+    assert duel.replays()

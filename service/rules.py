@@ -1038,8 +1038,12 @@ class MatchCore:
         self._records = []
         events, self._events = self._events, []
         if not self._may_conclude:
-            self._events = [event for event in events if self._is_fatal(event)]
-            events = [event for event in events if not self._is_fatal(event)]
+            # Le verdict attend les deux tampons. Suspendre aussi les actions
+            # contemporaines ou postérieures à la première mort déjà observée.
+            cutoff = min((e["t_ms"] for e in events if self._is_fatal(e)), default=None)
+            if cutoff is not None:
+                self._events = [e for e in events if e["t_ms"] >= cutoff]
+                events = [e for e in events if e["t_ms"] < cutoff]
         for event in sorted(events, key=lambda e: (e["t_ms"], e["src"], e["boot"], e["seq"])):
             self._process_event(event)
         inputs, self._inputs = self._inputs, []

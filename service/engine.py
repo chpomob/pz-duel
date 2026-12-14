@@ -710,8 +710,9 @@ class RealMatch:
         self._proven_hooks: set[str] = set()
         self._disabled_rules: list[str] = []
         self.players: dict[str, str | None] = dict.fromkeys(SIDES)
-        # Nom de connexion lié à chaque camp, pour tout le match, relances comprises.
         self._world_backup: Path | None = None
+        # Nom de connexion lié à chaque camp, pour tout le match, relances comprises.
+        self._unbound_deaths: dict[str, dict[str, Mapping[str, Any]]] = {s: {} for s in SIDES}
         self._identities: dict[str, str] = {}
         self._refused_players: set[tuple[str, str]] = set()
         self._lost_lines = 0
@@ -945,6 +946,9 @@ class RealMatch:
         for side in exited:
             self._readers[side].aim_at_end()
         self._poll_out(now_ms)
+        if self._core is None:
+            # Avant running, un silence suspend la présence sans déclarer une panne.
+            self._expire_presence(now_ms)
         self._announce(lambda announcer: announcer.poll())
         refusal = None
         published = False
@@ -978,8 +982,15 @@ class RealMatch:
         end_ms = self._countdown_end_ms
         return self._core is None and end_ms is not None and now_ms >= end_ms
 
+    def _expire_presence(self, now_ms: int) -> None:
+        timeout_ms = self.runtime["beat_timeout_s"] * MS_PER_S
+        for side in SIDES:
+            if self.players[side] and now_ms - self._beat_ms[side] >= timeout_ms:
+                self.players[side] = None
+
     def _start_allowed(self, state: MatchState, phase: str) -> bool:
-        """Garde actuelle sous Engine.lock ; l'expiration informative n'y intervient pas."""
+        """Revérifier après les éventuelles entrées-sorties lentes de la garde."""
+        self._expire_presence(self._now_ms())
         return bool(
             not self._stop.is_set() and state.phase == phase
             and state.match_id == self.match_id
@@ -1666,6 +1677,14 @@ class RealMatch:
             self._announce(lambda announcer: announcer.on_result(side, data))
             return
         if not self._admitted(side, event):
+            # La mort part immédiatement, le premier beat peut suivre dix secondes après.
+            # Ne jamais lier un camp à partir du seul nom d'un événement.
+            player = data.get("player")
+            if (kind == PLAYER_DEATH and side not in self._identities and event["side"] == side
+                    and event["boot"] == self._channels[side].boot and isinstance(player, str)
+                    and player and len(self._unbound_deaths[side]) < 8):
+                self._unbound_deaths[side].setdefault(player, event)
+                return
             refused = {
                 "kind": kind,
                 "boot": event["boot"],
@@ -1752,6 +1771,11 @@ class RealMatch:
 
     def _take_beat(self, side: str, data: Mapping[str, Any], now_ms: int) -> None:
         self.players[side] = self._identify(side, data["players"])
+        if self.players[side] and self._unbound_deaths[side]:
+            pending, self._unbound_deaths[side] = self._unbound_deaths[side], {}
+            for death in pending.values():
+                if death["boot"] == self._channels[side].boot:
+                    self._take_event(side, death, now_ms)
         self._beat_ms[side] = now_ms
         if self.players[side] is not None:
             self._seen_ms[side] = now_ms
@@ -2763,7 +2787,7 @@ class Engine:
         _validate_start_contract(start_contract)
         start = self.state.start
         authorized = bool(
-            start.go and start.phase == "arrival"
+            start.go and start.phase == "arrival" and not start.connected[side]
             and start.pending_decision is None
         )
         status = start.for_side(side, launch_authorized=authorized)

@@ -2443,6 +2443,9 @@ def test_p6_real_helpers_approve_each_bypass_after_readiness_expiration(
     lobby = helper(engine_rig, "demo")
     p12_resolve_arrivals(lobby, manual_sides)
     lobby.at(130)
+    for side in manual_sides:
+        lobby.mods[side].beat(players=(PLAYERS[side],))
+    lobby.sync_pump()
     assert lobby.state()["start"]["deadline_expired"]
     engine = lobby.engine
     approvals = []
@@ -3382,3 +3385,17 @@ def test_p15_post_go_bypass_cause_never_offers_approval_or_arrival_force(coordin
         engine.continue_start(lobby)
     assert sum(r["data"]["start"] == "go" for r in start_records(path)) == 1
     assert not any(r["data"]["start"] == "continue" for r in start_records(path))
+
+
+def test_connected_guest_only_recovers_go_after_disconnect(coordinator):
+    engine, _, _, _ = coordinator
+    lobby = open_coordinator(engine)
+    engine.submit_ready("A", lobby)
+    go = engine.submit_ready("B", lobby)["go"]
+    assert go
+    engine._match.observe(B="guest")
+    status = engine.start_status("B", lobby)
+    assert status["connected"] and not status["launch_authorized"] and status["go"] is None
+    engine._match.observe(B=None)
+    retry = engine.start_status("B", lobby)
+    assert retry["launch_authorized"] and retry["go"] == go

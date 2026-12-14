@@ -1941,6 +1941,7 @@ def test_p8_bad_response_never_launches(port, tmp_path, gate_guest, check, opera
     # Projection can cross the deadline after expiration was reconciled.
     {"remaining_s": 0, "deadline_expired": False},
     {"remaining_s": 0, "deadline_expired": True, "timeout_missing": ["A", "B"]},
+    {"connected": True, "launch_authorized": False, "go": None},
     # Timeout sides are historical snapshots, even if this side is now connected.
     {"remaining_s": 0, "deadline_expired": True, "timeout_missing": ["B"], "connected": True},
     {"remaining_s": 0, "deadline_expired": True, "timeout_missing": []},
@@ -1953,6 +1954,7 @@ def test_p8_bad_response_never_launches(port, tmp_path, gate_guest, check, opera
 ])
 def test_p9_valid_contract2_authorizes_once(port, tmp_path, gate_guest, check, operation, changes):
     service, args = gate_guest
+    mod, before = posix_guest_mod(tmp_path)
     reply = start_status(**changes)
     if operation == "ready":
         service.posts = [reply]
@@ -1961,6 +1963,11 @@ def test_p9_valid_contract2_authorizes_once(port, tmp_path, gate_guest, check, o
         service.posts = [start_status(phase="readiness", go=None, launch_authorized=False)]
         service.gets = [reply]
     done = execute_gate(gate_launcher(port, check, go_poll_s=0.01), tmp_path, service)
+    if changes.get("connected"):
+        assert done.returncode == 1 and b"already connected" in done.stdout
+        assert launches(args) == []
+        assert mod_fingerprint(mod) == before
+        return
     assert done.returncode == 0, (done.stdout, done.stderr)
     assert launches(args) == [f"-nosteam +connect {ADDRESS}:{port} +password {PASSWORD}"]
     assert [call[0] for call in service.calls] == ["POST", "GET"]

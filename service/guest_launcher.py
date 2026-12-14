@@ -488,6 +488,9 @@ function Assert-StartStatus($Status, $Context) {
         if ($Status.phase -cne 'arrival' -or $null -eq $Status.go -or
             $null -ne $Status.pending_decision) { throw $BadStart }
     } elseif ($null -ne $Status.go) { throw $BadStart }
+    if ($Status.connected -and $Status.phase -cin @('arrival', 'complete')) {
+        throw 'You are already connected. Disconnect before reopening the file from the host.'
+    }
     if ($Status.phase -ceq 'arrival' -and -not $Status.launch_authorized) { throw $BadStart }
     if ($Status.phase -ceq 'terminated') { throw $NewInvitation }
     # This gate follows our successful readiness POST; inactive phases cannot start a client.

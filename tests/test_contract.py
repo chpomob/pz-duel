@@ -326,7 +326,7 @@ class Lobby:
         statuses = [self.engine.start_status(side, lobby) for side in SIDES]
         for status in statuses:
             assert status["lobby_id"] == lobby
-            if status["phase"] == "complete":
+            if status["phase"] == "complete" or status["connected"]:
                 assert status["go"] is None and not status["launch_authorized"]
             else:
                 assert status["go"] == start["go"] and status["launch_authorized"]

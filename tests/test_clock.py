@@ -279,12 +279,15 @@ def test_short_of_end_holds_a_death_for_the_tick_that_may_conclude():
 
 def test_short_of_end_keeps_what_does_not_conclude_moving():
     core = make_core()
-    core.submit_event(event(0, seq=1, kind="player_death", side="B", data={}))
-    core.submit_event(event(-1, seq=2, kind="player_death", side="A", data={}))
+    core.submit_event(event(2, seq=1, kind="player_death", side="B", data={}))
+    core.submit_event(event(1, seq=2, kind="player_death", side="A", data={}))
     core.submit_event(event(0, seq=3))
-    records = core.advance_short_of_end(at(0))
+    core.submit_event(event(2, seq=4))
+    records = core.advance_short_of_end(at(2))
 
     assert [r["data"]["seq"] for r in of_type(records, "event")] == [3]
+    assert core.scores["A"] == 1
+    core.advance(at(3))
     assert core.scores["A"] == 1
 
 
