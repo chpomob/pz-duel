@@ -109,6 +109,14 @@ Local controls and their API actions (decision labels appear above `Continue in 
 | `Approve bypass for side B` / `Continue in degraded mode` | `POST /api/action` | `continue_start` |
 | `Cancel start` | `POST /api/action` | `cancel` |
 
+The page sends `lobby_id` to identify the current start. For `continue_start`, also send
+`decision` with the value of `pending_decision` or, to force missing readiness,
+`{"cause":"timeout_continuation","missing":["B"]}` with the current list of missing sides.
+The service refuses stale decisions. Once connected, a guest cannot launch a second client
+from the invitation. If local process creation fails, the host can use `Retry launch`.
+During countdown, a stale presence suspends the start. The page identifies the missing side
+and offers `Cancel start`.
+
 For API users: protected `POST /api/action` action `ready` records local readiness; compatibility
 `open_game` uses the same host gate. `continue_start` performs only the applicable exceptional approval
 or readiness force; `cancel` cancels waiting in either phase. Invitation-scoped `POST /<token>/ready`

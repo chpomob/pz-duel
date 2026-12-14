@@ -118,6 +118,14 @@ Commandes locales et actions API correspondantes (les libellés de décision app
 | `Approve bypass for side B` / `Continue in degraded mode` | `POST /api/action` | `continue_start` |
 | `Cancel start` | `POST /api/action` | `cancel` |
 
+La page transmet `lobby_id` pour identifier le départ. Pour `continue_start`, envoyez aussi
+`decision` avec la valeur de `pending_decision` ou, pour forcer les préparations manquantes,
+`{"cause":"timeout_continuation","missing":["B"]}` en adaptant la liste aux camps affichés.
+Une décision périmée est refusée. Quand le joueur est connecté, son invitation ne peut plus lancer
+un autre client. Si la création du processus local échoue, l’hôte peut utiliser `Retry launch`.
+Pendant le décompte, une présence périmée suspend le départ. La page indique le camp attendu
+et permet d’annuler avec `Cancel start`.
+
 Pour l'API : l'action locale protégée `ready` de `POST /api/action` enregistre la préparation locale ;
 la compatibilité `open_game` utilise la même autorisation de départ. `continue_start` réalise uniquement
 l'approbation exceptionnelle ou le forçage de préparation applicable ; `cancel` annule l'attente dans les deux phases.

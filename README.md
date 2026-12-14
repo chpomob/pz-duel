@@ -7,9 +7,9 @@
 > flow with two players and real Windows desktop play still require verification.
 > No new real-duel evidence is claimed for phase-5.
 
-Two separate Project Zomboid solo games, linked by a local referee: the players never meet, but
-**every action on one side becomes pressure in the other player's world**. One zombie killed on A
-spawns two zombies on B. A successful craft on B sends a horde to A.
+A local referee links two separate Project Zomboid games. **The duel rules determine how
+your actions affect your opponent’s world.** With the Pression preset, three builds in two
+minutes followed by a kill within 30 seconds send a horde to the other player.
 
 Think of it as a Tetris-style duel transposed to survival: each world is its own board, and the only
 thing that travels is the consequence of what you do on yours.
@@ -36,7 +36,7 @@ implementation of that idea, not affiliated with him; the idea itself is his.
 ```
 
 - The `duelcore` mod runs on each server, captures what happens there and **publishes** atoms
-  (`zombie_kill`, `damage_taken`, `craft`, `player_death`…).
+  (`zombie_kill`, `damage_taken`, `build`, `player_death`…).
 - The referee reads those atoms, applies a configurable **relation table**, and writes commands into
   the opposing world (`spawn_pop`, `hurt_supply`, `weather_rain`…).
 - No connection between the two players, no mirrored world: two separate saves, hence different loot
@@ -44,10 +44,8 @@ implementation of that idea, not affiliated with him; the idea itself is his.
 
 ## Getting started on Windows
 
-> ⚠️ **Not yet tried with the real game on Windows.** The Windows build passes its tests on CI runners,
-> but nothing below has been played on a real Windows desktop or against the real game. This is the
-> intended path; the [known limits of phase 2](docs/campaigns/phase2/limites-connues.md) say what is
-> proven.
+> ⚠️ CI tests the Windows executable. A complete two-player round on this version still needs
+> verification on real Windows desktops. See the [known limits of phase 2](docs/campaigns/phase2/limites-connues.md).
 
 You never need a terminal. Both players need Project Zomboid **42.22 or newer** from Steam, on Windows —
 the mod declares `versionMin=42.21.0`, so an older build refuses it. The host runs both servers and needs
@@ -133,6 +131,8 @@ single-instance lock (with the port it listens on).
    enough to read why: 30 seconds by default, until you press a key when the code is on. When
    it succeeds, the `duelcore` mod it replaced is not deleted: it is kept in
    `Zomboid\duelcore.previous`, in your user folder, and the window says how to go back to it.
+   After an interruption, also check the `Zomboid/.duelcore-<id>/previous` path printed by the
+   launcher. Close the game before restoring this copy to `Zomboid/mods/duelcore`.
 5. **Delete `pz-duel-join.bat` after the game**: it contains the server password.
 
 ### Readiness, go and recovery (phase-5)
@@ -237,6 +237,14 @@ Local controls and their API actions (decision labels appear above `Continue in 
 | `Approve bypass for side A` / `Continue in degraded mode` | `POST /api/action` | `continue_start` |
 | `Approve bypass for side B` / `Continue in degraded mode` | `POST /api/action` | `continue_start` |
 | `Cancel start` | `POST /api/action` | `cancel` |
+
+The page sends `lobby_id` to identify the current start. For `continue_start`, also send
+`decision` with the value of `pending_decision` or, to force missing readiness,
+`{"cause":"timeout_continuation","missing":["B"]}` with the current list of missing sides.
+The service refuses stale decisions. Once connected, a guest cannot launch a second client
+from the invitation. If local process creation fails, the host can use `Retry launch`.
+During countdown, a stale presence suspends the start. The page identifies the missing side
+and offers `Cancel start`.
 
 For API users: protected `POST /api/action` action `ready` records local readiness; compatibility
 `open_game` uses the same host gate. `continue_start` performs only the applicable exceptional approval
@@ -457,10 +465,16 @@ defaults), and `Valeurs par défaut` puts them back.
 - **Refusals**: a value out of bounds, of the wrong type or an unknown key refuses the start before
   anything happens, with a message naming the key, the bound and the value received. Nothing is
   silently clamped.
-- **Monde neuf** deletes `Saves/Multiplayer/duelA|duelB`, `db/duelA|duelB.db` and their snapshots
-  before the servers start; PZ then creates both worlds again. The deletion is logged (paths, sizes)
-  in the page logs and in the match journal (`world_reset`). Off, nothing is touched: start hour,
-  start month and starting population only take effect on a new world.
+- **Monde neuf** moves both duel worlds, their databases and snapshots to
+  `Zomboid/duel-backup-<id>`. The service removes this backup once both servers pass the contract
+  checks. If startup fails before validation, stop both servers and recover the data from the path
+  in the logs. The page remembers this setting across preset changes.
+- **Démo 90 s** allows a 90-second match. Other presets keep a five-minute minimum in settings.
+  Aggressiveness sets targeting intensity. At zero the game chooses the target. At positive
+  values the mod tries to direct every zombie at the player.
+- A wave warning signals a request. The mod can refuse a wave while the player is asleep or in
+  a vehicle. It does not retry the wave. The supply announcement waits for confirmed delivery.
+
 - **Locked**: `ZombieLore.Speed = 4` and `ZombieLore.SprinterPercentage = 0` are written on every
   set start and never offered: sprinters come only from the mod's deterministic count.
 - The settings are sealed with the table and written as is in the journal (`settings` and `sandbox`
@@ -561,13 +575,13 @@ before that update) by `pytest -m pz_integration`:
 - shutdown through **RCON**, ports released, `.ini` files in `0600`, **no secret** in any match file,
   no leftover process;
 - the command reader reads a line at most once, including a cut line or a missing `\n`;
-- about 2,000 tests outside the game cover the protocol, the relation table, scoring, the journal, replay,
+- over 6,000 tests outside the game cover the protocol, the relation table, scoring, the journal, replay,
   the local API and the UI (suite green on Python 3.12 and 3.14).
 
-**Never exercised**, and this is the heart of the product:
+**Still to verify in a two-player round with this version**
 
 - a duel **with two players**: kill attribution in multiplayer (`OnZombieDead` + `getAttackedBy`),
-  client-side visibility of a server-initiated spawn, crafting through `OnProcessAction`;
+  client-side visibility of a server-initiated spawn, building through `OnProcessAction`;
 - a `-nosteam` client connecting to a server launched by `start-server.sh`;
 - whether a player's health actually changes server-side, the condition for the `damage_taken` atom;
 - what a dead player becomes in the real game (stays online, respawns, disconnects).
@@ -584,7 +598,7 @@ to the current generator. For a shallow clone, run `git fetch --unshallow` first
 for a source tarball, use a full Git clone instead.
 
 ```bash
-python3 -m pytest -q                          # without the game (about 2,000 tests, ~2 min 30)
+python3 -m pytest -q                          # without the game (excluding integration)
 python3.12 -m pytest -q                       # declared version floor
 python3 -m pytest -m pz_integration           # real servers, ~2 min 30
 ```
@@ -629,8 +643,11 @@ python3 -m service.replay --summary matches/<match_id>/journal.jsonl  # per-side
 python3 -m service.verdict matches/<match_id>/journal.jsonl           # attribution, spawn, hooks seen
 ```
 
-The journal is JSONL, timestamped, sequenced and idempotent: replay instantiates the same match core,
-so replaying a journal proves the engine.
+Replay compares commands and late events. It recomputes the score, winner and end time for
+deaths and timer expiry. Once a death is observed, later events wait for the verdict and events
+after the decisive death no longer score. The service supplies forfeits and invalidations.
+Without `match_end`, verification is partial. New journals identify the binary in
+`match_start.build` (`dev` when running from source).
 
 ## Layout
 
@@ -640,7 +657,7 @@ service/          referee: preflight, servers, RCON, protocol, file transport,
 mods/duelcore/    server-side mod (Lua): captures facts, publishes capabilities, applies commands
 ui/               local interface (HTML/CSS/JS, no dependency beyond a vendored QR encoder)
 packaging/        Windows binary: PyInstaller entry point and spec, smoke test
-tests/            about 2,000 tests; server, mod and a reduced Lua interpreter as doubles
+tests/            over 6,000 tests; server, mod and a reduced Lua interpreter as doubles
 docs/campaigns/   spec (77 criteria), plan (24 steps), 4 branch reviews, 15 fix steps
 docs/design/      ten design notes, English and French (see the index)
 ```
