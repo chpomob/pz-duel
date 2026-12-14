@@ -6,7 +6,7 @@ Le rejeu relit `match_start`, en retire les atomes de `atom_withdrawn`, contrôl
 reste celle du cœur, et l'instant courant est le tick journalisé. Ce module ne lit ni
 l'horloge système, ni `service/runtime.json`, ni `service/effects.json`.
 
-Code de sortie 0 si le rejeu redonne les mêmes `command` et `late_event` au même tick,
+Code de sortie 0 si commandes, retards et, pour un journal complet, score et verdict concordent,
 1 sinon, avec le premier écart. Les messages vont sur la sortie d'erreur : `--summary`
 garde la sortie standard pour son JSON.
 """
@@ -134,7 +134,10 @@ def _feed(core: MatchCore, record: Record, catalog: Mapping[str, Any]) -> None:
         elif type_ == "lost_on_restart":
             core.submit_lost(data["seq"])
         elif type_ == MATCH_END:
-            core.submit_end(data["result"])
+            # Seul le service observe les absences et les pannes. Le cœur doit
+            # retrouver de lui-même la mort ou le résultat au minuteur.
+            if data["result"]["outcome"] in ("forfeit", "invalidated"):
+                core.submit_end(data["result"])
         elif _is_probe(record):
             core.reserve_seq(data[COMMAND]["seq"])
     except (KeyError, TypeError, AttributeError, ProtocolError) as exc:
@@ -239,6 +242,21 @@ def first_gap(records: Sequence[Record], produced: Sequence[Record]) -> str | No
         if not cut or other["mt"] != last_mt:
             after = journaled[-1]["n"] if journaled else records[0]["n"]
             return f"premier écart après n={after} : {_describe(other)} absent du journal"
+    if ended:
+        finals = [r for r in records if r["type"] == MATCH_END]
+        computed = [r for r in produced if r["type"] == MATCH_END]
+        at = finals[0]["n"]
+        if len(finals) != 1 or len(computed) != 1:
+            return f"premier écart à n={at} : match_end absent du rejeu ou dupliqué"
+        journal, replay = finals[0], computed[0]
+        if journal["mt"] != replay["mt"]:
+            return f"premier écart à n={at} : instant de match_end différent"
+        for key in ("score", "outcome", "winner"):
+            left, right = journal["data"], replay["data"]
+            if key != "score":
+                left, right = left["result"], right["result"]
+            if key not in left or left[key] != right[key]:
+                return f"premier écart à n={at} : {key} du journal {left.get(key)!r}, rejeu {right[key]!r}"
     return None
 
 
@@ -333,7 +351,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     if gap is not None:
         return _fail(gap)
     count = len(_compared(content.records))
-    print(f"rejeu identique : {count} enregistrements comparés")
+    end = next((r for r in content.records if r["type"] == MATCH_END), None)
+    if end is None:
+        print(f"rejeu partiel : {count} enregistrements comparés")
+    else:
+        print(f"rejeu identique : {count} enregistrements comparés")
+        if end["data"]["result"]["outcome"] in ("forfeit", "invalidated"):
+            print("Fin imposée par le service, seul le score final est recalculé.", file=sys.stderr)
     return EXIT_SAME
 
 

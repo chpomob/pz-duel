@@ -36,6 +36,7 @@ from typing import Any, NamedTuple
 
 from . import paths, upnp
 from .announce import ANNOUNCE_KIND, AnnounceError, MatchAnnouncer
+from .build_info import build_id
 from .guest_launcher import (
     ADDRESS_REFUSED,
     PASSWORD_ALLOWED,
@@ -804,6 +805,7 @@ class RealMatch:
             "match_start",
             {
                 "match_id": self.match_id,
+                "build": build_id(),
                 "preset": self.table,
                 # La table jouée n'est connue qu'à `table_sealed` : il faut les `caps` pour la dire.
                 "preset_hash": self.preset_hash,

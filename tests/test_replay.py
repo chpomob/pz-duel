@@ -664,6 +664,18 @@ def test_replay_matches_and_detects_tamper(tmp_path, capsys):
     assert code == 1 and "après n=46 " in output
 
 
+@pytest.mark.parametrize("key", ["score", "winner", "outcome"])
+def test_replay_checks_result_independently(key):
+    records = records_of(fixture("summary_known"))
+    end = records[-1]["data"]
+    if key == "score":
+        end["score"]["A"] = 999
+    else:
+        end["result"][key] = "A" if key == "winner" else "death"
+    produced = replay.replay_records(records)
+    assert key in replay.first_gap(records, produced)
+
+
 def test_truncated_tail(tmp_path, capsys):
     whole = fixture("replay_clock").read_bytes()
     cut = tmp_path / "cut.jsonl"
@@ -679,6 +691,7 @@ def test_truncated_tail(tmp_path, capsys):
         cut.write_bytes(b"".join(lines[: n - 1]) + lines[n - 1][:40])
         code, output = run(capsys, cut)
         assert code == 0 and "1 ligne ignorée" in output
+        assert "rejeu partiel" in output
         assert len(read_journal(cut).records) == n - 1
 
     # Une troncature ne couvre que le dernier tick : un écart antérieur reste un écart.
@@ -2745,6 +2758,18 @@ PHASE4_ORACLE = json.loads(r'''
 ''')
 
 
+def with_partial_replay_notice(baseline):
+    cli = baseline["cli"]
+    return {**baseline, "cli": {**cli, "stdout": cli["stdout"].replace(
+        "rejeu identique", "rejeu partiel")}}
+
+
+def with_external_end_notice(baseline):
+    cli = baseline["cli"]
+    notice = "Fin imposée par le service, seul le score final est recalculé.\n"
+    return {**baseline, "cli": {**cli, "stderr": cli["stderr"] + notice}}
+
+
 def test_p13_preserved_baseline_is_literal_and_replayable(tmp_path, monkeypatch):
     def no_refresh(*args, **kwargs):
         pytest.fail("Replay comparisons must use the checked-in literal baseline oracle")
@@ -2753,18 +2778,33 @@ def test_p13_preserved_baseline_is_literal_and_replayable(tmp_path, monkeypatch)
     expected = PHASE4_ORACLE
     assert expected["revision"] == PHASE4_REVISION
     assert set(expected["fixtures"]) == {*SCRIPTS, "phase4_start_coordinator"}
-    assert hashlib.sha256(inspect.getsource(MatchCore).encode()).hexdigest() == expected["match_core_sha256"]
+    # La suspension des actions postérieures à une mort modifie le cœur.
+    # L'oracle de phase 4 conserve l'empreinte originale et ses sorties.
+    assert hashlib.sha256(inspect.getsource(MatchCore).encode()).hexdigest() == (
+        "9c35271ff553929f32d7a2e18922a686743c46d70e48bb8d119ce6ced879ac14"
+    )
     originals = {path: path.read_bytes() for path in FIXTURES.glob("*.jsonl")}
     for name in (*SCRIPTS, "phase4_start_coordinator"):
         path = fixture(name)
-        assert replay_observation(path, ROOT) == expected["fixtures"][name]
+        baseline = expected["fixtures"][name]
+        if name == "replay_clock":
+            baseline = with_external_end_notice(baseline)
+        if name == "phase4_start_coordinator":
+            baseline = with_partial_replay_notice(baseline)
+        assert replay_observation(path, ROOT) == baseline
         assert expected["fixtures"][name]["replay_records"]["commands"]
         assert expected["fixtures"][name]["first_gap"] == {"value": None}
     for name, content in compatibility_copies(FIXTURES).items():
         path = tmp_path / (name + ".jsonl")
         if content is not None:
             path.write_bytes(content)
-        assert replay_observation(path, ROOT, commands=False) == expected["copies"][name]
+        baseline = expected["copies"][name]
+        if name == "tail_replay_clock":
+            baseline = with_external_end_notice(baseline)
+        if name in {"cut_clock_46", "cut_clock_47", "cut_clock_52", "tail_restart_records",
+                    "tail_summary_known", "tail_phase4_start_coordinator"}:
+            baseline = with_partial_replay_notice(baseline)
+        assert replay_observation(path, ROOT, commands=False) == baseline
     assert set(compatibility_copies(FIXTURES)) == set(expected["copies"])
     assert {path: path.read_bytes() for path in originals} == originals
 

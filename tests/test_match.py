@@ -2427,6 +2427,7 @@ def test_withdrawal_moves_hash_announcement_and_journal_together(engine_rig):
     assert state["config"]["rules_hash"] == announced["config"]["rules_hash"]
     assert state["capabilities"]["table"] == announced["capabilities"]["table"]
     (start,) = lobby.records("match_start")
+    assert start["data"]["build"] == lobby.state()["build"]
     assert start["data"]["preset_hash"] == preset_hash("duel_rapide")
     assert "rules_hash" not in start["data"]
     (seal,) = lobby.records("table_sealed")
@@ -3426,9 +3427,12 @@ def authorize_no_hold_start(duel, degraded=False):
     else:
         duel.authorize_start()
     statuses = [engine.start_status(side, lobby) for side in SIDES]
-    assert all(status["launch_authorized"] for status in statuses)
-    assert statuses[0]["go"] == statuses[1]["go"]
-    return statuses[0]["go"]
+    host, guest = statuses
+    assert guest["launch_authorized"] and guest["go"]
+    assert host["connected"] is degraded
+    assert host["launch_authorized"] is (not degraded)
+    assert host["go"] == (None if degraded else guest["go"])
+    return guest["go"]
 
 
 @pytest.mark.parametrize("degraded", [False, True], ids=["normal", "approved-bypass"])
