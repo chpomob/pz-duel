@@ -251,7 +251,20 @@ def test_waves_add_up_and_are_said_once_per_gap():
 def test_supply_drop_is_said_to_the_player_who_gets_it():
     say, recorder = announcer()
 
-    say.tick(0, [sent("A", "supply_drop")], PLAYERS, {"A": 0, "B": 0}, 600)
+    def tick(*records):
+        say.tick(0, records, PLAYERS, {"A": 0, "B": 0}, 600)
+
+    def reply(seq, status="applied", side="A"):
+        return {"type": "cmd_result", "side": side,
+                "data": {"src": side, "data": {"seq": seq, "status": status}}}
+
+    tick(*(sent("A", "supply_drop", seq=i) for i in range(1, 6)))
+    tick(reply(1, "refused"), reply(2, "failed"), reply(3, side="B"))
+    tick({"type": "cmd_timeout", "side": "A", "data": {"seq": 4}},
+         {"type": "lost_on_restart", "side": "A", "data": {"seq": 5}})
+    tick(reply(1), reply(2), reply(4), reply(5))
+    assert recorder.said == []
+    tick(reply(3), reply(3))
 
     assert recorder.said == [("A", TEXTS["en"]["supply"])]
 

@@ -329,7 +329,11 @@ def test_each_announcement_carries_its_nature():
     say.waiting(0, {"A": "durand", "B": None})
     say.started(names, 700, {})
     say.tick(1_000, [wave("A", 3)], names, {"A": 0, "B": 1}, 650)
-    say.tick(2_000, [wave("A", 1, "supply_drop")], names, {"A": 0, "B": 1}, 640)
+    supply = wave("A", 1, "supply_drop")
+    supply["data"]["command"]["seq"] = 42
+    delivered = {"type": "cmd_result", "side": "A",
+                 "data": {"src": "A", "data": {"seq": 42, "status": "applied"}}}
+    say.tick(2_000, [supply, delivered], names, {"A": 0, "B": 1}, 640)
     say.tick(3_000, [], names, {"A": 0, "B": 1}, 600)
     say.ended({"outcome": "win", "winner": "A"}, names, {"A": 0, "B": 1})
 
@@ -441,6 +445,7 @@ def test_no_hud_api_result_switches_the_match_to_servermsg_and_touches_no_comman
     lobby.wait_for(lambda s: s["capabilities"]["spawn"]["A"] != "unknown")
     # L'attente se redit : par `servermsg` cette fois, et plus rien ne part vers le mod.
     lobby.at(DEFAULTS["waiting_repeat_s"] + 1)
+    mod.beat(players=(PLAYERS["A"],))
     lobby.wait_for(lambda _: len(chat.to("A")) == 2)
     assert len(announces(mod)) == 1
 

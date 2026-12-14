@@ -1775,7 +1775,7 @@ def test_feed_says_what_happened_with_the_players_names():
         "durand killed a zombie",
         "10 zombies sent to naylo",
         "1 zombie sent to durand",
-        "A medical crate dropped near naylo",
+        "Medical supplies requested for naylo",
         "naylo died",
     ]
 

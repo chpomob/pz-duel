@@ -1043,7 +1043,7 @@ const FEED_COMMANDS = {
   horde_area: (n, who) => `A horde is heading for ${who}`,
   noise: (n, who) => `A loud noise near ${who}`,
   weather_rain: (n, who) => `Rain is falling on ${who}`,
-  supply_drop: (n, who) => `A medical crate dropped near ${who}`,
+  supply_drop: (n, who) => `Medical supplies requested for ${who}`,
 };
 const FEED_EVENTS = {
   zombie_kill: (who) => `${who} killed a zombie`,

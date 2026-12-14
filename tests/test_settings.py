@@ -258,6 +258,18 @@ def test_dotted_key_is_written_inside_its_block_only(tmp_path):
 # -- preset effectif -------------------------------------------------------------------------
 
 
+def test_demo_duration_is_the_same_in_catalog_and_validation():
+    preset = json.loads((Path(engine_module.PRESETS_DIR) / "demo.json").read_text(encoding="utf-8"))
+    fields = world_settings.catalog(preset)
+    duration = next(field for field in fields if field["key"] == "duration_s")
+    assert duration["min"] == duration["defaut"] == preset["duration_s"] == 90
+    form = {field["key"]: field["defaut"] for field in fields}
+    assert world_settings.validate(form, preset)["duration_s"] == 90
+    with pytest.raises(world_settings.SettingsRefused):
+        world_settings.validate({"duration_s": 89}, preset)
+    assert world_settings.FIELD_BY_KEY["duration_s"]["min"] == 300
+
+
 def test_effective_preset_carries_the_requested_values():
     """Le preset joué porte `n` et `sprinter_percent` demandés ; le fichier reste tel quel.
 

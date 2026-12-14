@@ -222,7 +222,7 @@ FIELDS: tuple[dict[str, Any], ...] = (
     _field("pop_distance", "Distance des pops", GROUP_RULES, "range", 10, 100, [12, 20],
            unit="cases", help_="Minimum et maximum, le minimum strictement plus petit."),
     _field("aggro", "Agressivité des pops", GROUP_RULES, "float", 0, 1, 0.6,
-           help_="Part des zombies envoyés qui foncent sur le joueur."),
+           help_="Intensité de l’agressivité. À zéro, aucun ciblage forcé. Au-dessus, chaque zombie vise le joueur."),
     _field("spacing", "Espacement des pops", GROUP_RULES, "int", 0, 20, 4, unit="cases"),
     _field("warn_s", "Préavis", GROUP_RULES, "int", 0, 15, 6, unit="s"),
     _field("soin_sur_blessure", "Caisse de soin sur blessure", GROUP_RULES, "bool", None, None,
@@ -394,6 +394,12 @@ def _kill_effect(table: Mapping[str, Any]) -> Mapping[str, Any] | None:
     return None
 
 
+def _preset_field(field: dict, preset: Mapping[str, Any] | None) -> dict:
+    if field["key"] == "duration_s" and preset and preset.get("id") == "demo":
+        return {**field, "min": 90}
+    return field
+
+
 def _clamped(field: Mapping[str, Any], value: Any) -> Any:
     """Ramène dans les bornes un défaut lu dans un preset : jamais une valeur reçue."""
     if field["type"] == "range":
@@ -427,7 +433,7 @@ def defaults(preset: Mapping[str, Any] | None = None) -> dict[str, Any]:
     for key, value in found.items():
         if value is None:
             continue
-        field = FIELD_BY_KEY[key]
+        field = _preset_field(FIELD_BY_KEY[key], preset)
         if field["type"] in ("int", "float", "range") and "choices" not in field:
             value = _clamped(field, value)
         elif "choices" in field and value not in {c["value"] for c in field["choices"]}:
@@ -439,7 +445,10 @@ def defaults(preset: Mapping[str, Any] | None = None) -> dict[str, Any]:
 def catalog(preset: Mapping[str, Any] | None = None) -> list[dict[str, Any]]:
     """Le catalogue servi à la page, dans l'ordre d'affichage, défauts de `preset` compris."""
     values = defaults(preset)
-    fields = [{**copy.deepcopy(field), "defaut": values[field["key"]]} for field in FIELDS]
+    fields = [
+        {**copy.deepcopy(_preset_field(field, preset)), "defaut": values[field["key"]]}
+        for field in FIELDS
+    ]
     for field in fields:
         if field["key"] == "monde_neuf":
             field["preserve"] = True
@@ -507,7 +516,7 @@ def validate(raw: Any, preset: Mapping[str, Any] | None = None) -> dict[str, Any
         field = FIELD_BY_KEY.get(key) if isinstance(key, str) else None
         if field is None:
             raise SettingsRefused(f"réglage inconnu « {_shown(key)[1:-1]} » refusé")
-        values[key] = _check(field, value)
+        values[key] = _check(_preset_field(field, preset), value)
     # Un duo incohérent se refuse ici, au réglage : il donnerait des zombies sans tenue.
     outfit_sex(values["zombie_outfit"], values["zombie_sex"])
     return values

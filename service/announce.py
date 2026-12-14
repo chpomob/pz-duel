@@ -249,6 +249,7 @@ class MatchAnnouncer:
         self._waiting_said_ms: dict[str, int] = {}
         self._pending: dict[str, int] = dict.fromkeys(SIDES, 0)
         self._wave_said_ms: dict[str, int] = {}
+        self._supplies: set[tuple[str, int]] = set()
         # Posés par `started` : seuls les repères plus courts que le match s'annoncent.
         self._marks_left: list[int] = []
         self._ended = False
@@ -294,13 +295,25 @@ class MatchAnnouncer:
         if self._ended:
             return
         for record in records:
-            if record.get("type") != COMMAND or record.get("side") not in SIDES:
+            side = record.get("side")
+            if side not in SIDES:
                 continue
-            command = record["data"][COMMAND]
-            if command.get("kind") in WAVE_KINDS:
-                self._pending[record["side"]] += int(command.get("n", 1))
-            elif command.get("kind") == SUPPLY_KIND:
-                self._sender.say(record["side"], self._phrases.say("supply"), TONE_SUPPLY)
+            kind = record.get("type")
+            if kind == COMMAND:
+                command = record["data"][COMMAND]
+                if command.get("kind") in WAVE_KINDS:
+                    self._pending[side] += int(command.get("n", 1))
+                elif command.get("kind") == SUPPLY_KIND:
+                    self._supplies.add((side, command["seq"]))
+            elif kind in ("cmd_timeout", "lost_on_restart"):
+                self._supplies.discard((side, record["data"]["seq"]))
+            elif kind == "cmd_result":
+                result = record["data"]["data"]
+                key = (side, result["seq"])
+                if key in self._supplies and record["data"]["src"] == side:
+                    self._supplies.remove(key)
+                    if result["status"] == "applied":
+                        self._sender.say(side, self._phrases.say("supply"), TONE_SUPPLY)
         for side in SIDES:
             self._say_wave(side, now_ms, players, scores, remaining_s)
         self._say_mark(players, scores, remaining_s)
