@@ -3935,7 +3935,9 @@ def test_p12_arrival_renewals_keep_one_go_and_require_presence(engine_rig):
     for seconds in (120, 240):
         duel.at(seconds - 1)
         duel.beat("A")
-        assert not duel.state()["start"]["timeout_latched"]
+        # La lecture du beat précède la publication des présences à l'échéance.
+        state = duel.wait_for(lambda s: s["start"]["connected"]["A"])
+        assert not state["start"]["timeout_latched"]
         duel.at(seconds)
         assert duel.state()["start"]["timeout_missing"] == ["B"]
         assert duel.state()["start"]["deadline_expired"]
