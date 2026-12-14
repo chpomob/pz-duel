@@ -34,7 +34,25 @@ body {
 }
 h1 { margin: 0; font-size: 18px; letter-spacing: 3px; }
 #tagline { margin: 0; color: var(--dim); font-size: 12px; }
-.topright { display: flex; gap: 8px; align-items: center; }
+.topright { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.topright button { font-size: 13px; padding: 7px 12px; }
+#stream[aria-pressed="true"] { border-color: var(--green); color: #b0e87f; background: #25371b; }
+#stream[aria-pressed="true"]::before { content: "●"; margin-right: 7px; }
+.stream-view { padding: clamp(16px, 4vw, 36px); border-top: 3px solid var(--green); }
+.stream-view h2 { margin-bottom: 16px; }
+.stream-player { padding: 16px; background: var(--panel2); border-radius: 8px; }
+.stream-player strong { font-size: 22px; }
+.stream-view .scorebar { min-height: 160px; }
+.stream-view .side .who { font-size: 16px; }
+.stream-view .side .n { font-size: clamp(34px, 8vw, 76px); line-height: 1.15; }
+.stream-view .clock { font-size: clamp(22px, 5vw, 46px); }
+.stream-view .feed li { padding: 10px 0; font-size: 16px; }
+@media (max-width: 860px) {
+  .topbar { flex-wrap: wrap; gap: 12px; padding: 12px 16px; position: static; }
+  .topright { width: 100%; }
+  .topright .badge { order: 1; }
+  .stream-view .scorebar { gap: 4px; }
+}
 button.quit { padding: 4px 11px; font-size: 12px; }
 
 .badge {

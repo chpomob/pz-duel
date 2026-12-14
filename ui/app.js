@@ -24,6 +24,8 @@ let quitArmed = false;        // premier clic sur « Quit » pendant un duel
 let pollTimer = null;
 let polling = false;
 let toastTimer = null;
+const STREAM_KEY = 'pzduel.streamer';
+let streaming = false;
 let lastSeen = 0;             // `Date.now()` of the last successful `/api/state`: the last heartbeat
 let idleStopped = false;      // the idle quit was due when the service went silent
 let qrOpen = false;           // the folded QR was opened by the host: it stays open across renders (P9F13)
@@ -187,7 +189,7 @@ async function quit() {
   if (S && !SETTLED_PHASES.includes(S.phase) && !quitArmed) {
     quitArmed = true;
     setTimeout(() => { quitArmed = false; }, TOAST_MS);
-    return toast('Click Quit again to stop the duel and exit', true);
+    return toast('Click Quit again to stop the duel and exit', true, true);
   }
   let out;
   try {
@@ -201,7 +203,9 @@ async function quit() {
   render();
 }
 
-function toast(msg, bad = false) {
+function toast(msg, bad = false, safe = false) {
+  // A response may belong to a request sent before the streamer switched views.
+  if (streaming && !safe) msg = bad ? 'Action failed. Check details off stream.' : 'Done';
   let el = $('#toast');
   if (!el) {
     el = document.createElement('div');
@@ -217,9 +221,10 @@ function toast(msg, bad = false) {
 }
 
 function copy(text) {
-  navigator.clipboard?.writeText(text).then(
-    () => toast('copié'),
-    () => toast('copie impossible', true)
+  if (!navigator.clipboard || !text) return toast('Copy unavailable', true, true);
+  navigator.clipboard.writeText(text).then(
+    () => toast('Copied. Paste in private only.', false, true),
+    () => toast('Could not copy', true, true)
   );
 }
 
@@ -240,13 +245,18 @@ const mmss = (s) => {
   return `${String(Math.floor(s / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`;
 };
 
+function storedPseudo() {
+  try { return localStorage.getItem('pzduel.pseudo') || 'hôte'; }
+  catch { return 'hôte'; }
+}
+
 function newDraft() {
   const p = presets[0] || {};
   return {
     preset: (catalog && catalog.preset) || p.id,
     settings: catalogDefaults(),
     settingsPreset: catalog && catalog.preset,
-    pseudo: localStorage.getItem('pzduel.pseudo') || 'hôte',
+    pseudo: storedPseudo(),
     password: '',
     launcherCheck: false,       // P9F18: the launcher code is an option, off by default
     mode: 'host',
@@ -389,6 +399,7 @@ function render() {
   const mock = S.mode === 'mock';
   $('#mode-badge').textContent = mock ? 'mode simulé' : 'serveurs réels';
   $('#mode-badge').className = 'badge ' + (mock ? 'badge-mock' : 'badge-ok');
+  if (streaming) return renderStream();
   renderLogs();
 
   if (view === 'config') return renderConfig();
@@ -497,6 +508,8 @@ function renderHome() {
 }
 
 function renderConfig() {
+  // The pending preset request can call this directly after a view change.
+  if (streaming) return renderStream();
   if (!draft) draft = newDraft();
   const p = presetOf(draft.preset);
 
@@ -546,7 +559,7 @@ function renderConfig() {
 
       <div class="actions">
         <button class="ghost" data-action="back">Annuler</button>
-        <button class="primary" data-action="start" ${canLaunch(setup) && settingsReady() ? '' : 'disabled'}>Launch duel</button>
+        ${launchButton()}
       </div>
     </section>
   `);
@@ -1138,12 +1151,129 @@ function qrInto(box, text) {
 }
 
 function renderLogs() {
+  if (streaming) return;
   const box = $('#logs');
   if (!box || !S) return;
   box.innerHTML = (S.logs || []).slice().reverse()
     .map((l) => `<div class="logline ${l.level}"><span class="lt">${l.t}</span>${esc(l.msg)}</div>`)
     .join('');
   $('#logcount').textContent = String((S.logs || []).length);
+}
+
+function launchButton() {
+  return `<button class="primary" data-action="start" ${canLaunch(setup) && settingsReady() ? '' : 'disabled'}>Launch duel</button>`;
+}
+
+// Streamer mode builds a separate view. Never render private markup behind a blur.
+function setStreaming(on, persist = true) {
+  streaming = on;
+  if (persist) {
+    try { localStorage.setItem(STREAM_KEY, on ? 'on' : 'off'); } catch {}
+  }
+  $('#stream').setAttribute('aria-pressed', String(on));
+  $('#stream').textContent = on ? 'Streamer mode ON' : 'Streamer mode';
+  $('#logsbox').hidden = on;
+  $('#logsbox').classList.add('collapsed');
+  $('#logs').textContent = '';
+  $('#logcount').textContent = '0';
+  $('#toast')?.remove();
+  // Clear the private view even if the next render fails.
+  app.textContent = '';
+  shown = null;
+  qrOpen = false;
+  qrOpenSides.A = qrOpenSides.B = false;
+  render();
+}
+
+const STREAM_PHASES = {
+  idle: 'Standby', preflight: 'Checking setup', starting: 'Starting servers',
+  contract: 'Checking both worlds', lobby: 'Lobby', countdown: 'Countdown',
+  running: 'Live duel', over: 'Final score', stopping: 'Stopping', error: 'Start failed',
+};
+const SIDES = ['A', 'B'];
+const known = (value, choices) => choices.includes(value) ? value : null;
+const metric = value => Number.isFinite(value) ? value : null;
+
+function streamFeed() {
+  const items = [];
+  for (const {what} of (S.events || []).slice().reverse()) {
+    if (!what) continue;
+    const event = known(what.event, Object.keys(FEED_EVENTS));
+    const command = known(what.command, Object.keys(FEED_COMMANDS));
+    if (event && SIDES.includes(what.by)) items.push(FEED_EVENTS[event](`Player ${what.by}`));
+    if (command && SIDES.includes(what.to)) {
+      items.push(FEED_COMMANDS[command](metric(what.n) ?? 1, `Player ${what.to}`));
+    }
+  }
+  return items.length ? `<ul class="feed">${items.slice(0, 5).map(text => `<li>${esc(text)}</li>`).join('')}</ul>` : '';
+}
+
+function streamLobby() {
+  const start = S.start || {};
+  const referee = S.config?.mode === 'referee';
+  const player = side => {
+    const inv = side === 'A' ? S.invite?.A : S.invite;
+    const ready = start.explicit_ready?.[side] || start.implicit_ready?.[side];
+    const status = start.connected?.[side] ? 'Connected' : ready ? 'Ready' : 'Waiting';
+    let controls = '';
+    if (side === 'A' && !referee) {
+      const action = primaryAction();
+      controls = `<button class="primary" data-action="open-game" ${action.disabled ? 'disabled' : ''}>${action.label}</button>`;
+    } else if (S.mode === 'mock') {
+      controls = '<button data-action="simulate">Simulate join</button>';
+    } else if (inv?.link) {
+      controls = `<button data-action="copy-link" data-side="${side}">Copy private link</button>`;
+      if (inv.launcher_code) controls += `<button data-action="copy-code" data-side="${side}">Copy verification code</button>`;
+    } else {
+      controls = '<span class="hint">Check invitation off stream.</span>';
+    }
+    return `<div class="stream-player"><h2>Player ${side}</h2><strong>${status}</strong><div class="actions">${controls}</div></div>`;
+  };
+  const decision = startDecision();
+  const approval = decision?.kind === 'bypass' && SIDES.includes(start.pending_decision.side);
+  const force = decision?.kind === 'force';
+  const label = approval ? decision.label : `Force readiness for ${missingStartReadiness(start).join(' and ')}`;
+  return `<div class="grid two">${SIDES.map(player).join('')}</div>
+    <p class="hint">Send invitations privately. Share verification codes separately.</p>
+    <p class="notice">${START_WARNING}</p>
+    ${start.deadline_expired ? '<p>Still waiting. Players can still join.</p>' : ''}
+    ${force || approval ? `<button data-action="continue-start">${label}</button>` : ''}`;
+}
+
+function renderStream() {
+  if (!S) return;
+  const phase = known(S.phase, Object.keys(STREAM_PHASES));
+  const score = {A: metric(S.score?.A) ?? 0, B: metric(S.score?.B) ?? 0};
+  const result = S.result && {
+    winner: known(S.result.winner, SIDES),
+    outcome: known(S.result.outcome, Object.keys(OUTCOME_WHY)),
+  };
+  const verdict = phase === 'over' ? matchVerdict({result, score}) : null;
+  const side = id => `<div class="side ${verdict?.winner === id ? 'winner' : ''}">
+    <div class="who">Player ${id}</div><div class="n">${score[id]}</div></div>`;
+  let body = '';
+  if (phase === 'running' || phase === 'over') {
+    const center = verdict ? 'Final' : mmss(metric(S.clock?.remaining_s));
+    body = `<div class="scorebar">${side('A')}<div class="clock">${center}</div>${side('B')}</div>
+      ${verdict ? `<p class="sub">${verdict.why}</p>` : ''}${streamFeed()}`;
+  } else if (phase === 'countdown') {
+    const missing = SIDES.filter(id => !S.players?.[id]);
+    body = missing.length ? `Waiting for side ${missing.join(' and ')}`
+      : `<div class="countdown">${metric(S.clock?.countdown) ?? 3}</div>`;
+  } else if (phase === 'lobby') {
+    body = streamLobby();
+  } else if (phase === 'idle' || phase === 'error') {
+    body = view === 'config' && draft && phase === 'idle'
+      ? `<p>Ready to use your prepared settings. Check the world reset option off stream before launching.</p>${launchButton()}`
+      : '<p>Pause capture and turn off streamer mode to review setup or configure a duel.</p>';
+  }
+  const cancel = phase && !SETTLED_PHASES.includes(phase) && phase !== 'stopping';
+  shell(`<section class="card stream-view">
+    <h2>${verdict?.title || STREAM_PHASES[phase] || 'Waiting'}</h2>
+    ${body}
+    ${cancel ? '<div class="actions"><button class="danger" data-action="cancel">Cancel duel</button></div>' : ''}
+    </section>
+    <p class="hint">Streamer mode covers this page only. Keep the desktop, clipboard, launcher and game menus out of capture.</p>`);
 }
 
 // ---------------------------------------------------------------- actions
@@ -1157,6 +1287,11 @@ document.addEventListener('click', async (ev) => {
   if (!btn) return;
   const a = btn.dataset.action;
 
+  if (a === 'stream') {
+    if (streaming && !window.confirm('Show private information on this page? Hide your capture first.')) return;
+    setStreaming(!streaming);
+    return;
+  }
   if (a === 'config') {
     view = 'config';
     draft = draft || newDraft();
@@ -1183,7 +1318,7 @@ document.addEventListener('click', async (ev) => {
   if (a === 'set-address') { return answered(await api('/api/invite/address', { address: addressDraft })); }
   if (a === 'start') {
     if (!canLaunch(setup) || !settingsReady()) return;
-    localStorage.setItem('pzduel.pseudo', draft.pseudo);
+    try { localStorage.setItem('pzduel.pseudo', draft.pseudo); } catch {}
     view = 'auto';
     const start = { preset: draft.preset };
     if (catalog) start.settings = draft.settings;
@@ -1232,6 +1367,11 @@ $('#logstoggle').addEventListener('click', () => $('#logsbox').classList.toggle(
 
 // ---------------------------------------------------------------- boot
 (async function boot() {
+  // Restore before the first state read. Another tab can hide this one, never unmask it.
+  try { if (localStorage.getItem(STREAM_KEY) === 'on') setStreaming(true); } catch {}
+  window.addEventListener('storage', event => {
+    if (event.key === STREAM_KEY && event.newValue === 'on' && !streaming) setStreaming(true, false);
+  });
   try {
     const res = await api('/api/presets');
     presets = res.presets || [];
