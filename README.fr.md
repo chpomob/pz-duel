@@ -43,6 +43,27 @@ indépendante de cette idée, sans lien avec lui ; l'idée, elle, est la sienne.
   loot et des véhicules différents. L'équité est dans les règles et les conditions de départ, pas
   dans l'identité des mondes.
 
+## Pour les streamers
+
+[Guide de démarrage en une page](docs/demarrage.fr.md) · [Bêta Windows v0.1.0-beta.1](https://github.com/chpomob/pz-duel/releases/tag/v0.1.0-beta.1)
+
+Préparez le duel hors antenne. Activez **Streamer mode** et vérifiez le voyant vert avant de
+capturer cette page. La vue remplace les pseudos par A et B et masque les accès, QR codes, chemins,
+logs et erreurs détaillées. L’hôte garde les commandes de départ. En mode arbitre, chaque
+joueur a son bouton de copie. Les liens et codes copiés restent secrets dans le presse-papiers.
+Envoyez-les séparément par des canaux privés. Pour retrouver les réglages, coupez la capture
+puis confirmez la désactivation. Le navigateur mémorise le choix pour cette adresse locale si son
+stockage est disponible. Vérifiez le voyant à chaque ouverture.
+
+La protection concerne le rendu de la page. Les menus du jeu, le lanceur, les notifications,
+les outils de développement et les autres fenêtres restent à votre charge.
+
+**Export diagnostics** télécharge `pz-duel-diagnostics.json` dans les deux modes. Le fichier résume
+la dernière situation connue, les étapes de démarrage, les statuts des serveurs, les sondes et le
+score. Le champ `recent_state` vaut `false` si le dernier relevé du service manque ou date d’au moins
+dix secondes. Les noms, adresses, mots de passe, invitations, chemins, messages libres et journaux
+bruts sont exclus. Le bouton n’envoie rien. Relisez le fichier avant de le partager.
+
 ## Démarrage sous Windows
 
 > ⚠️ La CI vérifie le binaire Windows. Une manche complète à deux joueurs sur cette version
@@ -394,8 +415,8 @@ Sur le même réseau local, il n'y a rien de plus à faire. Sinon, l'hôte redir
 vers son PC :
 
 - les ports **17271** et **17272** en **UDP**, pour jouer ;
-- le port de partage **17280** en **TCP**, pour le lien seulement. Si vous envoyez le `.bat` par
-  message, il est inutile.
+- le port de partage **17280** en **TCP**, pour le téléchargement et la coordination du départ.
+  Le lanceur interroge le service même si vous transmettez le `.bat` par message.
 
 Saisissez ensuite votre adresse publique dans le lobby, sous *Public address*, et cliquez sur
 `Use this address` avant d'envoyer quoi que ce soit. PZ Duel ne peut pas tester cette adresse et ne

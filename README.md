@@ -42,6 +42,26 @@ implementation of that idea, not affiliated with him; the idea itself is his.
 - No connection between the two players, no mirrored world: two separate saves, hence different loot
   and vehicles. Fairness lives in the rules and the starting conditions, not in identical worlds.
 
+## Streaming a duel
+
+[One-page quick start](docs/quickstart.md) · [Windows beta v0.1.0-beta.1](https://github.com/chpomob/pz-duel/releases/tag/v0.1.0-beta.1)
+
+Prepare the duel off air. Enable **Streamer mode** and check the green indicator before capturing
+the page. Players appear as A and B. Access details, QR codes, paths, logs and detailed errors
+stay hidden. The host can still control the start. In referee mode each player has a separate
+copy button. Treat copied links and codes as secrets and send them over separate private channels.
+Stop capture before confirming that you want to reveal the setup again. The browser remembers
+this preference for the local address when storage is available. Check the indicator on each visit.
+
+The setting covers the rendered page only. Keep game menus, the launcher, notifications, clipboard,
+developer tools and other windows out of capture.
+
+**Export diagnostics** downloads `pz-duel-diagnostics.json` in either mode. The report summarizes
+the last known state, startup steps, server status, probes and scores. A `recent_state` value of
+`false` means the last service reading is missing or at least ten seconds old. It excludes names,
+addresses, passwords, invitations, paths, free text and raw logs. No upload takes place.
+Review the report before sharing.
+
 ## Getting started on Windows
 
 > ⚠️ CI tests the Windows executable. A complete two-player round on this version still needs
@@ -372,8 +392,8 @@ On the same local network, there is nothing more to do. Otherwise the host forwa
 their router to their PC:
 
 - ports **17271** and **17272** in **UDP**, to play;
-- the share port **17280** in **TCP**, for the link only. If you send the `.bat` by message, you can
-  skip it.
+- the share port **17280** in **TCP** for downloads and start coordination. The launcher
+  contacts the service even if you send the `.bat` by message.
 
 Then enter your public address in the lobby, under *Public address*, and click `Use this address`
 before sending anything. PZ Duel cannot test that address, and it provides no relay.
