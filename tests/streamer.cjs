@@ -20,7 +20,7 @@ const state = {
 const writes = [], storage = new Map(), copied = [], requests = [];
 let reveal = false;
 function browser() {
-  const elements = {}, handlers = {};
+  const elements = {}, handlers = {}, downloads = [];
   function element() {
     return {style: {}, classList: {add() {}, remove() {}}, addEventListener() {},
       setAttribute(k, v) { this[k] = v; },
@@ -36,11 +36,15 @@ function browser() {
       return elements[id] ??= element();
     },
     addEventListener(type, fn, capture) { if (!capture) handlers[type] = fn; },
-    body: {appendChild(el) { elements['#' + el.id] = el; }}, createElement: element,
+    body: {appendChild(el) { elements['#' + el.id] = el; }},
+    createElement(tag) {
+      if (tag === 'a') return {click() { downloads.push(this); }};
+      return element();
+    },
     getElementById() { return null; },
   };
   const ctx = vm.createContext({
-    document, window: {confirm: () => reveal, addEventListener: (key, fn) => handlers[key] = fn},
+    document, Blob, URL: {createObjectURL: blob => blob, revokeObjectURL() {}}, window: {confirm: () => reveal, addEventListener: (key, fn) => handlers[key] = fn},
     localStorage: {getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value)},
     navigator: {clipboard: {writeText: async text => copied.push(text)}},
     fetch: async (url, opts) => {
@@ -51,11 +55,11 @@ function browser() {
   });
   const click = (action, side) => handlers.click({target: {closest: () => ({dataset: {action, side}})}});
   const run = text => vm.runInContext(text, ctx);
-  return {run, click, elements, handlers, document};
+  return {run, click, elements, handlers, document, downloads};
 }
 
 (async () => {
-  const {run, click, elements} = browser();
+  const {run, click, elements, downloads} = browser();
   await run(script);
   assert(elements['#app'].innerHTML.includes(secret));
   assert(elements['#logs'].innerHTML.includes(secret));
@@ -90,9 +94,38 @@ function browser() {
   await restored.run(script);
   assert.equal(restored.elements['#stream']['aria-pressed'], 'true');
   assert(!writes.join('').includes(secret), 'A secret reached the DOM, even temporarily');
+  const calls = requests.length;
+  state.build = {id: 'v0.1.0-beta.1', sha: secret};
+  state.steps = [{id: 'serverB', state: 'error', detail: secret}];
+  state.clock.drift_s = secret;
+  state.start.go = secret;
+  state.local_launch = {error: secret};
+  state.capabilities = {spawn: {A: 'ok', B: secret}, announce: {A: {channel: secret}}};
+  run("setup = {measured: true, ok: false, defects: [{kind: 'ram', message: S.error}], values: {pz_dir: S.error}}");
+  await click('export-diagnostics');
+  assert.equal(requests.length, calls);
+  const download = downloads.pop();
+  assert.equal(download.download, 'pz-duel-diagnostics.json');
+  assert.equal(download.href.type, 'application/json');
+  const json = await download.href.text();
+  assert(!json.includes(secret) && !json.includes('example.test'));
+  const report = JSON.parse(json);
+  assert.equal(report.build, 'v0.1.0-beta.1');
+  assert.equal(report.steps.serverB, 'error');
+  assert.equal(report.sides.A.spawn, 'ok');
+  assert.equal(report.sides.B.spawn, null);
+  assert.equal(report.sides.B.score, 11);
+  assert.equal(report.start.issued, true);
+  assert.deepEqual(report.setup.defects, ['ram']);
+  assert(report.start.local_launch_failed);
+  assert.equal(report.drift_s, null);
+  state.build.id = secret;
+  assert.equal(run('diagnosticReport(S, setup).build'), null);
   reveal = true;
   await click('stream');
   assert(elements['#app'].innerHTML.includes(secret));
   assert(!elements['#logsbox'].hidden);
+  await click('export-diagnostics');
+  assert(!(await downloads.pop().href.text()).includes(secret));
   assert.equal(restored.elements['#stream']['aria-pressed'], 'true');
 })().catch(error => { console.error(error); process.exitCode = 1; });

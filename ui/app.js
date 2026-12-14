@@ -1276,6 +1276,85 @@ function renderStream() {
     <p class="hint">Streamer mode covers this page only. Keep the desktop, clipboard, launcher and game menus out of capture.</p>`);
 }
 
+// No free text, raw objects, paths, identifiers or timestamps from the service.
+// A new state field must be explicitly classified before it can enter the file.
+function diagnosticReport(state, checks) {
+  const start = state.start || {};
+  const caps = state.capabilities || {};
+  const build = state.build?.id;
+  const version = /^(dev|local|master-[0-9a-f]{7}|v\d+\.\d+\.\d+(?:-(?:alpha|beta|rc)\.\d+)?)$/;
+  const statuses = ['ok', 'ko', 'insufficient', 'unknown'];
+  const sideReport = id => {
+    const ports = id === 'A' ? state.ports_opening?.A : state.ports_opening;
+    const invitation = id === 'A' ? state.invite?.A : state.invite;
+    return {
+      server: known(state.servers?.[id], ['down', 'starting', 'up', 'suspect', 'restarting', 'stopping']),
+      connected: Boolean(state.players?.[id]),
+      ready: Boolean(start.explicit_ready?.[id] || start.implicit_ready?.[id]),
+      score: metric(state.score?.[id]),
+      spawn: known(caps.spawn?.[id], statuses),
+      announcements: known(caps.announce?.[id]?.channel, ['hud', 'chat']),
+      invitation: invitation ? {
+        link_available: Boolean(invitation.link),
+        needs_address: Boolean(invitation.needs_address),
+        launcher_refused: Boolean(invitation.launcher_refused),
+      } : null,
+      port_mapping: known(ports?.status, ['idle', 'in_progress', 'mapped', 'refused', 'no_gateway', 'invalid_config']),
+      mapping_expired: Boolean(ports?.expired),
+    };
+  };
+  return {
+    schema: 'pz-duel-diagnostics-v1',
+    build: typeof build === 'string' && version.test(build) ? build : null,
+    recent_state: Boolean(lastSeen && Date.now() - lastSeen < 10000),
+    streamer_mode: streaming,
+    mode: known(state.mode, ['mock', 'real']),
+    role: known(state.config?.mode, ['host', 'referee']),
+    preset: known(state.config?.preset, ['demo', 'duel_rapide', 'pression', 'hardcore']),
+    phase: known(state.phase, Object.keys(STREAM_PHASES)),
+    setup: checks?.measured ? {
+      ok: checks.ok === true,
+      defects: ['pz', 'port', 'ram', 'mod', 'ini', 'table'].filter(kind =>
+        checks.defects?.some(defect => defect.kind === kind)),
+    } : null,
+    steps: Object.fromEntries(['preflight', 'serverA', 'serverB', 'contract', 'lobby'].map(id =>
+      [id, known(state.steps?.find(step => step.id === id)?.state, ['pending', 'running', 'ok', 'error'])])),
+    start: {
+      phase: known(start.phase, ['idle', 'readiness', 'arrival', 'complete', 'terminated']),
+      issued: Boolean(start.go),
+      expired: Boolean(start.deadline_expired),
+      degraded: Boolean(start.degraded),
+      pending: Boolean(start.pending_decision),
+      local_launch_failed: Boolean(state.local_launch?.error),
+    },
+    sides: {A: sideReport('A'), B: sideReport('B')},
+    remaining_s: metric(state.clock?.remaining_s),
+    drift_s: metric(state.clock?.drift_s),
+    attribution: known(caps.attribution, statuses),
+    error: Boolean(state.error),
+    warnings_in_recent_logs: state.logs?.filter(entry => entry.level === 'warn').length ?? 0,
+    result: state.result ? {
+      outcome: known(state.result.outcome, Object.keys(OUTCOME_WHY)),
+      winner: known(state.result.winner, SIDES),
+    } : null,
+  };
+}
+
+function exportDiagnostics() {
+  const report = diagnosticReport(S || {}, setup);
+  const contents = JSON.stringify(report, null, 2) + '\n';
+  const url = URL.createObjectURL(new Blob([contents], {type: 'application/json'}));
+  try {
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = 'pz-duel-diagnostics.json';
+    link.click();
+  } finally {
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+  toast('Diagnostic download requested. Nothing was sent.', false, true);
+}
+
 // ---------------------------------------------------------------- actions
 // A click anywhere is enough to stay: it makes an `/api/state` call, the service's heartbeat.
 document.addEventListener('click', () => {
@@ -1287,6 +1366,11 @@ document.addEventListener('click', async (ev) => {
   if (!btn) return;
   const a = btn.dataset.action;
 
+  if (a === 'export-diagnostics') {
+    try { exportDiagnostics(); }
+    catch { toast('Could not export diagnostics', true, true); }
+    return;
+  }
   if (a === 'stream') {
     if (streaming && !window.confirm('Show private information on this page? Hide your capture first.')) return;
     setStreaming(!streaming);
