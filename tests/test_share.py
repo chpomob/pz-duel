@@ -29,7 +29,7 @@ from test_preflight import free_ports
 from test_snapshots import PLAYER_PASSWORD, engine_rig, free_port  # noqa: F401
 from service import engine as engine_module
 from service.api import CONNECTIONS_MAX, LAUNCHER_NAME, make_server
-from service.http_kit import REQUEST_READ_S, turned_away
+from service.http_kit import REQUEST_READ_S, claim_address, turned_away
 from service.engine import REMATCH_NOTE_TEXT, Engine
 from service.guest_launcher import (
     JOIN_MARK,
@@ -1818,23 +1818,26 @@ def test_p7_failed_referee_listener_only_refuses_its_own_launcher(
                 assert invite["launcher_code"] == launcher_code(body)
 
 
+@pytest.fixture
+def blocked_share_socket():
+    """Un port lié sans écoute reste indisponible pour le serveur et les connexions sortantes."""
+    with socket.socket() as holder:
+        claim_address(holder)
+        yield holder
+
+
 @pytest.mark.parametrize("iteration", range(24))
 def test_p21_referee_lobby_publishes_actual_listener_availability(
-    engine_rig, monkeypatch, api_port, iteration
+    engine_rig, monkeypatch, api_port, blocked_share_socket, iteration
 ):
     """24 vrais démarrages, deux modes de code et chaque panne de côté, sans attendre le partage."""
     detect(monkeypatch, LAN_ADDRESS)
     blocked_side = (None, "A", "B")[iteration % 3]
     check = bool(iteration % 2)
-    share_server = engine_module.ShareServer
-
-    def open_share(*args, **kwargs):
-        if kwargs["side"] == blocked_side:
-            raise OSError("port already in use")
-        return share_server(*args, **kwargs)
-
-    monkeypatch.setattr(engine_module, "ShareServer", open_share)
     engine = engine_rig.build()
+    if blocked_side:
+        # Simuler seulement OSError laissait le port libre pour l’API ou la sonde TCP.
+        blocked_share_socket.bind(("", engine._share_port(blocked_side)))
     first = start_lobby(engine_rig, mode="referee", launcher_check=check)
     local_port = api_port(engine)
     current = json.loads(request(local_port, "GET", "/api/state")[2])
