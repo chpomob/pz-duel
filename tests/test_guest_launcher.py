@@ -1606,15 +1606,25 @@ def test_p10_remaining_attempt_bounds_stalled_requests(
         service.stopping.wait(8)
         return start_status()
 
+    # Control only the attempt clock. Leave exactly 200 ms for the real stalled
+    # HTTP request, irrespective of how long the runner takes to initialize .NET.
+    remaining = .2
     if operation == "POST":
         service.posts = [stalled]
+        spent = 0
     else:
         service.gets = [stalled]  # Even an authorized POST must be confirmed by GET.
-    done = execute_gate(gate_launcher(port, check, guest_wait_s=.2,
-                        go_request_timeout_s=5), tmp_path, service)
+        spent = 1
+    done = execute_gate(gate_launcher(port, check, guest_wait_s=spent + remaining,
+                        go_request_timeout_s=5), tmp_path, service,
+                        elapsed_clock={"response_POST_s": spent})
     assert_guest_failure(done, args, mod, before, limit=True)
     assert [call[0] for call in service.calls] == (["POST"] if operation == "POST" else ["POST", "GET"])
     assert 0 < time.monotonic() - service.calls[-1][3] < .6
+    if operation == "GET":
+        [response] = elapsed_events(done, "response")
+        assert response["elapsed"] == spent
+        assert response["timeout"] == pytest.approx(spent + remaining)
     assert stages_of(tmp_path) == []
 
 
