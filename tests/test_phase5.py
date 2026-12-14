@@ -3180,7 +3180,8 @@ def test_p15_actual_windows_render_119_120_130_and_late_progress(coordinator, ph
         actionable = phase == "readiness" and elapsed >= 120
         assert html.count('data-action="continue-start"') == int(actionable)
         assert result["requests"] == ([{
-            "path": "/api/action", "body": {"action": "continue_start"}}] if actionable else [])
+            "path": "/api/action", "body": {"action": "continue_start", "lobby_id": lobby,
+            "decision": {"cause": "timeout_continuation", "missing": ["B"]}}}] if actionable else [])
         if elapsed == 119:
             assert "Remaining: 1 s (service)" in html
             assert "Still waiting" not in html
@@ -3292,7 +3293,9 @@ def test_p15_two_bypass_approvals_precede_separate_current_readiness_force(
         assert 'aria-describedby="start-decision-label">Continue in degraded mode</button>' in result["html"]
         assert "Force readiness" not in result["html"]
         assert result["html"].count('data-action="continue-start"') == 1
-        assert result["requests"] == [{"path": "/api/action", "body": {"action": "continue_start"}}]
+        body = {"action": "continue_start", "lobby_id": lobby,
+                "decision": {"cause": "legacy_bypass", "side": side}}
+        assert result["requests"] == [{"path": "/api/action", "body": body}]
         engine.continue_start(lobby)
         if side == "A" and not explicit:
             engine._match.observe(A=None)  # Approved implicit readiness requires current presence.
@@ -3309,7 +3312,9 @@ def test_p15_two_bypass_approvals_precede_separate_current_readiness_force(
         assert "Still waiting: readiness; missing readiness: A" in result["html"]
         assert "Force readiness" in result["html"]
         assert "Approve bypass" not in result["html"]
-        assert result["requests"] == [{"path": "/api/action", "body": {"action": "continue_start"}}]
+        body = {"action": "continue_start", "lobby_id": lobby,
+                "decision": {"cause": "timeout_continuation", "missing": ["A"]}}
+        assert result["requests"] == [{"path": "/api/action", "body": body}]
         engine.continue_start(lobby)
     snapshot, result = render(click=True)
     go = snapshot["start"]["go"]
@@ -3349,7 +3354,7 @@ def test_p15_waiting_cancel_dispatches_before_and_after_expiry(coordinator, monk
     snapshot = engine.snapshot()
     [result] = run_lobby_ui([snapshot], ["cancel"])
     assert_p15_waiting_safety(result["html"])
-    assert result["requests"] == [{"path": "/api/action", "body": {"action": "cancel"}}]
+    assert result["requests"] == [{"path": "/api/action", "body": {"action": "cancel", "lobby_id": lobby}}]
     assert engine.action(result["requests"][0]["body"]["action"])[0]
     assert engine.snapshot()["start"]["phase"] == "terminated"
     with pytest.raises(ActionRefused):
@@ -3399,3 +3404,36 @@ def test_connected_guest_only_recovers_go_after_disconnect(coordinator):
     engine._match.observe(B=None)
     retry = engine.start_status("B", lobby)
     assert retry["launch_authorized"] and retry["go"] == go
+
+
+def test_double_click_cannot_force_another_decision(coordinator):
+    from test_phase3_p9f21 import run_lobby_ui
+
+    engine, _, mono, _ = coordinator
+    lobby = open_coordinator(engine)
+    engine._match.observe(A="manual")
+    mono.now += 121
+    [page] = run_lobby_ui([engine.snapshot()], ["continue-start"])
+    body = page["requests"][0]["body"]
+    for action in ("cancel", "ready", "continue_start"):
+        assert not engine.action(action, {**body, "action": action, "lobby_id": "obsolete"})[0]
+    assert not engine.action("continue_start", {"action": "continue_start"})[0]
+    assert engine.action("continue_start", body)[0]
+    assert not engine.action("continue_start", body)[0]
+    start = engine.snapshot()["start"]
+    assert start["lobby_id"] == lobby and start["go"] is None
+    assert start["implicit_ready"] == {"A": True, "B": False}
+
+
+def test_countdown_can_be_cancelled_while_waiting_for_a_return():
+    from test_phase3_p9f21 import run_lobby_ui
+
+    [page] = run_lobby_ui([{
+        "phase": "countdown", "clock": {"remaining_s": 0, "countdown": 0},
+        "players": {"A": None, "B": "guest"}, "start": {"lobby_id": "active"},
+        "servers": {"A": "suspect", "B": "restarting"}, "score": {"A": 0, "B": 0},
+    }], ["cancel"])
+    assert "Waiting for side A" in page["html"]
+    assert "unresponsive" in page["html"] and "restarting…" in page["html"]
+    assert 'data-action="cancel"' in page["html"]
+    assert page["requests"][0]["body"] == {"action": "cancel", "lobby_id": "active"}

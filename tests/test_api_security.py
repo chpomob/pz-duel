@@ -18,6 +18,7 @@ from service.api import (
     BODY_MAX,
     CONNECTIONS_MAX,
     IDENTIFIER_FIELDS,
+    OBJECT_FIELDS,
     IDENTIFIER_MAX,
     PROTOCOL_REFUSED,
     PROTOCOL_REFUSALS,
@@ -355,7 +356,7 @@ def test_every_field_read_from_the_payload_is_classified():
     source = "".join(path.read_text(encoding="utf-8") for path in SERVICE.glob("*.py"))
     found = set(PAYLOAD_KEY.findall(source))
     assert {"action", "preset", "pseudo", "folder"} <= found, "le balayage ne voit plus le code"
-    assert found <= set(IDENTIFIER_FIELDS) | NOT_IDENTIFIERS
+    assert found <= set(IDENTIFIER_FIELDS) | set(OBJECT_FIELDS) | NOT_IDENTIFIERS
 
 
 class Sink:

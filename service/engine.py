@@ -2250,6 +2250,7 @@ class Engine:
         self._local_prepared: tuple[str, tuple[Path, Path] | None] | None = None
         self._local_preparing: str | None = None
         self._local_launch_go: str | None = None
+        self._local_launch_error: str | None = None
         self._local_dispatching: str | None = None
         self._local_waiter: str | None = None
         self._server_factory = (
@@ -2375,6 +2376,12 @@ class Engine:
             self._reconcile_start()
             self._refresh_share_invite()
             state = self.state.to_dict()
+            if (self._local_launch_error and state["phase"] == "lobby"
+                    and not self._referee() and not self.state.start.connected[HOST_SIDE]):
+                state["local_launch"] = {
+                    "error": self._local_launch_error,
+                    "retryable": self._local_launch_go is None and self._local_dispatching is None,
+                }
             # L'invitation survit au lobby, pas l'annonce (AC60).
             if state["phase"] != "lobby":
                 invite = state["invite"].items()
@@ -2415,6 +2422,7 @@ class Engine:
         self._mock_launched.clear()
         self._local_prepared = None
         self._local_preparing = self._local_launch_go = self._local_waiter = None
+        self._local_launch_error = None
         self._local_dispatching = None
 
     def _invalidate_start(self, cause: str) -> None:
@@ -2717,7 +2725,7 @@ class Engine:
             for receipt in timeouts:
                 receipt.result()
 
-    def continue_start(self, lobby_id: str) -> dict:
+    def continue_start(self, lobby_id: str, *, expected: dict | None = None) -> dict:
         """Décision locale explicite ; jamais une opération offerte aux invitations.
 
         Chaque bypass pré-go garde sa décision propre ; son approbation vaut préparation
@@ -2738,6 +2746,10 @@ class Engine:
                     if start.phase != "readiness" or start.go is not None:
                         raise ActionRefused("no start decision awaiting continuation")
                     pending = self._pending_bypass()
+                    missing = [side for side in SIDES if not start.effective_ready(side)]
+                    decision = pending or {"cause": "timeout_continuation", "missing": missing}
+                    if expected is not None and expected != decision:
+                        raise ActionRefused("décision de départ périmée")
                     if pending is not None:
                         # Une seule approbation par appel, avant tout forçage séparé.
                         side = pending["side"]
@@ -2746,7 +2758,6 @@ class Engine:
                         start.pending_decision = self._pending_bypass()
                         # L'approbation ne renouvelle jamais le budget de readiness.
                     else:
-                        missing = [side for side in SIDES if not start.effective_ready(side)]
                         if not start.deadline_expired or not missing:
                             raise ActionRefused("no start decision awaiting continuation")
                         # Le timeout garde son instantané historique ; la décision
@@ -2991,7 +3002,9 @@ class Engine:
     def _mock_start_action(self) -> Iterator[str | None]:
         """Diffère le décompte jusqu'à la fin des actions du lobby simulé."""
         if self.real:
-            yield None
+            with self.lock:
+                lobby = self.state.start.lobby_id
+            yield lobby
             return
         with self.lock:
             lobby = self.state.start.lobby_id
@@ -3014,10 +3027,16 @@ class Engine:
             return False, f"action inconnue: {name}"
         if name in ("ready", "open_game", "continue_start", "simulate_join"):
             with self._mock_start_action() as lobby:
+                if payload.get("lobby_id", lobby) != lobby:
+                    return False, "lobby de démarrage indisponible"
                 if name in ("ready", "open_game"):
                     return self._open_game(lobby)
                 if name == "continue_start":
-                    return self._continue_start_action(lobby)
+                    if not payload:  # Appel interne, sans formulaire de l'interface.
+                        return self._continue_start_action(lobby)
+                    if not payload.get("lobby_id") or not isinstance(payload.get("decision"), dict):
+                        return False, "décision et lobby requis"
+                    return self._continue_start_action(lobby, payload["decision"])
                 return self._simulate_join(lobby)
         with self.lock:
             phase = self.state.phase
@@ -3043,6 +3062,8 @@ class Engine:
                     return False, str(exc)
                 result = True, "revanche"
             elif name == "cancel":
+                if payload.get("lobby_id", self.state.start.lobby_id) != self.state.start.lobby_id:
+                    return False, "lobby de démarrage indisponible"
                 if phase in ("idle", "over"):
                     return False, "rien à annuler"
                 self._stop.set()
@@ -3224,6 +3245,7 @@ class Engine:
                     message = message.replace(secret, "[redacted]")
             address = self.state.config.get("host_address", "")
             message += f" : lancez PZ à la main avec {NO_STEAM_FLAG}, puis rejoignez {address}"
+            self._local_launch_error = message
             self.state.log(message, "warn")
             return False, message
 
@@ -3235,11 +3257,12 @@ class Engine:
             phase = self.state.phase
             if phase != "lobby":
                 return False, f"impossible d'ouvrir le jeu en phase {phase} : il s'ouvre au lobby"
-            if not self.real and self.state.start.lobby_id != admitted_lobby:
+            if self.state.start.lobby_id != admitted_lobby:
                 return False, "lobby de démarrage indisponible"
             lobby = self.state.start.lobby_id
             if self._local_launch_go is not None or self._local_dispatching is not None:
                 return self._already_launched()
+            self._local_launch_error = None
         try:
             self._prepare_local(lobby)
             self.submit_ready(HOST_SIDE, lobby)
@@ -3249,13 +3272,15 @@ class Engine:
         except ClientLaunchError as exc:
             return self._local_client_error(exc, lobby)
 
-    def _continue_start_action(self, admitted_lobby: str | None) -> tuple[bool, str]:
+    def _continue_start_action(
+        self, admitted_lobby: str | None, expected: dict | None = None
+    ) -> tuple[bool, str]:
         with self.lock:
-            if not self.real and self.state.start.lobby_id != admitted_lobby:
+            if self.state.start.lobby_id != admitted_lobby:
                 return False, "lobby de démarrage indisponible"
             lobby = self.state.start.lobby_id
         try:
-            self.continue_start(lobby)
+            self.continue_start(lobby, expected=expected)
             with self.lock:
                 self._require_start_lobby(HOST_SIDE, lobby)
                 referee = self._referee()
@@ -3358,6 +3383,7 @@ class Engine:
             # Réserve le travail concurrent ; le spawn natif ne consomme le lancement
             # qu'après création du processus. Un échec avant spawn permet un nouvel essai.
             self._local_dispatching = go
+            self._local_launch_error = None
             password = self.state.config["host_password"]
             address = self.state.config["host_address"]
         try:

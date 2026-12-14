@@ -45,9 +45,9 @@ LOCAL_NAMES = ("127.0.0.1", "localhost")
 SERVER_TOKEN = "PZduel/"
 JSON_TYPE = "application/json"
 # Tout champ qui nomme une chose s'ajoute ici : `test_api_security` balaie le service.
-IDENTIFIER_FIELDS = ("action", "preset", "mode", "side")
+IDENTIFIER_FIELDS = ("action", "preset", "mode", "side", "lobby_id")
 # Champs objets : un objet JSON, rien d'autre ; le moteur en contrôle chaque clé (P9F15).
-OBJECT_FIELDS = ("settings",)
+OBJECT_FIELDS = ("settings", "decision")
 IDENTIFIER_MAX = 64
 IDENTIFIER = re.compile(rf"[A-Za-z0-9_-]{{1,{IDENTIFIER_MAX}}}")
 # Une action tient en quelques centaines d'octets : ce plafond borne la lecture, rien de plus.

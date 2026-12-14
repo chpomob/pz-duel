@@ -822,7 +822,7 @@ def test_p3_arrival_continuations_renew_from_decision_and_keep_go(coordinator, s
         assert engine._readiness_deadline == readiness_deadline
         before = path.read_bytes()
         for _ in range(5):
-            assert engine.start_status("A", lobby)["launch_authorized"]
+            assert not engine.start_status("A", lobby)["launch_authorized"]
             assert engine.submit_ready("B", lobby)["launch_authorized"]
             with pytest.raises(ActionRefused):
                 engine.continue_start(lobby)
@@ -2114,12 +2114,20 @@ def test_p9_native_spawn_oserror_leaves_same_go_retryable(local_host, monkeypatc
     assert not engine._client_starting
     assert engine.state.start.explicit_ready == {"A": True, "B": True}
     go = engine.state.start.go
+    snapshot = engine.snapshot()
+    assert snapshot["local_launch"] == {"error": message, "retryable": True}
+    from test_phase3_p9f21 import run_lobby_ui
+
+    [page] = run_lobby_ui([snapshot], ["open-game"])
+    assert ">Retry launch</button>" in page["html"]
+    assert page["requests"][0]["body"] == {"action": "ready", "lobby_id": snapshot["start"]["lobby_id"]}
     if retry == "open_game":
         mono.now += 12
         assert engine.snapshot()["start"]["deadline_expired"]
         assert not engine.action("continue_start")[0]
     assert engine.action(retry)[0]
     assert engine._client is process and engine._local_launch_go == go
+    assert "local_launch" not in engine.snapshot()
     assert engine.state.start.go == go and len(calls) == 2
     assert not engine.action("ready")[0]
     assert len(calls) == 2
@@ -2307,7 +2315,7 @@ def test_p13_mock_ui_readiness_orders_and_duplicate_actions(coordinator, monkeyp
         [result] = run_lobby_ui([engine.snapshot()], [action])
         [request] = result["requests"]
         assert request["path"] == "/api/action"
-        return result["html"], engine.action(request["body"]["action"])
+        return result["html"], engine.action(request["body"]["action"], request["body"])
 
     initial = run_lobby_ui([engine.snapshot()])[0]["html"]
     assert "Start phase: readiness" in initial
@@ -2365,7 +2373,7 @@ def test_p13_mock_ui_timeout_partial_arrival_and_continuation(coordinator, monke
         [result] = run_lobby_ui([engine.snapshot()], [action])
         [request] = result["requests"]
         assert request["path"] == "/api/action"
-        return engine.action(request["body"]["action"])
+        return engine.action(request["body"]["action"], request["body"])
 
     mono.now += 120
     expired = engine.snapshot()
@@ -2437,8 +2445,11 @@ def test_p13_mock_ui_bypass_requires_approval_and_keeps_cause(coordinator, monke
     assert "Common go: waiting" in html
     assert 'data-action="continue-start"' in html and 'data-action="cancel"' in html
     [request] = result["requests"]
-    assert request["body"] == {"action": "continue_start"}
-    assert engine.action(request["body"]["action"])[0]
+    assert request["body"] == {
+        "action": "continue_start", "lobby_id": lobby,
+        "decision": {"cause": "legacy_bypass", "side": "A"},
+    }
+    assert engine.action(request["body"]["action"], request["body"])[0]
     approved = engine.snapshot()
     assert approved["start"]["go"] and not approved["start"]["explicit_ready"]["A"]
     [result] = run_lobby_ui([approved])
@@ -2509,8 +2520,8 @@ def test_p13_ui_cancel_pending_decision_invalidates_without_go(coordinator, monk
     assert 'data-action="continue-start"' in result["html"]
     assert 'data-action="cancel"' in result["html"]
     [request] = result["requests"]
-    assert request == {"path": "/api/action", "body": {"action": "cancel"}}
-    assert engine.action(request["body"]["action"])[0]
+    assert request == {"path": "/api/action", "body": {"action": "cancel", "lobby_id": lobby}}
+    assert engine.action(request["body"]["action"], request["body"])[0]
     for _ in range(3):
         state = engine.snapshot()["start"]
         assert state["phase"] == "terminated" and state["go"] is None

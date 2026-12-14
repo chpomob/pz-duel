@@ -417,8 +417,9 @@ function shell(inner) {
 
 function serverChips() {
   const chip = (label, status) => {
-    const cls = status === 'up' ? 'up' : status === 'starting' ? 'busy' : 'down';
-    const txt = status === 'up' ? 'prêt' : status === 'starting' ? 'démarrage…' : 'arrêté';
+    const cls = status === 'up' ? 'up' : ['starting', 'suspect', 'restarting'].includes(status) ? 'busy' : 'down';
+    const txt = ({up: 'ready', starting: 'starting…', suspect: 'unresponsive',
+      restarting: 'restarting…'})[status] || 'stopped';
     return `<span class="chip"><span class="dot ${cls}"></span>${label} · ${txt}</span>`;
   };
   return `<div class="srv">${chip('Serveur A', S.servers.A)}${chip('Serveur B', S.servers.B)}</div>`;
@@ -803,6 +804,11 @@ function startDecision() {
 
 function primaryAction() {
   const start = S.start || {};
+  if (S.local_launch?.error) {
+    const retry = S.local_launch.retryable;
+    return { label: retry ? 'Retry launch' : 'Launch failed', disabled: !retry,
+      why: S.local_launch.error, id: 'local-launch-error' };
+  }
   if (start.go) return { label: 'Starting the game', disabled: true, why: DUEL_STARTING, id: 'duel-starting' };
   if ((start.explicit_ready || {}).A) {
     const pending = start.pending_decision;
@@ -900,8 +906,11 @@ function renderLive() {
         <div class="actions">${phase === 'running' ? '<button class="danger" data-action="cancel">Arrêter le match</button>' : ''}</div>
       </section>`;
     if (phase === 'countdown') {
-      body = `<section class="card"><div class="countdown">${S.clock.countdown ?? 3}</div>
-        <p class="hint" style="text-align:center">le duel commence</p>${playedTable()}</section>`;
+      const missing = ['A', 'B'].filter(side => !S.players[side]);
+      const message = missing.length ? `Waiting for side ${missing.join(' and ')}` : 'The duel is starting';
+      body = `<section class="card">${missing.length ? '' : `<div class="countdown">${S.clock.countdown ?? 3}</div>`}
+        <p class="hint" style="text-align:center">${message}</p>${playedTable()}
+        <div class="actions"><button class="danger" data-action="cancel">Cancel start</button></div></section>`;
     }
     if (S.events.length) {
       body += `<section class="card"><h2>Fil du match</h2>
@@ -1191,10 +1200,17 @@ document.addEventListener('click', async (ev) => {
   }
   if (a === 'settings-defaults' && settingsReady()) { draft.settings = catalogDefaults(); return renderConfig(); }
   if (a === 'rematch') { view = 'auto'; return act('rematch'); }
-  if (a === 'cancel') { return act('cancel'); }
-  if (a === 'simulate') { return act('simulate_join'); }
-  if (a === 'open-game') { return act('ready'); }
-  if (a === 'continue-start' && startDecision()) { return act('continue_start'); }
+  const lobby = S.start?.lobby_id ? { lobby_id: S.start.lobby_id } : {};
+  if (a === 'cancel') { return act('cancel', lobby); }
+  if (a === 'simulate') { return act('simulate_join', lobby); }
+  if (a === 'open-game') { return act('ready', lobby); }
+  if (a === 'continue-start' && !btn.disabled && startDecision()) {
+    const decision = S.start.pending_decision ||
+      { cause: 'timeout_continuation', missing: missingStartReadiness(S.start) };
+    btn.disabled = true;
+    try { return await act('continue_start', { ...lobby, decision }); }
+    finally { btn.disabled = false; }
+  }
 });
 
 // The QR fold keeps the host's choice: `shell` rewrites the card at each change (P9F13).

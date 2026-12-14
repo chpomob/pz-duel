@@ -164,7 +164,8 @@ def test_p16_documented_controls_match_rendered_labels_and_action_routes(
     from service.state import StartView
     from test_phase3_p9f21 import run_lobby_ui
 
-    start = StartView(phase=phase, deadline_expired=expired, remaining_s=0 if expired else 1).to_dict()
+    start = StartView(phase=phase, lobby_id='test-lobby', deadline_expired=expired,
+                      remaining_s=0 if expired else 1).to_dict()
     if bypass_side:
         start['pending_decision'] = {'cause': 'legacy_bypass', 'side': bypass_side}
     if phase == 'arrival':
@@ -177,7 +178,11 @@ def test_p16_documented_controls_match_rendered_labels_and_action_routes(
         assert 'data-action="continue-start"' not in result['html']
     else:
         assert ('data-action="continue-start"' in result['html']) is (expired or bypass_side is not None)
-    assert result['requests'] == [{'path': '/api/action', 'body': {'action': action}}]
+    body = {'action': action, 'lobby_id': 'test-lobby'}
+    if action == 'continue_start':
+        body['decision'] = start['pending_decision'] or {
+            'cause': 'timeout_continuation', 'missing': ['A', 'B']}
+    assert result['requests'] == [{'path': '/api/action', 'body': body}]
     control = '`Cancel start`' if click == 'cancel' else f'`{label}`'
     if click == 'continue-start':
         control += ' / `Continue in degraded mode`'
