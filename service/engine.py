@@ -471,7 +471,7 @@ def _size_of(path: Path) -> int:
 
 
 def reset_worlds(zomboid_dir: Path, sides: Sequence[str]) -> dict[str, Any]:
-    """Efface les mondes de `sides`, leurs bases et leurs snapshots (P9F15, « monde neuf »).
+    """Met de côté les mondes, leurs bases et les snapshots avant une création.
 
     Sans les snapshots, `prepare_worlds` restaurerait l'ancien monde : il fait au contraire
     une passe de création, avec le `SandboxVars` déjà réécrit. Rend ce qui a été retiré,
@@ -486,16 +486,30 @@ def reset_worlds(zomboid_dir: Path, sides: Sequence[str]) -> dict[str, Any]:
             zomboid_dir / SNAPSHOTS_DIR / name,
         ]
     targets.append(zomboid_dir / SNAPSHOTS_DIR / CREATION_MARKER)
+    backup = zomboid_dir / f"duel-backup-{uuid.uuid4().hex}"
     removed = []
-    for target in targets:
-        existed = os.path.lexists(target)
-        size = _size_of(target) if existed else 0
-        if target.is_dir() and not target.is_symlink():
-            shutil.rmtree(target)
-        elif existed:
-            target.unlink()
-        removed.append({"path": str(target), "existed": existed, "bytes": size})
-    return {"removed": removed, "bytes": sum(item["bytes"] for item in removed)}
+    moved = []
+    try:
+        for target in targets:
+            existed = os.path.lexists(target)
+            size = _size_of(target) if existed else 0
+            if existed:
+                saved = backup / target.relative_to(zomboid_dir)
+                saved.parent.mkdir(parents=True, exist_ok=True)
+                target.rename(saved)
+                moved.append((saved, target))
+            removed.append({"path": str(target), "existed": existed, "bytes": size})
+    except OSError as exc:
+        # Aucune création engagée. Ne jamais écraser une cible recréée entre-temps.
+        for saved, target in reversed(moved):
+            try:
+                if not os.path.lexists(target):
+                    saved.rename(target)
+            except OSError:
+                LOGGER.exception("restauration manuelle requise depuis %s", saved)
+        raise SnapshotError(f"monde neuf interrompu ({exc}), vérifier {backup}") from exc
+    return {"removed": removed, "bytes": sum(item["bytes"] for item in removed),
+            "backup": str(backup) if moved else None}
 
 
 class ContractWindow:
@@ -697,6 +711,7 @@ class RealMatch:
         self._disabled_rules: list[str] = []
         self.players: dict[str, str | None] = dict.fromkeys(SIDES)
         # Nom de connexion lié à chaque camp, pour tout le match, relances comprises.
+        self._world_backup: Path | None = None
         self._identities: dict[str, str] = {}
         self._refused_players: set[tuple[str, str]] = set()
         self._lost_lines = 0
@@ -825,7 +840,10 @@ class RealMatch:
         except OSError as exc:
             raise SnapshotError(f"monde neuf impossible : {exc}") from exc
         gone = [item for item in reset["removed"] if item["existed"]]
-        lines = [f"monde neuf : {item['path']} effacé ({item['bytes']} octets)" for item in gone]
+        lines = [f"monde neuf : {item['path']} mis de côté ({item['bytes']} octets)" for item in gone]
+        if reset["backup"]:
+            self._world_backup = Path(reset["backup"])
+            lines.append(f"copie avant validation du contrat : {self._world_backup}")
         if not gone:
             lines = ["monde neuf : aucun monde ni snapshot à effacer"]
         LOGGER.info("; ".join(lines))
@@ -836,6 +854,15 @@ class RealMatch:
 
         self._on_state(change)
         return reset
+
+    def commit_worlds(self) -> None:
+        """Ne supprimer que la copie de cette tentative, une fois les deux serveurs validés."""
+        if self._world_backup is not None:
+            try:
+                shutil.rmtree(self._world_backup)
+            except OSError as exc:
+                LOGGER.warning("ancienne sauvegarde conservée dans %s : %s", self._world_backup, exc)
+            self._world_backup = None
 
     def _prepare_launch(self) -> bool:
         """Idempotent, mêmes secrets à chaque appel, et jamais avec un serveur en marche.
@@ -4400,6 +4427,9 @@ class Engine:
             with self.lock:
                 self.state.set_step("contract", "error", message)
             return message
+        if self._stop.is_set():
+            return None
+        match.commit_worlds()
         self._open_lobby(match)
         while not self._stop.wait(match.poll_s):
             if failure := match.pump(int(self._monotonic() * MS_PER_S)):

@@ -380,9 +380,10 @@ def test_new_world_erases_then_journals(full_sandbox):
         assert world_db(rig.zomboid, side).read_bytes().strip() == b"created"
     assert reset["bytes"] == sum(item["bytes"] for item in reset["removed"])
     logs = [line["msg"] for line in lobby.state()["logs"]]
-    assert any(msg.startswith("monde neuf : ") and "effacé" in msg for msg in logs)
+    assert any(msg.startswith("monde neuf : ") and "mis de côté" in msg for msg in logs)
 
     start = next(r for r in records if r["type"] == "match_start")["data"]
+    assert not Path(reset["backup"]).exists()
     assert start["settings"]["zombies_par_kill"] == 12
     assert start["settings"]["monde_neuf"] is True
     kill = next(rule for rule in start["preset"]["rules"] if rule["id"] == "kill_baseline")
@@ -420,3 +421,35 @@ def test_settled_table_passes_the_seal_at_countdown(full_sandbox):
     lobby.join_and_resolve()
     state = full_sandbox.wait("error", "countdown")
     assert state["phase"] == "countdown", state["error"]
+
+
+def test_failed_world_creation_keeps_previous_files(full_sandbox, monkeypatch):
+    rig = full_sandbox
+    make_world(rig.zomboid, "A", b"before")
+    engine = rig.build()
+
+    def fail_creation(*args, **kwargs):
+        raise engine_module.SnapshotError("creation failed")
+
+    monkeypatch.setattr(engine_module, "prepare_worlds", fail_creation)
+    assert engine.action("start", {"settings": {"monde_neuf": True}})[0]
+    assert "creation failed" in rig.wait("error")["error"]
+    backup, = rig.zomboid.glob("duel-backup-*")
+    assert world_db(backup, "A").read_bytes().endswith(b"before")
+    assert (world_dir(backup, "A") / "map" / "chunk.bin").read_bytes().endswith(b"before")
+
+
+def test_partial_world_move_is_rolled_back(zomboid_home, monkeypatch):
+    make_world(zomboid_home, "A", b"before")
+    original = Path.rename
+
+    def fail_database(path, destination):
+        if path == world_db(zomboid_home, "A"):
+            raise PermissionError("locked")
+        return original(path, destination)
+
+    monkeypatch.setattr(Path, "rename", fail_database)
+    with pytest.raises(engine_module.SnapshotError, match="locked"):
+        engine_module.reset_worlds(zomboid_home, SIDES)
+    assert world_db(zomboid_home, "A").read_bytes().endswith(b"before")
+    assert world_dir(zomboid_home, "A").exists()

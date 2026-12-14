@@ -2437,3 +2437,36 @@ def test_p20_only_socket_disconnects_are_tolerated(monkeypatch, kind, phase):
     assert len(service.aborted) == int(not fails)
     if not fails:
         assert service.aborted[0]["phase"] == phase
+
+
+def test_guest_interruption_keeps_previous_mod(tmp_path):
+    """exit quitte le try sans catch mais exécute finally, comme une interruption."""
+    shell = shutil.which("powershell.exe" if os.name == "nt" else "pwsh")
+    if not shell:
+        pytest.skip("PowerShell absent")
+    target = tmp_path / "Zomboid" / "mods" / MOD_ID
+    target.mkdir(parents=True)
+    (target / "original").write_bytes(b"old")
+    script = guest_launcher.POWERSHELL_DIRECT.replace("$stage = $null", """
+function Find-Client { 'fake.exe' }
+function Read-Join { 'example' }
+function Read-Context { 'dummy' }
+function Write-Mod([string[]]$Lines, [int]$Data, [string]$Root) {
+    [void][IO.Directory]::CreateDirectory($Root)
+}
+function Wait-Go { 'fake' }
+function Get-ClientIds { 1 }
+function Start-Client { }
+function Wait-Client { exit 42 }
+$stage = $null""")
+    # Use a file to stay within the Windows command line length limit.
+    path = tmp_path / "interrupted.ps1"
+    path.write_text(script, encoding="ascii")
+    done = subprocess.run(
+        [shell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+         "-File", str(path), "::PZDUEL-DATA"],
+        env={**os.environ, "USERPROFILE": str(tmp_path)}, timeout=30,
+    )
+    assert done.returncode == 42
+    stage, = (tmp_path / "Zomboid").glob(f".{MOD_ID}-*")
+    assert (stage / "previous" / "original").read_bytes() == b"old"

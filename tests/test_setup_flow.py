@@ -815,7 +815,7 @@ def test_ac26_can_launch_commands_the_disabled_attribute():
     assert "const canLaunch = (setup) => Boolean(setup && setup.ok);" in script
     (button,) = [line for line in script.splitlines() if 'data-action="start"' in line]
     assert "Launch duel" in button
-    assert "${canLaunch(setup) ? '' : 'disabled'}" in button
+    assert "${canLaunch(setup) && settingsReady() ? '' : 'disabled'}" in button
 
 
 def test_setup_screen_handles_each_action_of_the_service():
@@ -1572,7 +1572,7 @@ def _render_settings_panel(catalog: dict) -> str:
     program = (
         f"{esc}\n{panel}\n"
         f"const catalog = {json.dumps(catalog)};\n"
-        "const draft = { settings: catalogDefaults() };\n"
+        "const catalogLoading = false; const draft = { settings: catalogDefaults() };\n"
         "process.stdout.write(settingsPanel());\n"
     )
     node = shutil.which("node")
@@ -2050,3 +2050,49 @@ def test_p13_lobby_renders_only_the_service_rematch_note(play_mode, mode):
     [html] = render_lobbies([state])
     assert html.count("Service rematch guidance: &lt;new&gt; &amp; current.") == 1
     assert html.lower().count("rematch") == 1
+
+
+def test_latest_preset_wins_and_preserves_world_choice():
+    engine = Engine("mock")
+    catalogs = {key: engine.settings_catalog(key) for key in ("duel_rapide", "demo", "hardcore")}
+    program = r"""
+const assert = require('node:assert/strict');
+const pending = {}, fields = {}, handlers = {};
+const document = {
+  querySelector: id => fields[id] ??= {addEventListener() {}},
+  addEventListener: (key, fn) => handlers[key] = fn,
+  getElementById: () => null,
+};
+const localStorage = {getItem() {}, setItem() {}};
+const fetch = path => new Promise(resolve => pending[path] = value => resolve({json: () => value}));
+""" + ui_script().split("// ---------------------------------------------------------------- boot")[0] + r"""
+(async () => {
+  view = 'config';
+  catalog = catalogs.duel_rapide;
+  draft = newDraft();
+  setup = {ok: true};
+  renderConfig();
+  const select = value => fields['#f-preset'].onchange({target: {value}});
+  const first = select('hardcore'), second = select('demo');
+  assert(!settingsReady());
+  pending['/api/settings?preset=demo'](catalogs.demo);
+  await second;
+  assert(settingsReady());
+  draft.settings.monde_neuf = false;
+  pending['/api/settings?preset=hardcore'](catalogs.hardcore);
+  await first;
+  assert(settingsReady());
+  assert.equal(draft.settings.zombies_par_kill, 2);
+  assert.equal(draft.settings.monde_neuf, false);
+  const third = select('hardcore');
+  pending['/api/settings?preset=hardcore'](catalogs.hardcore);
+  await third;
+  assert.equal(draft.settings.monde_neuf, false);
+  const failed = select('demo');
+  pending['/api/settings?preset=demo']({});
+  await failed;
+  assert(!settingsReady());
+})();
+"""
+    subprocess.run(["node", "-"], input=f"const catalogs = {json.dumps(catalogs)};\n" + program,
+                   check=True, encoding="utf-8", timeout=30)

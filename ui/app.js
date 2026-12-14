@@ -5,6 +5,8 @@ const app = $('#app');
 
 let S = null;                 // dernier état du service
 let presets = [];             // presets chargés
+let catalogRequest = 0;
+let catalogLoading = false;
 let catalog = null;           // settings served by `/api/settings` (P9F15): the page knows none of them
 let view = 'auto';            // 'auto' | 'config'
 let draft = null;             // brouillon de configuration
@@ -243,6 +245,7 @@ function newDraft() {
   return {
     preset: (catalog && catalog.preset) || p.id,
     settings: catalogDefaults(),
+    settingsPreset: catalog && catalog.preset,
     pseudo: localStorage.getItem('pzduel.pseudo') || 'hôte',
     password: '',
     launcherCheck: false,       // P9F18: the launcher code is an option, off by default
@@ -259,12 +262,28 @@ function catalogDefaults() {
 }
 
 async function loadCatalog(presetId) {
+  const request = ++catalogRequest;
+  catalogLoading = true;
   try {
     const q = presetId ? `?preset=${encodeURIComponent(presetId)}` : '';
     const res = await api('/api/settings' + q);
-    if (res && Array.isArray(res.fields)) catalog = res;
+    if (request !== catalogRequest) return;
+    if (!res || !Array.isArray(res.fields) || (presetId && res.preset !== presetId)) {
+      throw new Error('Invalid settings catalogue');
+    }
+    catalog = res;
+    if (draft && draft.settingsPreset !== res.preset) {
+      const defaults = catalogDefaults();
+      for (const field of res.fields) {
+        if (field.preserve && field.key in draft.settings) defaults[field.key] = draft.settings[field.key];
+      }
+      draft.settings = defaults;
+      draft.settingsPreset = res.preset;
+    }
   } catch (e) {
-    /* no catalogue: the panel stays empty and the start carries no settings */
+    if (request === catalogRequest) catalog = null;
+  } finally {
+    if (request === catalogRequest) catalogLoading = false;
   }
 }
 
@@ -344,7 +363,8 @@ function summaryLine() {
 }
 
 function settingsPanel() {
-  if (!catalog) return '<p class="sub">Settings unavailable: the service did not serve them.</p>';
+  if (catalogLoading) return '<p class="sub">Loading settings…</p>';
+  if (!catalog) return '<button data-action="retry-settings">Retry loading settings</button>';
   const blocks = catalog.groups.map((g) => {
     const fields = catalog.fields.filter((f) => f.group === g.id);
     return `<h3 class="settings-head">${esc(g.label)}</h3>
@@ -356,6 +376,8 @@ function settingsPanel() {
 
 // Sans mesure, on ne sait rien : le bouton reste désactivé.
 const canLaunch = (setup) => Boolean(setup && setup.ok);
+const settingsReady = () => !catalogLoading && catalog && catalog.preset === draft.preset
+  && draft.settingsPreset === draft.preset;
 
 const presetOf = (id) => presets.find((p) => p.id === id) || presets[0] || { summary: [] };
 
@@ -523,7 +545,7 @@ function renderConfig() {
 
       <div class="actions">
         <button class="ghost" data-action="back">Annuler</button>
-        <button class="primary" data-action="start" ${canLaunch(setup) ? '' : 'disabled'}>Launch duel</button>
+        <button class="primary" data-action="start" ${canLaunch(setup) && settingsReady() ? '' : 'disabled'}>Launch duel</button>
       </div>
     </section>
   `);
@@ -531,9 +553,10 @@ function renderConfig() {
   $('#f-preset').onchange = async (e) => {
     draft.preset = e.target.value;
     // The rules defaults follow the preset: the service reads them in it.
-    await loadCatalog(draft.preset);
-    draft.settings = catalogDefaults();
+    const pending = loadCatalog(draft.preset);
     renderConfig();
+    await pending;
+    if (view === 'config') renderConfig();
   };
   $('#f-players').onchange = (e) => { draft.mode = e.target.value; };
   $('#f-launcher-check').onchange = (e) => { draft.launcherCheck = e.target.checked; };
@@ -1135,6 +1158,7 @@ document.addEventListener('click', async (ev) => {
   if (a === 'logs') { $('#logsbox').classList.toggle('collapsed'); return; }
   if (a === 'quit') { return quit(); }
   if (a === 'retry') { return refreshSetup(); }
+  if (a === 'retry-settings') { await loadCatalog(draft.preset); return render(); }
   if (a === 'install-mod') { return setupAction('/api/setup/install-mod', {}); }
   if (a === 'choose-folder') { return setupAction('/api/setup/pz-dir', { folder: folderDraft }); }
   // P9F14: a referee lobby names the side of each button.
@@ -1149,6 +1173,7 @@ document.addEventListener('click', async (ev) => {
   if (a === 'open-ports') { return answered(await api('/api/ports/open', {})); }
   if (a === 'set-address') { return answered(await api('/api/invite/address', { address: addressDraft })); }
   if (a === 'start') {
+    if (!canLaunch(setup) || !settingsReady()) return;
     localStorage.setItem('pzduel.pseudo', draft.pseudo);
     view = 'auto';
     const start = { preset: draft.preset };
@@ -1164,7 +1189,7 @@ document.addEventListener('click', async (ev) => {
     if (!out.ok) { view = 'config'; render(); }
     return out;
   }
-  if (a === 'settings-defaults') { draft.settings = catalogDefaults(); return renderConfig(); }
+  if (a === 'settings-defaults' && settingsReady()) { draft.settings = catalogDefaults(); return renderConfig(); }
   if (a === 'rematch') { view = 'auto'; return act('rematch'); }
   if (a === 'cancel') { return act('cancel'); }
   if (a === 'simulate') { return act('simulate_join'); }

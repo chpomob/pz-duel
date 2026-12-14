@@ -643,6 +643,12 @@ try {
     $mods = [IO.Path]::Combine($zomboid, 'mods')
     $target = [IO.Path]::Combine($mods, $ModId)
     $backup = [IO.Path]::Combine($zomboid, $ModId + '.previous')
+    if (Test-Path -LiteralPath $zomboid) {
+        foreach ($folder in [IO.Directory]::GetDirectories($zomboid, ('.' + $ModId + '-*'))) {
+            $saved = [IO.Path]::Combine($folder, 'previous')
+            if ([IO.Directory]::Exists($saved)) { Write-Host "Previous mod saved in: $saved" }
+        }
+    }
     $stage = [IO.Path]::Combine($zomboid, '.' + $ModId + '-' + [Guid]::NewGuid().ToString('N'))
     $staged = [IO.Path]::Combine($stage, 'new')
     $previous = [IO.Path]::Combine($stage, 'previous')
@@ -654,7 +660,11 @@ try {
     # service wait, so finally can safely remove the disposable staged files.
     $attempt = Wait-Go $context
     $replacing = Test-Path -LiteralPath $target
-    if ($replacing) { Move-Item -LiteralPath $target -Destination $previous }
+    if ($replacing) {
+        # Ctrl+C can bypass catch. Protect the original before the first move.
+        $keepStage = $true
+        Move-Item -LiteralPath $target -Destination $previous
+    }
     $waited = $false
     try {
         Move-Item -LiteralPath $staged -Destination $target
@@ -669,6 +679,7 @@ try {
         try {
             if (Test-Path -LiteralPath $target) { Move-Item -LiteralPath $target -Destination $rejected }
             if ($replacing) { Move-Item -LiteralPath $previous -Destination $target }
+            $keepStage = $false
         } catch {
             $keepStage = $true
             throw "$cause The previous mod could not be put back; it is kept in: $previous"
@@ -684,6 +695,7 @@ try {
     if ($replacing) {
         try {
             Save-Previous $previous $target $backup
+            $keepStage = $false
         } catch {
             $keepStage = $true
             Write-Host "Your previous $ModId mod is kept in: $previous"

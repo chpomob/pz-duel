@@ -439,7 +439,11 @@ def defaults(preset: Mapping[str, Any] | None = None) -> dict[str, Any]:
 def catalog(preset: Mapping[str, Any] | None = None) -> list[dict[str, Any]]:
     """Le catalogue servi à la page, dans l'ordre d'affichage, défauts de `preset` compris."""
     values = defaults(preset)
-    return [{**copy.deepcopy(field), "defaut": values[field["key"]]} for field in FIELDS]
+    fields = [{**copy.deepcopy(field), "defaut": values[field["key"]]} for field in FIELDS]
+    for field in fields:
+        if field["key"] == "monde_neuf":
+            field["preserve"] = True
+    return fields
 
 
 def _number(key: str, value: Any, integer: bool) -> int | float:
