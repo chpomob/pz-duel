@@ -1819,25 +1819,37 @@ def test_p7_failed_referee_listener_only_refuses_its_own_launcher(
 
 
 @pytest.fixture
-def blocked_share_socket():
-    """Un port lié sans écoute reste indisponible pour le serveur et les connexions sortantes."""
-    with socket.socket() as holder:
-        claim_address(holder)
-        yield holder
+def referee_share_ports(engine_rig):
+    """Réserver les deux ports de partage pendant le choix des ports RCON.
+
+    Sous Windows, le premier port dynamique alloué après B peut être B + 1,
+    qui est déjà destiné au partage de A. Les deux réservations restent sans écoute.
+    """
+    runtime = engine_rig.runtime
+    with socket.socket() as port_b, socket.socket() as port_a:
+        for offset, holder in ((0, port_b), (engine_module.SIDE_A_SHARE_OFFSET, port_a)):
+            claim_address(holder)
+            holder.bind(("", runtime["share_port"] + offset))
+        runtime["ports"] = free_ports(runtime)
+        yield {"A": port_a, "B": port_b}
 
 
 @pytest.mark.parametrize("iteration", range(24))
 def test_p21_referee_lobby_publishes_actual_listener_availability(
-    engine_rig, monkeypatch, api_port, blocked_share_socket, iteration
+    engine_rig, monkeypatch, api_port, referee_share_ports, iteration
 ):
     """24 vrais démarrages, deux modes de code et chaque panne de côté, sans attendre le partage."""
     detect(monkeypatch, LAN_ADDRESS)
     blocked_side = (None, "A", "B")[iteration % 3]
     check = bool(iteration % 2)
     engine = engine_rig.build()
-    if blocked_side:
-        # Simuler seulement OSError laissait le port libre pour l’API ou la sonde TCP.
-        blocked_share_socket.bind(("", engine._share_port(blocked_side)))
+    for side, holder in referee_share_ports.items():
+        assert holder.getsockname()[1] == engine._share_port(side)
+        assert all(ports["rcon"] != engine._share_port(side)
+                   for ports in engine_rig.runtime["ports"].values())
+        # Seul le camp en panne reste réservé pendant les requêtes et la sonde TCP.
+        if side != blocked_side:
+            holder.close()
     first = start_lobby(engine_rig, mode="referee", launcher_check=check)
     local_port = api_port(engine)
     current = json.loads(request(local_port, "GET", "/api/state")[2])
