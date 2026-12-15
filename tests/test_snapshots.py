@@ -369,6 +369,7 @@ class Rig:
         }
         self.events: list[object] = []
         self.servers: dict[str, ServerProcess] = {}
+        (zomboid / MOD_STORAGE_DIR).mkdir(parents=True, exist_ok=True)
         self.channels = {side: CommandChannel(side, zomboid / MOD_STORAGE_DIR) for side in SIDES}
 
     def pair(self, scenarios: dict | None = None, create_world: str = "") -> ServerPair:
@@ -870,9 +871,9 @@ def test_first_run_creation_pass(engine_rig):
     engine = rig.build()
     # La bêta précédente peut avoir laissé des commandes dans le dossier partagé.
     legacy = rig.zomboid / "Lua" / "duel_A_in.txt"
-    legacy.parent.mkdir(exist_ok=True)
     legacy.write_bytes(b"old command\n")
     lua = rig.zomboid / MOD_STORAGE_DIR
+    lua.mkdir(parents=True, exist_ok=True)
     for side in SIDES:
         for name in ("in", "out", "ack"):
             (lua / f"duel_{side}_{name}.txt").write_bytes(b"left by an earlier run\n")

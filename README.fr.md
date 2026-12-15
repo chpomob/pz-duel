@@ -45,7 +45,7 @@ indépendante de cette idée, sans lien avec lui ; l'idée, elle, est la sienne.
 
 ## Pour les streamers
 
-[Guide de démarrage en une page](docs/demarrage.fr.md) · [Bêta Windows v0.1.0-beta.2](https://github.com/chpomob/pz-duel/releases/tag/v0.1.0-beta.2)
+[Guide de démarrage en une page](docs/demarrage.fr.md) · [Bêta Windows v0.1.0-beta.3](https://github.com/chpomob/pz-duel/releases/tag/v0.1.0-beta.3)
 
 Préparez le duel hors antenne. Activez **Streamer mode** et vérifiez le voyant vert avant de
 capturer cette page. La vue remplace les pseudos par A et B et masque les accès, QR codes, chemins,
@@ -72,8 +72,8 @@ bruts sont exclus. Le bouton n’envoie rien. Relisez le fichier avant de le par
 Aucun terminal n'est nécessaire. Les deux joueurs ont besoin de Project Zomboid **42.23.0 ou plus récent**
 sur Steam, sous Windows. Utilisez la même version du jeu sur les deux postes.
 
-**Pour passer de la bêta 1 à la bêta 2**, fermez le jeu et l’ancien PZ Duel. Ouvrez la bêta 2, cliquez sur
-**Install mod** dans **Setup**, puis envoyez une nouvelle invitation. La bêta 2 utilise
+**Pour passer de la bêta 1 à la bêta 3**, fermez le jeu et l’ancien PZ Duel. Ouvrez la bêta 3, cliquez sur
+**Install mod** dans **Setup**, puis envoyez une nouvelle invitation. La bêta 3 utilise
 le stockage par mod de PZ 42.23. Les anciens fichiers de transport peuvent rester dans `Zomboid/Lua`.
 
 L'hôte fait tourner les deux serveurs et a besoin d'environ 6 Go de RAM disponible. Rien d'autre à

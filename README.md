@@ -44,7 +44,7 @@ implementation of that idea, not affiliated with him; the idea itself is his.
 
 ## Streaming a duel
 
-[One-page quick start](docs/quickstart.md) · [Windows beta v0.1.0-beta.2](https://github.com/chpomob/pz-duel/releases/tag/v0.1.0-beta.2)
+[One-page quick start](docs/quickstart.md) · [Windows beta v0.1.0-beta.3](https://github.com/chpomob/pz-duel/releases/tag/v0.1.0-beta.3)
 
 Prepare the duel off air. Enable **Streamer mode** and check the green indicator before capturing
 the page. Players appear as A and B. Access details, QR codes, paths, logs and detailed errors
@@ -70,8 +70,8 @@ Review the report before sharing.
 You never need a terminal. Both players need Project Zomboid **42.23.0 or newer** from Steam, on Windows.
 Use the same game version on both computers.
 
-**Upgrading from beta 1?** Close the game and the previous PZ Duel. Open beta 2, click
-**Install mod** under **Setup**, then send a new invitation. Beta 2 uses PZ 42.23’s per-mod
+**Upgrading from beta 1?** Close the game and the previous PZ Duel. Open beta 3, click
+**Install mod** under **Setup**, then send a new invitation. Beta 3 uses PZ 42.23’s per-mod
 storage. You can leave the old transport files in `Zomboid/Lua`.
 
 The host runs both servers and needs about 6 GB of free RAM. Nothing else to install: PZ Duel starts the two servers with the JRE the game

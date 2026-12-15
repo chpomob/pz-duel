@@ -14,7 +14,7 @@ from pathlib import Path
 import pytest
 
 RUNTIME_PATH = Path(__file__).resolve().parent.parent / "service" / "runtime.json"
-ZOMBOID_SUBDIRS = ("mod_storage/duelcore", "Server", "mods", "db", "Saves/Multiplayer")
+ZOMBOID_SUBDIRS = ("Lua", "Server", "mods", "db", "Saves/Multiplayer")
 
 
 @lru_cache(maxsize=32)
