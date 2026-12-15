@@ -10,7 +10,7 @@ import pytest
 
 from doubles.mini_lua import Lua, Table, tokenize
 
-MOD = Path(__file__).resolve().parent.parent / "mods/duelcore/42.21/media/lua/server/DuelCore.lua"
+MOD = Path(__file__).resolve().parent.parent / "mods/duelcore/42.23/media/lua/server/DuelCore.lua"
 LIBRARIES = ("table", "math", "string", "os")
 BASE_FUNCTIONS = {
     "assert", "collectgarbage", "dofile", "error", "getfenv", "getmetatable", "ipairs", "load",

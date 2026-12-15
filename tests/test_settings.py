@@ -36,7 +36,7 @@ from test_snapshots import (  # noqa: F401
 from service import engine as engine_module
 from service import settings as world_settings
 from service.api import make_server
-from service.engine import Engine
+from service.engine import MOD_STORAGE_DIR, Engine
 from service.servers import read_sandbox, write_sandbox
 
 PRESET = "duel_rapide"
@@ -332,7 +332,7 @@ class SettledLobby(Lobby):
             "atoms": list(catalog["atoms"]),
             "effects": list(catalog["effects"]),
         }
-        self.mods = {side: FakeMod(rig.zomboid / "Lua", side) for side in SIDES}
+        self.mods = {side: FakeMod(rig.zomboid / MOD_STORAGE_DIR, side) for side in SIDES}
         for side, mod in self.mods.items():
             (rig.caps_dir / side).write_bytes(mod.line("caps", data))
             stale = mod.line("caps", {**data, "mod": f"creation pass {side}"})

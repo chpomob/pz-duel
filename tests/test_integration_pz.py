@@ -203,7 +203,7 @@ def boot(match: RealMatch) -> None:
 
 
 def lua_dir(match: RealMatch) -> Path:
-    return match.zomboid_dir / "Lua"
+    return match.zomboid_dir / "mod_storage" / "duelcore"
 
 
 def test_version_floor_is_read_from_the_shipped_mod():

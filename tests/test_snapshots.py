@@ -31,7 +31,7 @@ from test_preflight import (  # noqa: F401
     zomboid_home,
 )
 from service import snapshots
-from service.engine import Engine, RealMatch
+from service.engine import MOD_STORAGE_DIR, Engine, RealMatch
 from service.journal import JOURNAL_NAME, read_journal
 from service.platforms import WINDOWS, current
 from service.preflight import MOD_SRC, install_mod
@@ -57,7 +57,7 @@ MANAGED = {"PauseEmpty": "false", "Mods": "duelcore"}
 RECORDING_SCRIPT = """seen="{launches}/$2"
 mkdir -p "$seen"
 cp "{zomboid}/Server/$2.ini" "$seen/"
-cp -r "{zomboid}/Lua" "$seen/Lua"
+cp -r "{zomboid}/mod_storage" "$seen/mod_storage"
 {create_world}
 exec {inner} "$@"
 """
@@ -66,7 +66,7 @@ exec {inner} "$@"
 RECORDING_BATCH = r"""set "seen={launches}\%2"
 mkdir "%seen%" 2>nul
 copy /y "{zomboid}\Server\%2.ini" "%seen%\" >nul
-if not exist "%seen%\Lua" xcopy "{zomboid}\Lua" "%seen%\Lua" /e /i /q /y >nul
+if not exist "%seen%\mod_storage" xcopy "{zomboid}\mod_storage" "%seen%\mod_storage" /e /i /q /y >nul
 {create_world}
 call "{inner}" %*
 """
@@ -90,9 +90,9 @@ seen="{launches}/$2/$(ls "{launches}/$2" | wc -l)"
 mkdir "$seen"
 cp "{zomboid}/Server/$2.ini" "$seen/"
 cp "{zomboid}/Server/$2_SandboxVars.lua" "$seen/" 2>/dev/null
-cp -r "{zomboid}/Lua" "$seen/Lua"
+cp -r "{zomboid}/mod_storage" "$seen/mod_storage"
 ls "{zomboid}/duel-snapshots" > "$seen/snapshots" 2>/dev/null
-out="{zomboid}/Lua/duel_${{side}}_out.txt"
+out="{zomboid}/mod_storage/duelcore/duel_${{side}}_out.txt"
 if [ -d "{zomboid}/Saves/Multiplayer/$2" ]; then
   {on_match_launch}
   cat "{caps}/$side" >> "$out" 2>/dev/null
@@ -110,7 +110,7 @@ exec {inner} "$@"
 # instant : sans reprise, les `caps` se perdraient en silence. `sh` n'a pas cette exclusion.
 ENGINE_BATCH = r"""set "name=%2"
 set "side=%name:duel=%"
-set "out={zomboid}\Lua\duel_%side%_out.txt"
+set "out={zomboid}\mod_storage\duelcore\duel_%side%_out.txt"
 mkdir "{launches}\%2" 2>nul
 set count=0
 for /f %%i in ('dir /b "{launches}\%2"') do set /a count+=1
@@ -118,7 +118,7 @@ set "seen={launches}\%2\%count%"
 mkdir "%seen%"
 copy /y "{zomboid}\Server\%2.ini" "%seen%\" >nul
 copy /y "{zomboid}\Server\%2_SandboxVars.lua" "%seen%\" >nul 2>nul
-xcopy "{zomboid}\Lua" "%seen%\Lua" /e /i /q /y >nul
+xcopy "{zomboid}\mod_storage" "%seen%\mod_storage" /e /i /q /y >nul
 dir /b /a:d "{zomboid}\duel-snapshots" > "%seen%\snapshots" 2>nul
 if not exist "{zomboid}\Saves\Multiplayer\%2" goto creation_pass
 {on_match_launch}
@@ -216,7 +216,7 @@ class EngineRig:
         )
         table = self.engine.preset("demo")
         for side in SIDES:
-            mod = FakeMod(self.zomboid / "Lua", side)
+            mod = FakeMod(self.zomboid / MOD_STORAGE_DIR, side)
             data = {
                 "build": BUILD,
                 "mod": "0.1.0",
@@ -369,7 +369,7 @@ class Rig:
         }
         self.events: list[object] = []
         self.servers: dict[str, ServerProcess] = {}
-        self.channels = {side: CommandChannel(side, zomboid / "Lua") for side in SIDES}
+        self.channels = {side: CommandChannel(side, zomboid / MOD_STORAGE_DIR) for side in SIDES}
 
     def pair(self, scenarios: dict | None = None, create_world: str = "") -> ServerPair:
         scenarios = scenarios or {}
@@ -813,10 +813,10 @@ def test_creation_pass_order_on_prepare_worlds(rig):
         ini = read_ini(seen / f"duel{side}.ini")
         assert ini["Mods"] == "duelcore"
         assert ini["DefaultPort"] == str(rig.runtime["ports"][side]["game"])
-        session = json.loads((seen / "Lua" / f"duel_{side}_session.txt").read_bytes())
+        session = json.loads((seen / MOD_STORAGE_DIR / f"duel_{side}_session.txt").read_bytes())
         assert (session["side"], session["boot"], session["cmd_floor"]) == (side, 1, 0)
         for name in ("in", "out", "ack"):
-            assert (seen / "Lua" / f"duel_{side}_{name}.txt").read_bytes() == b""
+            assert (seen / MOD_STORAGE_DIR / f"duel_{side}_{name}.txt").read_bytes() == b""
 
     # Une fois la passe faite, le lancement suivant restaure, sans nouvelle passe.
     rig.events.clear()
@@ -868,7 +868,11 @@ def test_seed_pass_still_incomplete_is_refused(rig):
 def test_first_run_creation_pass(engine_rig):
     rig = engine_rig
     engine = rig.build()
-    lua = rig.zomboid / "Lua"
+    # La bêta précédente peut avoir laissé des commandes dans le dossier partagé.
+    legacy = rig.zomboid / "Lua" / "duel_A_in.txt"
+    legacy.parent.mkdir(exist_ok=True)
+    legacy.write_bytes(b"old command\n")
+    lua = rig.zomboid / MOD_STORAGE_DIR
     for side in SIDES:
         for name in ("in", "out", "ack"):
             (lua / f"duel_{side}_{name}.txt").write_bytes(b"left by an earlier run\n")
@@ -877,6 +881,7 @@ def test_first_run_creation_pass(engine_rig):
     state = rig.wait("lobby", "error")
 
     assert state["phase"] == "lobby", state["error"]
+    assert legacy.read_bytes() == b"old command\n"
     [config] = {id(cfg): cfg for cfg in rig.configs}.values()
     for side in SIDES:
         assert (rig.zomboid / "duel-snapshots" / f"duel{side}").is_dir()
@@ -896,11 +901,11 @@ def test_first_run_creation_pass(engine_rig):
             assert ini["RCONPassword"] == config["rcon_password"]
             passwords = {"A": state["config"]["host_password"], "B": PLAYER_PASSWORD}
             assert ini["Password"] == passwords[side]
-            session = json.loads((seen / "Lua" / f"duel_{side}_session.txt").read_bytes())
+            session = json.loads((seen / MOD_STORAGE_DIR / f"duel_{side}_session.txt").read_bytes())
             assert session["match"] == state["match_id"]
             assert (session["side"], session["boot"], session["cmd_floor"]) == (side, 1, 0)
             for name in ("in", "out", "ack"):
-                assert (seen / "Lua" / f"duel_{side}_{name}.txt").read_bytes() == b""
+                assert (seen / MOD_STORAGE_DIR / f"duel_{side}_{name}.txt").read_bytes() == b""
         # Chaque passe réécrit le `.ini` : le lancement suivant le corrige.
         day_length = engine.state.config["day_length"]
         for seen in launches[1:]:

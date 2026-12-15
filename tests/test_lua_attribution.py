@@ -16,7 +16,7 @@ from doubles.mini_lua import Lua, Table
 from service.protocol import dump_line, parse_event
 from service.rules import load_effects
 
-MOD = Path(__file__).resolve().parent.parent / "mods/duelcore/42.21/media/lua/server/DuelCore.lua"
+MOD = Path(__file__).resolve().parent.parent / "mods/duelcore/42.23/media/lua/server/DuelCore.lua"
 SIDE = "A"
 SESSION = {"v": 1, "match": "m1", "side": SIDE, "boot": 1, "cmd_floor": 0}
 START_MS = 1_000_000
@@ -132,6 +132,34 @@ class Stub:
         self.__dict__.update(methods)
 
 
+class ModStorage:
+    """Les quatre fichiers privés du mod sur le serveur A de PZ 42.23."""
+
+    def __init__(self, server: Any) -> None:
+        self.server = server
+
+    def reader(self, name: str) -> Reader | None:
+        if name == f"duel_{SIDE}_in.txt":
+            return Reader(self.server.commands)
+        return Reader(dump_line(SESSION)) if name == f"duel_{SIDE}_session.txt" else None
+
+    def writer(self, name: str) -> Writer:
+        assert name == f"duel_{SIDE}_ack.txt"
+        return Writer(self.server.acks)
+
+    def appender(self, name: str) -> Writer:
+        assert name == f"duel_{SIDE}_out.txt"
+        return Writer(self.server.out)
+
+
+def server_api(server: Any) -> dict[str, Any]:
+    storage = ModStorage(server)
+    return {
+        "getCore": lambda: Stub(getVersion=lambda: "42.23.0 bda9fe80f6"),
+        "getModStorage": lambda: storage,
+    }
+
+
 class Game:
     """Le serveur A, réduit à ce que le mod lui demande."""
 
@@ -140,6 +168,7 @@ class Game:
         self.hooks = Hooks()
         self.hooks.missing = missing_events
         self.out: list[str] = []
+        self.acks: list[str] = []
         self.commands = b""
         self.online: list[Player] = []
         self.player = self.connect("hote")
@@ -150,9 +179,7 @@ class Game:
         Lua(
             {
                 "Events": self.hooks,
-                "getCore": lambda: Stub(getGameAndBuildVersion=lambda: "42.21.0"),
-                "getFileReader": self._reader,
-                "getFileWriter": self._writer,
+                **server_api(self),
                 "getGameTime": lambda: Stub(getWorldAgeHours=lambda: 0.0),
                 "getOnlinePlayers": lambda: Online(self.online),
                 "getServerName": lambda: "duelA",
@@ -169,14 +196,6 @@ class Game:
         player = Player(name)
         self.online.append(player)
         return player
-
-    def _reader(self, name: str, _create: bool) -> Reader | None:
-        if name == f"duel_{SIDE}_in.txt":
-            return Reader(self.commands)
-        return Reader(dump_line(SESSION)) if name == f"duel_{SIDE}_session.txt" else None
-
-    def _writer(self, name: str, _create: bool, _append: bool) -> Writer:
-        return Writer(self.out if name == f"duel_{SIDE}_out.txt" else [])
 
     def tick(self) -> None:
         self.hooks.get("OnTick").fire()
@@ -221,6 +240,11 @@ def test_mod_constants_keep_the_window_under_the_purge():
     assert f"local ATTACKER_PURGE_MS = {PURGE_MS}\n" in source
     assert f"local FLUSH_MS = {FLUSH_MS}\n" in source
     assert f"local WOUND_QUIET_MS = {WOUND_QUIET_MS}\n" in source
+
+
+def test_caps_match_server_version_without_the_commit_hash(game):
+    [caps] = game.lines("caps")
+    assert caps["data"]["build"] == "42.23.0"
 
 
 def test_recent_hit_names_the_author(game):

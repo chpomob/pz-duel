@@ -1495,7 +1495,8 @@ def test_cancel_during_match_stops_servers(engine_rig):
 
 def launch_session(rig, side: str) -> dict:
     """Session que le dernier lancement du serveur `side` a trouvée sur le disque."""
-    return dict(parse_session((rig.seen(side)[-1] / "Lua" / f"duel_{side}_session.txt").read_bytes()))
+    storage = rig.seen(side)[-1] / engine_module.MOD_STORAGE_DIR
+    return dict(parse_session((storage / f"duel_{side}_session.txt").read_bytes()))
 
 
 def sent(duel: Duel, side: str) -> list[dict]:
@@ -1593,7 +1594,7 @@ def test_restart_in_match(engine_rig, presets, ending):
     assert len(rig.seen("A")) == launches + 1
     assert launch_session(rig, "A")["boot"] == 2
     assert launch_session(rig, "B")["boot"] == 1
-    assert (rig.seen("A")[-1] / "Lua" / "duel_A_in.txt").read_bytes() == b""
+    assert (rig.seen("A")[-1] / engine_module.MOD_STORAGE_DIR / "duel_A_in.txt").read_bytes() == b""
     assert world.read_bytes() == played
     assert state["score"] == {"A": 1, "B": 0}
     assert match._core is core
@@ -3002,9 +3003,7 @@ class PausedServer:
         lua_mod.Lua(
             {
                 "Events": self.hooks,
-                "getCore": lambda: lua_mod.Stub(getGameAndBuildVersion=lambda: "42.21.0"),
-                "getFileReader": self._reader,
-                "getFileWriter": self._writer,
+                **lua_mod.server_api(self),
                 "getGameTime": lambda: self.time,
                 "getOnlinePlayers": lambda: lua_mod.Online(self.online),
                 "getServerName": lambda: "duelA",
@@ -3017,17 +3016,6 @@ class PausedServer:
                 ),
             }
         ).run(lua_mod.MOD.read_text(encoding="utf-8"))
-
-    def _reader(self, name: str, _create: bool) -> lua_mod.Reader | None:
-        if name == "duel_A_in.txt":
-            return lua_mod.Reader(self.commands)
-        if name == "duel_A_session.txt":
-            return lua_mod.Reader(dump_line(lua_mod.SESSION))
-        return None
-
-    def _writer(self, name: str, _create: bool, _append: bool) -> lua_mod.Writer:
-        sinks = {"duel_A_out.txt": self.out, "duel_A_ack.txt": self.acks}
-        return lua_mod.Writer(sinks.get(name, []))
 
     def fire(self, event: str) -> None:
         self.hooks.get(event).fire()

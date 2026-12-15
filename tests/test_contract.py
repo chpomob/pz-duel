@@ -15,7 +15,7 @@ from doubles.fake_server import kill_tree
 from test_preflight import zomboid_home  # noqa: F401
 from test_servers import stopped_for_good
 from test_snapshots import PLAYER_PASSWORD, WAIT_S, engine_rig  # noqa: F401
-from service.engine import ContractWindow
+from service.engine import MOD_STORAGE_DIR, ContractWindow
 from service.rules import load_effects, load_table
 from service.servers import verify_contract, write_ini, write_sandbox
 
@@ -227,7 +227,7 @@ class Lobby:
             "atoms": list(catalog["atoms"]),
             "effects": list(catalog["effects"]),
         }
-        self.mods = {side: FakeMod(rig.zomboid / "Lua", side) for side in SIDES}
+        self.mods = {side: FakeMod(rig.zomboid / MOD_STORAGE_DIR, side) for side in SIDES}
         for side, mod in self.mods.items():
             (rig.caps_dir / side).write_bytes(mod.line("caps", data))
         chosen = {"preset": preset} if preset else {}

@@ -154,7 +154,7 @@ PLAYER_REFUSED = "player_refused"
 EVENT_REFUSED = "event_refused"
 # Faits du serveur, sans auteur : ils arrivent avant toute connexion.
 SERVER_KINDS = (BEAT, CAPS, CMD_RESULT, HOOK_SEEN)
-LUA_DIR = "Lua"
+MOD_STORAGE_DIR = Path("mod_storage") / MOD_ID
 SERVER_DIR = "Server"
 FIRST_BOOT = 1
 FIRST_CMD_FLOOR = 0
@@ -769,7 +769,7 @@ class RealMatch:
         }
         self.pair = ServerPair(servers, runtime, self._publish_status)
         self._store = SnapshotStore(zomboid_dir, ports=runtime["ports"], policy=runtime)
-        lua_dir = zomboid_dir / LUA_DIR
+        lua_dir = zomboid_dir / MOD_STORAGE_DIR
         self._lua_dir = lua_dir
         self._channels = {
             side: CommandChannel(side, lua_dir, clock=monotonic, policy=runtime) for side in SIDES

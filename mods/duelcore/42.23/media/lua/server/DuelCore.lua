@@ -1,6 +1,6 @@
 -- DuelCore : capte les faits de jeu, publie ses capacités, applique les commandes.
 --
--- Le mod ne décide rien. Il échange avec le service par fichiers dans ~/Zomboid/Lua
+-- Le mod ne décide rien. Il échange avec le service par fichiers dans ~/Zomboid/mod_storage/duelcore
 -- (contrat v1) ; les quantités et le contenu arrivent par les commandes. Les délais
 -- ci-dessous sont ceux du contrat, pas des réglages : le mod ne lit pas runtime.json.
 --
@@ -315,7 +315,7 @@ end
 
 local function flushOut()
     if #outLines == 0 then return end
-    local writer = getFileWriter(OUT_FILE, true, true)
+    local writer = getModStorage():appender(OUT_FILE)
     if not writer then return end
     writer:write(table.concat(outLines))
     writer:close()
@@ -338,7 +338,7 @@ local function emit(kind, data, author)
 end
 
 local function writeAck()
-    local writer = getFileWriter(ACK_FILE, true, false)
+    local writer = getModStorage():writer(ACK_FILE)
     if not writer then return false end
     writer:write("{\"v\":" .. PROTOCOL .. ",\"boot\":" .. encodeNumber(session.boot)
         .. ",\"seq\":" .. encodeNumber(lastCmdSeq) .. "}\n")
@@ -987,7 +987,9 @@ local function emitCaps()
     addAtom("explosion", hooks.OnThrowableExplode)
 
     emit("caps", {
-        build = getCore():getGameAndBuildVersion(),
+        -- En 42.23 getVersion() ajoute le hash après une espace. Comme le log serveur,
+        -- garder le premier champ complet, y compris un éventuel suffixe de version.
+        build = string.match(getCore():getVersion(), "^([^%s]+)"),
         mod = MOD_VERSION,
         protocol = PROTOCOL,
         hooks = hooks,
@@ -1004,7 +1006,7 @@ end
 -- suivant. Lire un caractère à la fois rend ce `\n` observable.
 local function readCommandLines()
     local lines = {}
-    local reader = getFileReader(IN_FILE, false)
+    local reader = getModStorage():reader(IN_FILE)
     if not reader then return lines end
     local ok, err = pcall(function()
         local chars = {}
@@ -1124,7 +1126,7 @@ end
 -- Boucle --------------------------------------------------------------------------
 
 local function readSessionText()
-    local reader = getFileReader(SESSION_FILE, false)
+    local reader = getModStorage():reader(SESSION_FILE)
     if not reader then return nil end
     local chars = {}
     local ok, err = pcall(function()

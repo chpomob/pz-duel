@@ -547,7 +547,7 @@ def test_shipped_runtime_has_upnp_section(runtime):
 
 MOD_LUA = (
     Path(rules.__file__).resolve().parent.parent
-    / "mods/duelcore/42.21/media/lua/server/DuelCore.lua"
+    / "mods/duelcore/42.23/media/lua/server/DuelCore.lua"
 )
 
 

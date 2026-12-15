@@ -228,7 +228,7 @@ def test_mod_source_calls_the_game_with_the_outfit_and_the_sex():
     """Lecture du source : un seul appel, `outfit` en cinquième, `sex` en sixième (P9F25 :
     c'était `nil`, et le sexe n'était jamais dit au jeu)."""
     lua = Path(rules.__file__).resolve().parent.parent
-    lua = lua / "mods" / "duelcore" / "42.21" / "media" / "lua" / "server" / "DuelCore.lua"
+    lua = lua / "mods" / "duelcore" / "42.23" / "media" / "lua" / "server" / "DuelCore.lua"
     source = lua.read_text(encoding="utf-8")
     calls = [line.strip() for line in source.splitlines() if "addZombiesInOutfit(" in line]
     assert calls == [

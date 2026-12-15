@@ -12,7 +12,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 MOD = ROOT / "mods" / "duelcore"
-VERSION_DIR = MOD / "42.21"
+VERSION_DIR = MOD / "42.23"
 LUA = VERSION_DIR / "media" / "lua" / "server" / "DuelCore.lua"
 PRESETS = sorted((ROOT / "service" / "presets").glob("*.json"))
 CATALOG = json.loads((ROOT / "service" / "effects.json").read_text(encoding="utf-8"))
@@ -48,12 +48,12 @@ def test_layout_and_forbidden_calls() -> None:
     files = sorted(path.relative_to(MOD).as_posix() for path in MOD.rglob("*") if path.is_file())
     assert files == [
         # P9F22 : premier fichier client, il affiche les annonces et rien d'autre.
-        "42.21/media/lua/client/DuelHud.lua",
-        "42.21/media/lua/server/DuelCore.lua",
-        "42.21/mod.info",
+        "42.23/media/lua/client/DuelHud.lua",
+        "42.23/media/lua/server/DuelCore.lua",
+        "42.23/mod.info",
         "mod.info",
     ]
-    assert "versionMin=42.21.0" in (VERSION_DIR / "mod.info").read_text(encoding="utf-8").splitlines()
+    assert "versionMin=42.23.0" in (VERSION_DIR / "mod.info").read_text(encoding="utf-8").splitlines()
     for info in (MOD / "mod.info", VERSION_DIR / "mod.info"):
         assert "id=duelcore" in info.read_text(encoding="utf-8").splitlines()
 
@@ -105,7 +105,7 @@ def test_command_reader_guards() -> None:
 
     code = lua_code()
     assert code.count("IN_FILE") == 2, "seule readCommandLines ouvre `in`"
-    assert "getFileReader(IN_FILE" in reader
+    assert "getModStorage():reader(IN_FILE)" in reader
 
     accept = function_body("acceptCommandLine")
     assert re.search(r"seq\s*<=\s*lastCmdSeq", accept)

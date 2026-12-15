@@ -45,7 +45,7 @@ indépendante de cette idée, sans lien avec lui ; l'idée, elle, est la sienne.
 
 ## Pour les streamers
 
-[Guide de démarrage en une page](docs/demarrage.fr.md) · [Bêta Windows v0.1.0-beta.1](https://github.com/chpomob/pz-duel/releases/tag/v0.1.0-beta.1)
+[Guide de démarrage en une page](docs/demarrage.fr.md) · [Bêta Windows v0.1.0-beta.2](https://github.com/chpomob/pz-duel/releases/tag/v0.1.0-beta.2)
 
 Préparez le duel hors antenne. Activez **Streamer mode** et vérifiez le voyant vert avant de
 capturer cette page. La vue remplace les pseudos par A et B et masque les accès, QR codes, chemins,
@@ -69,8 +69,13 @@ bruts sont exclus. Le bouton n’envoie rien. Relisez le fichier avant de le par
 > ⚠️ La CI vérifie le binaire Windows. Une manche complète à deux joueurs sur cette version
 > reste à valider sur de vrais postes Windows. Voir les [limites connues de la phase 2](docs/campaigns/phase2/limites-connues.fr.md).
 
-Aucun terminal n'est nécessaire. Les deux joueurs ont besoin de Project Zomboid **42.22 ou plus récent**
-sur Steam, sous Windows — le mod déclare `versionMin=42.21.0` et refuse donc un build plus ancien.
+Aucun terminal n'est nécessaire. Les deux joueurs ont besoin de Project Zomboid **42.23.0 ou plus récent**
+sur Steam, sous Windows. Utilisez la même version du jeu sur les deux postes.
+
+**Pour passer de la bêta 1 à la bêta 2**, fermez le jeu et l’ancien PZ Duel. Ouvrez la bêta 2, cliquez sur
+**Install mod** dans **Setup**, puis envoyez une nouvelle invitation. La bêta 2 utilise
+le stockage par mod de PZ 42.23. Les anciens fichiers de transport peuvent rester dans `Zomboid/Lua`.
+
 L'hôte fait tourner les deux serveurs et a besoin d'environ 6 Go de RAM disponible. Rien d'autre à
 installer : PZ Duel lance les deux serveurs avec le JRE que le jeu embarque (`jre64\bin\java.exe`) et se
 sert de `StartServer64.bat` quand ce script existe.
@@ -565,8 +570,8 @@ Tout ce qui est simulé est annoncé comme tel.
 
 ## Mode réel depuis les sources
 
-Il faut Project Zomboid **42.22 ou plus récent** (le lanceur serveur est livré avec le jeu ; le mod
-déclare `versionMin=42.21.0`), 6 ports libres
+Il faut Project Zomboid **42.23.0 ou plus récent** (le lanceur serveur est livré avec le jeu ; le mod
+déclare `versionMin=42.23.0`), 6 ports libres
 (jeu 17261/17271, UDP 17262/17272, RCON 27015/27016) et environ 6 Go de RAM disponible — chaque
 serveur en prend 2.
 
@@ -588,7 +593,7 @@ python3 -m service.main --mode real --pz-dir /chemin/vers/ProjectZomboid
 
 Ce que le mode réel écrit dans `~/Zomboid` : `Server/duelA.ini` et `duelB.ini` (en `0600`, car
 `RCONPassword` y est en clair), `duel-snapshots/`, `Saves/Multiplayer/duelA|duelB` (restaurés à
-chaque lancement), et les fichiers de transport `Lua/duel_A_*.txt`, `duel_B_*.txt`. Les journaux et
+chaque lancement), et les fichiers de transport `mod_storage/duelcore/duel_{A,B}_*.txt`. Les journaux et
 sorties expurgés vont dans `matches/<match_id>/`.
 
 ## Rythme de synchronisation
@@ -611,8 +616,7 @@ Latence typique d'un événement, du kill en jeu à la commande écrite chez l'a
 
 ## Ce qui est prouvé, et ce qui ne l'est pas
 
-Prouvé, sur cette installation (build **42.22.2**, la stable du 09/11/2026 ; la même suite passait déjà
-sur 42.21.0 avant cette mise à jour), par `pytest -m pz_integration` :
+La suite d’intégration Linux (`pytest -m pz_integration`) a vérifié les points suivants sur **42.23.0**.
 
 - deux serveurs réels démarrent, le mod `duelcore` se charge, `caps` est publié et le contrat est
   vérifié intégralement (`verify(caps) == []`) ;

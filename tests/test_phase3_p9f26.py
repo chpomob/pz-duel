@@ -16,7 +16,7 @@ from test_phase3_p9f21 import render_lobbies
 
 ROOT = Path(__file__).resolve().parent.parent
 MOD_DIR = ROOT / "mods" / "duelcore"
-CLIENT = MOD_DIR / "42.21/media/lua/client/DuelHud.lua"
+CLIENT = MOD_DIR / "42.23/media/lua/client/DuelHud.lua"
 
 
 class Walker(FreezablePlayer):

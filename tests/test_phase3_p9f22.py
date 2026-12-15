@@ -58,7 +58,7 @@ from service.protocol import dump_line, parse_command
 from service.rules import load_effects, load_runtime
 
 ROOT = Path(__file__).resolve().parent.parent
-CLIENT = ROOT / "mods/duelcore/42.21/media/lua/client/DuelHud.lua"
+CLIENT = ROOT / "mods/duelcore/42.23/media/lua/client/DuelHud.lua"
 UI_SCRIPT = ROOT / "ui" / "app.js"
 HUD_CAPS = {"functions": {"hud": True}}
 NO_HUD_CAPS = {"functions": {"addZombiesInOutfit": True}}
@@ -517,9 +517,7 @@ class HudServer(PausedServer):
         self.relayed: list[tuple[Any, str, str, dict]] = []
         host = {
             "Events": self.hooks,
-            "getCore": lambda: lua_mod.Stub(getGameAndBuildVersion=lambda: "42.21.0"),
-            "getFileReader": self._reader,
-            "getFileWriter": self._writer,
+            **lua_mod.server_api(self),
             "getGameTime": lambda: self.time,
             "getClimateManager": lambda: lua_mod.Stub(
                 transmitServerStartRain=lambda intensity: None,
