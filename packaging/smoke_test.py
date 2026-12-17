@@ -131,8 +131,14 @@ def processes() -> dict[int, Process]:
     return windows_processes() if sys.platform == "win32" else posix_processes()
 
 
-def descendants(root: int) -> dict[int, Process]:
-    table = processes()
+def descendants(root: int, before: dict[int, Process]) -> dict[int, Process]:
+    """Ignore les branches déjà présentes au lancement, y compris pendant le nettoyage.
+
+    Windows peut réattribuer au chargeur ou à son enfant le PID d'un parent disparu.
+    Ses anciens enfants conservent ce PID parent. Les écarter avant de descendre évite
+    d'inclure aussi leurs nouveaux enfants dans le contrôle et dans le nettoyage.
+    """
+    table = {pid: proc for pid, proc in processes().items() if before.get(pid) != proc}
     found: dict[int, Process] = {}
     frontier = [root]
     while frontier:
@@ -197,8 +203,9 @@ def log_tail(root: Path) -> str:
 class Session:
     """Un binaire lancé, son port, et les descendants qu'on lui a vus."""
 
-    def __init__(self, process: subprocess.Popen, port: int) -> None:
+    def __init__(self, process: subprocess.Popen, port: int, before: dict[int, Process]) -> None:
         self.process = process
+        self.before = before
         self.port = port
         self.children: dict[int, Process] = {}
 
@@ -244,12 +251,12 @@ class Session:
             time.sleep(POLL_S)
         if self.process.poll() is not None:
             raise SmokeFailure(f"the binary exited, yet port {self.port} answers: not its service")
-        self.children = descendants(self.process.pid)
+        self.children = descendants(self.process.pid, self.before)
 
     def clean_up(self) -> None:
         """Ne laisse rien tourner, quel que soit le verdict."""
         if self.process.poll() is None:
-            self.children |= descendants(self.process.pid)
+            self.children |= descendants(self.process.pid, self.before)
             force_end(self.process.pid)
         for pid in still_alive(self.children):
             force_end(pid)
@@ -261,6 +268,7 @@ def launched(command: list[str]) -> Iterator[Session]:
     with tempfile.TemporaryDirectory(prefix="pz-duel-smoke-", ignore_cleanup_errors=True) as name:
         root = Path(name)
         port = free_port()
+        before = processes()
         try:
             process = subprocess.Popen(
                 [*command, "--no-browser", "--port", str(port)],
@@ -272,7 +280,7 @@ def launched(command: list[str]) -> Iterator[Session]:
             )
         except OSError as exc:
             raise SmokeFailure(f"could not start {command[0]}: {exc}") from exc
-        session = Session(process, port)
+        session = Session(process, port, before)
         try:
             session.wait_until_up()
             yield session

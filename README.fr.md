@@ -45,7 +45,7 @@ indépendante de cette idée, sans lien avec lui ; l'idée, elle, est la sienne.
 
 ## Pour les streamers
 
-[Guide de démarrage en une page](docs/demarrage.fr.md) · [Bêta Windows v0.1.0-beta.4](https://github.com/chpomob/pz-duel/releases/tag/v0.1.0-beta.4)
+[Guide de démarrage en une page](docs/demarrage.fr.md) · [Bêta Windows v0.1.0-beta.5](https://github.com/chpomob/pz-duel/releases/tag/v0.1.0-beta.5)
 
 Préparez le duel hors antenne. Activez **Streamer mode** et vérifiez le voyant vert avant de
 capturer cette page. La vue remplace les pseudos par A et B et masque les accès, QR codes, chemins,
@@ -72,7 +72,7 @@ bruts sont exclus. Le bouton n’envoie rien. Relisez le fichier avant de le par
 Aucun terminal n'est nécessaire. Les deux joueurs ont besoin de Project Zomboid **42.23.0 ou plus récent**
 sur Steam, sous Windows. Utilisez la même version du jeu sur les deux postes.
 
-**Pour passer à la bêta 4**, fermez le jeu et l’ancien PZ Duel. Ouvrez la bêta 4, cliquez sur
+**Pour passer à la bêta 5**, fermez le jeu et l’ancien PZ Duel. Ouvrez la bêta 5, cliquez sur
 **Install mod** dans **Setup** si le bouton apparaît, puis envoyez une nouvelle invitation.
 La mise à jour de DuelCore est nécessaire pour les armes de départ et les kills en véhicule.
 

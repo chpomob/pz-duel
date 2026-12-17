@@ -44,7 +44,7 @@ implementation of that idea, not affiliated with him; the idea itself is his.
 
 ## Streaming a duel
 
-[One-page quick start](docs/quickstart.md) · [Windows beta v0.1.0-beta.4](https://github.com/chpomob/pz-duel/releases/tag/v0.1.0-beta.4)
+[One-page quick start](docs/quickstart.md) · [Windows beta v0.1.0-beta.5](https://github.com/chpomob/pz-duel/releases/tag/v0.1.0-beta.5)
 
 Prepare the duel off air. Enable **Streamer mode** and check the green indicator before capturing
 the page. Players appear as A and B. Access details, QR codes, paths, logs and detailed errors
@@ -70,7 +70,7 @@ Review the report before sharing.
 You never need a terminal. Both players need Project Zomboid **42.23.0 or newer** from Steam, on Windows.
 Use the same game version on both computers.
 
-**Upgrading to beta 4?** Close the game and the previous PZ Duel. Open beta 4, click
+**Upgrading to beta 5?** Close the game and the previous PZ Duel. Open beta 5, click
 **Install mod** under **Setup** if prompted, then send a new invitation. Starting weapons and
 vehicle kill detection require the updated DuelCore mod.
 

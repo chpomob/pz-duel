@@ -1456,7 +1456,35 @@ def test_descendants_cover_grandchildren_and_ignore_the_rest(smoke, monkeypatch)
     }
     monkeypatch.setattr(smoke, "processes", lambda: table)
 
-    assert set(smoke.descendants(10)) == {11, 12}
+    assert set(smoke.descendants(10, {})) == {11, 12}
+
+
+def test_smoke_excludes_old_process_trees_when_windows_reuses_a_parent_pid(smoke, monkeypatch):
+    # Le parent de ces services a disparu. Le système réattribue son PID au binaire,
+    # puis celui d'un autre ancien parent à l'enfant du chargeur.
+    before = {
+        40: smoke.Process(10, "old service"),
+        41: smoke.Process(40, "runner"),
+        50: smoke.Process(11, "other service"),
+        12: smoke.Process(1, "previous pid owner"),
+    }
+    table = {
+        **before,
+        10: smoke.Process(41, "loader"),
+        11: smoke.Process(10, "app"),
+        12: smoke.Process(11, "worker"),
+        42: smoke.Process(41, "unrelated new task"),
+    }
+    monkeypatch.setattr(smoke, "processes", lambda: table)
+    assert set(smoke.descendants(10, before)) == {11, 12}
+
+    # Le nettoyage doit appliquer la même exclusion même après un échec au démarrage.
+    stopped = []
+    monkeypatch.setattr(smoke, "force_end", stopped.append)
+    process = types.SimpleNamespace(pid=10, poll=lambda: None, wait=lambda: None)
+    session = smoke.Session(process, 1234, before)
+    session.clean_up()
+    assert sorted(stopped) == [10, 11, 12]
 
 
 def test_a_reused_pid_is_no_survivor(smoke, monkeypatch):
