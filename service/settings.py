@@ -40,6 +40,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from . import paths
+from .weapons import NO_WEAPON, START_WEAPONS
 
 LOGGER = logging.getLogger(__name__)
 
@@ -130,8 +131,9 @@ def _field(key: str, label: str, group: str, type_: str, low: Any, high: Any, de
 # `addZombiesInOutfit` : d'abord les combinaisons colorées, puis les tenues repérables, puis les
 # déguisements. Ce n'est qu'une sélection (P9F25) : seuls les noms que porte le registre du jeu
 # sont offerts, et le libellé reçoit la mention du sexe quand la tenue n'existe que pour un seul.
+OUTFIT_DEFAULT = "Police"
 OUTFIT_RANDOM = "random"
-OUTFIT_RANDOM_LABEL = "Aléatoire (comme aujourd'hui)"
+OUTFIT_RANDOM_LABEL = "Aléatoire (tirage du jeu)"
 OUTFIT_SELECTION = {
     "ShellSuit_Pink": "Combinaison rose",
     "ShellSuit_Blue": "Combinaison bleue",
@@ -181,7 +183,7 @@ SEX_TABLE_KEY = "sex"
 WORLD_ONLY_NEW = "Ne compte qu'avec un monde neuf : un monde gardé a déjà sa date et sa population."
 
 FIELDS: tuple[dict[str, Any], ...] = (
-    _field("Zombies", "Population de base", GROUP_WORLD, "int", 1, 6, 3,
+    _field("Zombies", "Population de base", GROUP_WORLD, "int", 1, 6, 5,
            help_="Écrit aussi les multiplicateurs de ZombieConfig, que lit le serveur dédié.",
            labels={1: "Hardcore", 2: "Très élevé", 3: "Élevé", 4: "Normal", 5: "Faible",
                    6: "Aucun"}),
@@ -207,6 +209,14 @@ FIELDS: tuple[dict[str, Any], ...] = (
            unit="réelles", labels={index: _day_label(index) for index in range(1, 8)}),
     _field("monde_neuf", "Monde neuf", GROUP_WORLD, "bool", None, None, True,
            help_="Efface les deux mondes et leurs snapshots avant le lancement : PZ les recrée."),
+    _field("start_weapon", "Arme de départ", GROUP_RULES, "choice", None, None, NO_WEAPON,
+           help_="Une arme aux pieds de chaque joueur dès son arrivée, une seule fois par duel.",
+           labels={NO_WEAPON: "Aucune", **START_WEAPONS}),
+    _field("count_vehicle_kills", "Compter les kills en véhicule", GROUP_RULES, "bool",
+           None, None, False,
+           help_="Par défaut, si le joueur est dans un véhicule à la mort du zombie, le kill "
+                 "ne compte ni pour le score, ni pour les vagues, ni pour les combos. "
+                 "Cochez pour inclure les écrasements et les tirs à bord."),
     _field("zombies_par_kill", "Zombies par kill", GROUP_RULES, "int", 1, 30, 10,
            unit="zombies", help_="Envoyés chez l'adversaire à chaque zombie tué."),
     _field("zombie_outfit", "Type de zombie envoyé", GROUP_RULES, "choice", None, None,
@@ -217,8 +227,8 @@ FIELDS: tuple[dict[str, Any], ...] = (
            help_="Un uniforme qui n'existe que pour un sexe impose ce sexe : sans lui, le "
                  "zombie naîtrait sans tenue.",
            labels=SEXES),
-    _field("sprinter_percent", "Sprinters", GROUP_RULES, "int", 0, 100, 1, unit="%",
-           help_="Le mod compte les zombies envoyés : le 100e, le 200e… à 1 %."),
+    _field("sprinter_percent", "Sprinters", GROUP_RULES, "int", 0, 100, 3, unit="%",
+           help_="À 3 %, les 34e, 67e et 100e zombies envoyés à chaque camp sont des sprinters."),
     _field("pop_distance", "Distance des pops", GROUP_RULES, "range", 10, 100, [12, 20],
            unit="cases", help_="Minimum et maximum, le minimum strictement plus petit."),
     _field("aggro", "Agressivité des pops", GROUP_RULES, "float", 0, 1, 0.6,
@@ -321,6 +331,7 @@ def use_outfit_registry(path: str | os.PathLike[str] | None = None) -> dict[str,
     field = FIELD_BY_KEY["zombie_outfit"]
     with _OUTFIT_LOCK:
         field["choices"] = _choices(labels)
+        field["defaut"] = OUTFIT_DEFAULT if OUTFIT_DEFAULT in offered else OUTFIT_RANDOM
         if notice:
             field["notice"] = notice
         else:
@@ -418,7 +429,7 @@ def defaults(preset: Mapping[str, Any] | None = None) -> dict[str, Any]:
         return values
     found: dict[str, Any] = {"duration_s": preset.get("duration_s"),
                              "DayLength": preset.get("day_length")}
-    for key in ("sprinter_percent", "aggro", "spacing"):
+    for key in ("start_weapon", "count_vehicle_kills", "sprinter_percent", "aggro", "spacing"):
         found[key] = preset.get(key)
     # Sans la clé, le cœur ne compte aucun sprinter : le défaut honnête est zéro.
     found["sprinter_percent"] = preset.get("sprinter_percent", 0)
@@ -427,7 +438,7 @@ def defaults(preset: Mapping[str, Any] | None = None) -> dict[str, Any]:
         found["zombies_par_kill"] = effect.get("n")
         found["pop_distance"] = effect.get("distance")
         found["warn_s"] = effect.get("warn_s")
-    # Sans la clé, le mod laisse le jeu tirer la tenue : le défaut du catalogue, `random`.
+    # Sans la clé, on garde le défaut disponible dans le registre du jeu.
     found["zombie_outfit"] = preset.get(OUTFIT_TABLE_KEY)
     found["soin_sur_blessure"] = any(rule.get("id") == CARE_RULE for rule in preset["rules"])
     for key, value in found.items():
@@ -530,13 +541,20 @@ def sandbox_values(settings: Mapping[str, Any]) -> dict[str, Any]:
     return values
 
 
+def _vehicle_kill_summary(settings: Mapping[str, Any]) -> str:
+    return "Kills en véhicule comptés" if settings["count_vehicle_kills"] else "Kills en véhicule exclus"
+
+
 def _summary_lines(table: Mapping[str, Any], settings: Mapping[str, Any]) -> list[str]:
     low, high = settings["pop_distance"]
     pct = settings["sprinter_percent"]
     lines = [
         f"1 zombie tué → {settings['zombies_par_kill']} zombies chez l'adversaire, à "
         f"{low}–{high} cases, annoncés {settings['warn_s']} s avant",
+        _vehicle_kill_summary(settings),
     ]
+    if "start_weapon" in table:
+        lines.append(f"Arme de départ au sol pour chaque joueur · {START_WEAPONS[table['start_weapon']]}")
     if pct:
         lines.append(
             f"{pct} % des zombies envoyés sont des rôdeurs rapides, à la place d'un zombie, "
@@ -570,14 +588,22 @@ def effective_table(preset: Mapping[str, Any], settings: Mapping[str, Any]) -> d
     effect["n"] = settings["zombies_par_kill"]
     effect["distance"] = list(settings["pop_distance"])
     effect["warn_s"] = settings["warn_s"]
-    for key in ("sprinter_percent", "aggro", "spacing", "duration_s"):
+    for key in ("count_vehicle_kills", "sprinter_percent", "aggro", "spacing", "duration_s"):
         table[key] = settings[key]
     table["day_length"] = settings["DayLength"]
-    table[OUTFIT_TABLE_KEY] = settings["zombie_outfit"]
+    if settings.get("start_weapon", NO_WEAPON) == NO_WEAPON:
+        table.pop("start_weapon", None)
+    else:
+        table["start_weapon"] = settings["start_weapon"]
+    # Inscrire la tenue dans les effets de horde préserve les anciens journaux sans tenue.
+    hordes = [effect for rule in table["rules"] for effect in rule["effects"]
+              if effect["kind"] == "horde_area"]
     sex = _sex_of(settings)
-    table.pop(SEX_TABLE_KEY, None)
-    if sex is not None:
-        table[SEX_TABLE_KEY] = sex
+    for target in [table, *hordes]:
+        target[OUTFIT_TABLE_KEY] = settings["zombie_outfit"]
+        target.pop(SEX_TABLE_KEY, None)
+        if sex is not None:
+            target[SEX_TABLE_KEY] = sex
     has_care = any(rule["id"] == CARE_RULE for rule in table["rules"])
     if settings["soin_sur_blessure"] and not has_care:
         table["rules"].append(copy.deepcopy(CARE_RULE_BODY))
@@ -620,6 +646,7 @@ def summary(settings: Mapping[str, Any]) -> str:
         f"ouïe {settings['ZombieLore.Hearing']}",
         f"zombies {_choice_label('ZombieLore.Toughness', settings['ZombieLore.Toughness']).lower()}",
         f"{settings['zombies_par_kill']} z par kill",
+        _vehicle_kill_summary(settings),
         f"{settings['sprinter_percent']} % sprinter",
         f"pops à {low}–{high} cases",
         *(
@@ -631,4 +658,6 @@ def summary(settings: Mapping[str, Any]) -> str:
         "monde neuf" if settings["monde_neuf"] else "monde gardé",
         _minutes(settings["duration_s"]),
     ]
+    if settings.get("start_weapon", NO_WEAPON) != NO_WEAPON:
+        parts.append(f"arme de départ · {START_WEAPONS[settings['start_weapon']]}")
     return " · ".join(parts)

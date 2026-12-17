@@ -1,4 +1,4 @@
-"""P9F19 : le type de zombie envoyé se choisit dans les Règles, « aléatoire » par défaut.
+"""P9F19 : le type de zombie envoyé se choisit dans les Règles, « Policier » par défaut.
 
 Le choix traverse catalogue → preset effectif → commande de pop → mod → `addZombiesInOutfit`.
 Chaque test cite la mutation qui le fait échouer.
@@ -24,7 +24,7 @@ UI_SCRIPT = Path(__file__).resolve().parent.parent / "ui" / "app.js"
 # noms du registre du jeu (`tests/fixtures/clothing.xml`) sont offerts, et une tenue qui
 # n'existe que pour un sexe le dit dans son libellé.
 OUTFITS = [
-    ("random", "Aléatoire (comme aujourd'hui)"),
+    ("random", "Aléatoire (tirage du jeu)"),
     ("ShellSuit_Pink", "Combinaison rose"),
     ("ShellSuit_Blue", "Combinaison bleue"),
     ("ShellSuit_Green", "Combinaison verte"),
@@ -74,15 +74,15 @@ def commands_after_one_kill(runtime: dict, settings: dict | None) -> list[dict]:
 # -- catalogue -------------------------------------------------------------------------------
 
 
-def test_catalog_offers_the_outfit_choice_random_by_default():
-    """Un champ `choice` des Règles, juste après `zombies_par_kill`, `random` par défaut, et la
+def test_catalog_offers_police_by_default():
+    """Un champ `choice` des Règles, juste après `zombies_par_kill`, `Police` par défaut, et la
     sélection retenue, valeurs en chaînes. Mutation : champ retiré de `FIELDS`, défaut changé,
     ou une tenue ôtée de `OUTFIT_SELECTION`."""
     fields = world_settings.catalog()
     keys = [field["key"] for field in fields]
     assert keys[keys.index("zombies_par_kill") + 1] == "zombie_outfit"
     field = outfit_field(fields)
-    assert (field["group"], field["type"], field["defaut"]) == ("regles", "choice", "random")
+    assert (field["group"], field["type"], field["defaut"]) == ("regles", "choice", "Police")
     assert [(c["value"], c["label"]) for c in field["choices"]] == OUTFITS
     assert all(type(c["value"]) is str for c in field["choices"])
     assert field["help"] == "L'uniforme des zombies envoyés. Aléatoire garde le tirage du jeu."
@@ -171,14 +171,40 @@ def test_sprinter_command_carries_the_same_outfit(runtime):
     assert (command["kind"], command["outfit"]) == ("spawn_sprinter", "Inmate")
 
 
-def test_default_settings_journal_random_and_old_tables_nothing(runtime):
-    """Départ réglé sans y toucher : la commande dit `random`. Preset brut (journal d'avant
+def test_default_settings_journal_police_and_old_tables_nothing(runtime):
+    """Départ réglé sans y toucher : la commande dit `Police`. Preset brut (journal d'avant
     P9F19) : aucune clé `outfit`, la commande est celle d'avant. Mutation : une valeur par
     défaut écrite d'office dans toute commande de pop."""
     (settled,) = commands_after_one_kill(runtime, {})
-    assert settled["data"]["command"]["outfit"] == "random"
+    assert settled["data"]["command"]["outfit"] == "Police"
     (plain,) = commands_after_one_kill(runtime, None)
     assert "outfit" not in plain["data"]["command"]
+
+
+@pytest.mark.parametrize("changes, outfit, sex", [
+    ({}, "Police", None),
+    ({"zombie_outfit": "Inmate"}, "Inmate", 0),
+    ({"zombie_outfit": "random"}, None, None),
+])
+def test_horde_uses_the_selected_outfit(runtime, monkeypatch, changes, outfit, sex):
+    preset = read_preset("hardcore")
+    settings = world_settings.validate(changes, preset)
+    raw = world_settings.effective_table(preset, settings)
+    catalog = rules.load_effects()
+    table = rules.load_table(raw, catalog, runtime["limits"])
+    core = rules.MatchCore(table, runtime, catalog, T0_MS, raw["duration_s"])
+    explosion = {
+        "v": 1, "boot": 1, "seq": 1, "t_ms": T0_MS + 1000, "src": "A", "side": "A",
+        "kind": "explosion", "data": {},
+    }
+    core.submit_event(parse_event(explosion, catalog))
+    [cmd] = [r["data"]["command"] for r in core.advance(T0_MS + 2000) if r["type"] == "command"]
+    assert cmd["kind"] == "horde_area"
+    spawn = SpawnGame(monkeypatch)
+    result = spawn.apply(**{**cmd, "warn_s": 0})
+    assert result["spawned"] == cmd["n"]
+    assert spawn.outfits == [outfit] * cmd["n"]
+    assert spawn.sexes == [sex] * cmd["n"]
 
 
 def test_other_effects_never_carry_the_outfit(runtime):

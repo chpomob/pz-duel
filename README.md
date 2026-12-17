@@ -44,7 +44,7 @@ implementation of that idea, not affiliated with him; the idea itself is his.
 
 ## Streaming a duel
 
-[One-page quick start](docs/quickstart.md) · [Windows beta v0.1.0-beta.3](https://github.com/chpomob/pz-duel/releases/tag/v0.1.0-beta.3)
+[One-page quick start](docs/quickstart.md) · [Windows beta v0.1.0-beta.4](https://github.com/chpomob/pz-duel/releases/tag/v0.1.0-beta.4)
 
 Prepare the duel off air. Enable **Streamer mode** and check the green indicator before capturing
 the page. Players appear as A and B. Access details, QR codes, paths, logs and detailed errors
@@ -70,9 +70,9 @@ Review the report before sharing.
 You never need a terminal. Both players need Project Zomboid **42.23.0 or newer** from Steam, on Windows.
 Use the same game version on both computers.
 
-**Upgrading from beta 1?** Close the game and the previous PZ Duel. Open beta 3, click
-**Install mod** under **Setup**, then send a new invitation. Beta 3 uses PZ 42.23’s per-mod
-storage. You can leave the old transport files in `Zomboid/Lua`.
+**Upgrading to beta 4?** Close the game and the previous PZ Duel. Open beta 4, click
+**Install mod** under **Setup** if prompted, then send a new invitation. Starting weapons and
+vehicle kill detection require the updated DuelCore mod.
 
 The host runs both servers and needs about 6 GB of free RAM. Nothing else to install: PZ Duel starts the two servers with the JRE the game
 ships (`jre64\bin\java.exe`) and uses `StartServer64.bat` when that script is present.
@@ -472,17 +472,26 @@ so anyone who has it can join. Send it to your opponent only, in a private messa
 setting: it reads the catalogue served by `GET /api/settings` (`?preset=` gives that preset's
 defaults), and `Valeurs par défaut` puts them back.
 
-- **Monde**: base population (`Zombies`, 1 Hardcore … 6 None, default 3 *Élevé*; it also writes the
+- **Monde**: base population (`Zombies`, 1 Hardcore … 6 None, default 5 *Faible*, with the
   `ZombieConfig` multipliers, the ones a dedicated server reads), zombie sight, hearing, strength,
   toughness (default *Normaux*), cognition, memory, infection (unchanged: blood and saliva), start
   hour (9 h), start month (July), day length (4 h, 15 min to 4 h), and **Monde neuf** (on by default).
-- **Règles**: zombies per kill (10, up to 30), type of zombie sent (*Aléatoire* by default), sprinter %
-  (1), pop distance (12–20 tiles), aggressiveness (0.6), spacing (4), warning (6 s), healing crate on
+- **Règles**: zombies per kill (10, up to 30), type of zombie sent (*Policier* by default), sprinters
+  (3%), pop distance (12–20 tiles), aggressiveness (0.6), spacing (4), warning (6 s), healing crate on
   injury (on), match length (25 min).
+- **Arme de départ** (`start_weapon`, starting weapon) defaults to *Aucune* (none). Choose a
+  crowbar, baseball bat, hunting knife, hammer, hand axe, axe, nightstick or machete. Each player
+  gets the same weapon on the ground at their feet when they first spawn, before the countdown.
+  Reconnecting or restarting a server during the duel does not give out another weapon.
+- **Compter les kills en véhicule** (`count_vehicle_kills`) is off by default. If the player
+  is driving or riding in a vehicle when the zombie dies, the kill awards no points, sends
+  no wave and does not advance combos. Enable this option to count those kills as usual,
+  including collisions and shots fired from a vehicle.
 - **Type of zombie sent** (`zombie_outfit`): a list of outfits for the zombies sent to the opponent —
   coloured shell suits (pink, blue, green, teal, black), hazmat suit, inmate, fireman, police, doctor,
   nurse, prison guard, then the stripper costumes (the last one, *nue*, is labelled as not advised on
-  stream). *Aléatoire* keeps the game's own draw, exactly as before. Sprinters wear the same outfit.
+  stream). The outfit applies to the first target, waves, sprinters and hordes. If the game registry
+  lacks the police uniform, the default falls back to *Aléatoire* and the game picks each outfit.
   The value must be exactly one of the list: anything else refuses the start, and the message gives
   the key and the accepted list. The name asked for is written in every pop command of the journal
   (`outfit`). An outfit name the installed game does not know raises **no error**: the zombies come
@@ -634,9 +643,10 @@ Do not run it during a duel: the preflight would refuse the ports.
 
 This is the only proof for the points above. It needs two people, the host on A and the guest on B,
 and the **Duel rapide** preset (`zombie_kill`, `damage_taken`, `spawn_pop` at 12-20 tiles, where the
-first real duel saw them; one zombie in 100 sent to a side is a sprinter, in place of a regular one:
-the 100th, the 200th…, set by `sprinter_percent`). A game day lasts 240 min (`day_length` 7) and the
-duel starts at 9 am, so 25 min of play are about 2.5 in-game hours, in daylight.
+first real duel saw them). By default the zombies wear police uniforms. For every 100 zombies sent
+to each side, the 34th, 67th and 100th are sprinters (`sprinter_percent` set to 3).
+A game day lasts 240 min (`day_length` 7) and the duel starts at 9 am, so 25 min of play are
+about 2.5 in-game hours, in daylight.
 
 1. Launch in `--mode real`, short duration, connect both players. Note whether the guest joins with
    the mod copied over, and whether a guest without the mod is refused.

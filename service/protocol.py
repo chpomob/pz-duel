@@ -20,6 +20,8 @@ import math
 from collections.abc import Iterable, Mapping
 from typing import Any
 
+from .weapons import START_WEAPONS
+
 PROTOCOL_VERSION = 1
 SIDES = ("A", "B")
 CONTROL_KINDS = ("player_death", "caps", "hook_seen", "cmd_result", "beat")
@@ -151,6 +153,8 @@ def _check_flags(value: Any, key: str) -> None:
 
 
 def _check_atom_data(data: Mapping[str, Any]) -> None:
+    if "in_vehicle" in data and not isinstance(data["in_vehicle"], bool):
+        raise _bad("data.in_vehicle", "un booléen")
     if "origin" in data and data["origin"] not in ZOMBIE_ORIGINS:
         raise _bad("data.origin", " ou ".join(ZOMBIE_ORIGINS))
 
@@ -161,6 +165,8 @@ def _check_beat_data(data: Mapping[str, Any]) -> None:
     hp = _get(data, "hp")
     if hp is not None:
         _check_number(hp, "data.hp")
+    if "start_weapon_dropped" in data and not isinstance(data["start_weapon_dropped"], bool):
+        raise _bad("data.start_weapon_dropped", "un booléen")
     kills = _get(data, "kills")
     if kills is not None:
         _check_int(kills, "data.kills", 0)
@@ -325,6 +331,10 @@ def parse_session(raw: bytes | str | Mapping[str, Any]) -> Mapping[str, Any]:
         raise _bad("side", " ou ".join(SIDES))
     _check_int(_get(obj, "boot"), "boot", 1)
     _check_int(_get(obj, "cmd_floor"), "cmd_floor", 0)
+    if "start_weapon" in obj:
+        _check_text(obj["start_weapon"], "start_weapon")
+        if obj["start_weapon"] not in START_WEAPONS or obj["boot"] != 1:
+            raise _bad("start_weapon", "une arme de départ au premier démarrage")
     return obj
 
 

@@ -3252,7 +3252,11 @@ def test_feed_line_names_the_fact_beside_its_text():
     assert feed(rain) == ("weather_rain vers A", "A", {"command": "weather_rain", "to": "A"})
 
     kill = {"type": "event", "side": "A", "data": {"kind": "zombie_kill"}}
-    assert feed(kill) == ("A : zombie_kill", "A", {"event": "zombie_kill", "by": "A"})
+    expected = ("A : zombie_kill", "A", {"event": "zombie_kill", "by": "A"})
+    assert feed(kill) == expected
+    kill["data"]["data"] = {"in_vehicle": True}
+    assert feed(kill) is None
+    assert feed(kill, count_vehicle_kills=True) == expected
 
     for silent in ("beat", "caps", "hook_seen"):
         assert feed({"type": "event", "side": "A", "data": {"kind": silent}}) is None

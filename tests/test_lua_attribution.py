@@ -52,6 +52,7 @@ class Player:
     def __init__(self, name: str) -> None:
         self.name = name
         self.dead = False
+        self.vehicle: Any = None
         self.attacked_by: Any = None
 
     def getUsername(self) -> str:
@@ -65,6 +66,9 @@ class Player:
 
     def getY(self) -> float:
         return 20.5
+
+    def getVehicle(self) -> Any:
+        return self.vehicle
 
     def getPrimaryHandItem(self) -> None:
         return None
@@ -242,6 +246,65 @@ def test_mod_constants_keep_the_window_under_the_purge():
     assert f"local WOUND_QUIET_MS = {WOUND_QUIET_MS}\n" in source
 
 
+def test_start_weapon_waits_for_the_spawn_square_and_drops_only_once(monkeypatch):
+    monkeypatch.setitem(SESSION, "start_weapon", "Base.Crowbar")
+    square = None
+    monkeypatch.setattr(Player, "getCurrentSquare", lambda self: square, raising=False)
+    game = Game()
+    game.online.clear()
+    drops = []
+
+    def deposit(weapon, x, y, z):
+        drops.append((weapon, x, y, z))
+        return Stub()
+
+    square = Stub(getX=lambda: 10, getY=lambda: 20, AddWorldInventoryItem=deposit)
+    game.tick()
+    assert not drops
+    game.online.append(game.player)
+    game.tick()
+    assert drops == [("Base.Crowbar", 0.5, 0.5, 0)]
+    game.online.clear()
+    game.flush()
+    game.online.append(game.player)
+    game.after(10_000)
+    [beat] = game.lines("beat")
+    assert beat["data"]["start_weapon_dropped"] is True
+    game.after(10_000)
+    assert "start_weapon_dropped" not in game.lines("beat")[-1]["data"]
+    assert len(drops) == 1
+
+
+@pytest.mark.parametrize("boot, weapon", [(1, None), (2, "Base.Crowbar")])
+def test_no_weapon_by_default_or_after_server_restart(monkeypatch, boot, weapon):
+    monkeypatch.setitem(SESSION, "boot", boot)
+    if weapon:
+        monkeypatch.setitem(SESSION, "start_weapon", weapon)
+    calls = []
+    monkeypatch.setattr(Player, "getCurrentSquare", lambda self: calls.append(1), raising=False)
+    game = Game()
+    game.flush()
+    assert not calls
+
+
+def test_failed_weapon_drop_does_not_repeat_or_interrupt_the_mod(monkeypatch):
+    monkeypatch.setitem(SESSION, "start_weapon", "Base.HuntingKnife")
+    calls = []
+
+    def refuse(*args):
+        calls.append(args)
+        raise ValueError("unavailable item")
+
+    square = Stub(getX=lambda: 10, getY=lambda: 20, AddWorldInventoryItem=refuse)
+    monkeypatch.setattr(Player, "getCurrentSquare", lambda self: square, raising=False)
+    game = Game()
+    game.flush()
+    game.after(10_000)
+    [beat] = game.lines("beat")
+    assert beat["data"]["start_weapon_dropped"] is False
+    assert len(calls) == 1
+
+
 def test_caps_match_server_version_without_the_commit_hash(game):
     [caps] = game.lines("caps")
     assert caps["data"]["build"] == "42.23.0"
@@ -308,6 +371,22 @@ def test_attacker_entry_dies_with_the_zombie_even_on_a_repeated_hook(game):
     kills = game.lines("zombie_kill")
     assert len(kills) == 2
     assert all(anonymous(kill) for kill in kills)
+
+
+@pytest.mark.parametrize("direct", [True, False])
+@pytest.mark.parametrize("seated", [False, True])
+def test_vehicle_state_at_death_for_either_author_source(game, direct, seated):
+    zombie = Zombie()
+    if direct:
+        zombie.attacked_by = game.player
+    else:
+        game.hit(zombie)
+    game.player.vehicle = Stub() if seated else None
+    game.dies(zombie)
+
+    [kill] = game.lines("zombie_kill")
+    assert (kill["side"], kill["data"]["player"]) == (SIDE, "hote")
+    assert kill["data"]["in_vehicle"] is seated
 
 
 def test_game_author_needs_no_recorded_hit(game):

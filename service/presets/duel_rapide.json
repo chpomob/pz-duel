@@ -10,7 +10,7 @@
     {"id": "kill_baseline", "when": "atom(zombie_kill)", "every": 1, "direct": true, "effects": [{"kind": "spawn_pop", "n": 10, "distance": [12, 20], "warn_s": 6}]},
     {"id": "hurt_supply", "when": "atom(damage_taken)", "effects": [{"kind": "supply_drop", "distance": [25, 40], "warn_s": 3, "items": [{"item": "Base.Bandage", "count": 2}, {"item": "Base.Disinfectant", "count": 1}], "target": "self"}]}
   ],
-  "sprinter_percent": 1,
+  "sprinter_percent": 3,
   "spacing": 4,
   "aggro": 0.6,
   "modifiers": {},
@@ -19,7 +19,7 @@
   "disconnect_grace_s": 120,
   "summary": [
     "1 zombie tué, même un zombie envoyé par l'adversaire → 10 zombies chez lui, tout de suite, sans plafond",
-    "1 zombie sur 100 envoyés est un rôdeur rapide (le 100e, le 200e…), à la place d'un zombie, jamais en plus",
+    "3 zombies sur 100 envoyés sont des sprinters (34e, 67e et 100e), sans augmenter la vague",
     "1 blessure reçue → caisse de soin à proximité"
   ]
 }

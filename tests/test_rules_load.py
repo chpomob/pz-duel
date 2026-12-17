@@ -686,10 +686,10 @@ class Duel:
         ]
 
 
-def test_duel_rapide_ships_one_percent_and_ten_per_kill_direct():
+def test_duel_rapide_ships_three_percent_and_ten_per_kill_direct():
     """P9F9 : « quand on reçoit kill, on fait pop 10, direct » — règle directe, sans plafond."""
     preset = read_preset("duel_rapide")
-    assert preset["sprinter_percent"] == 1
+    assert preset["sprinter_percent"] == 3
     assert kills_effect(preset)["n"] == 10 and kills_effect(preset)["kind"] == "spawn_pop"
     assert preset["rules"][0]["direct"] is True
     assert "cap_per_min" not in kills_effect(preset)
@@ -706,8 +706,8 @@ def test_one_kill_pops_exactly_ten_zombies_at_the_opponent(runtime):
     assert duel.sent_at(1) == [("B", "spawn_pop", 10)]
 
 
-def test_the_hundredth_zombie_is_a_sprinter_in_place_of_one(runtime):
-    """À 1 %, le 10e kill porte les zombies 91 à 100 : 9 en pop, 1 sprinter, dix en tout.
+def test_three_sprinters_replace_regular_zombies_per_hundred(runtime):
+    """À 3 %, les kills 4, 7 et 10 incluent chacun un sprinter parmi les dix zombies.
 
     Kills à 1 s d'écart : chacun part à son tick, la règle étant directe. Mutation : un
     sprinter ajouté (`n` gardé à 10 pour `spawn_pop`) envoie 11 zombies ; un tirage au hasard
@@ -717,12 +717,12 @@ def test_the_hundredth_zombie_is_a_sprinter_in_place_of_one(runtime):
     for kill in range(1, 11):
         duel.kill(kill)
         expected = [("B", "spawn_pop", 10)]
-        if kill == 10:
+        if kill in (4, 7, 10):
             expected = [("B", "spawn_pop", 9), ("B", "spawn_sprinter", 1)]
         assert duel.sent_at(kill) == expected, kill
     fired = duel.of_type("rule_fired")
     assert [r["data"]["index"] for r in fired] == list(range(10, 101, 10))
-    assert [r["data"]["sprinter"] for r in fired] == [False] * 9 + [True]
+    assert [r["data"]["sprinter"] for r in fired] == [False] + [False, False, True] * 3
 
 
 @pytest.mark.parametrize(
@@ -735,7 +735,7 @@ def test_the_hundredth_zombie_is_a_sprinter_in_place_of_one(runtime):
     ids=["sans-cooldown", "livre", "le-plus-serre"],
 )
 def test_every_kill_is_ten_zombies_at_its_tick_whatever_the_budget(runtime, budget):
-    """100 kills à 5 s d'écart donnent 1 000 zombies chez B, 990 pops et 10 sprinters, chaque
+    """100 kills à 5 s d'écart donnent 1 000 zombies chez B, 970 pops et 30 sprinters, chaque
     lot parti au tick de son kill, quel que soit le budget : il ne s'applique pas à la règle
     directe. Mutation : servir `_direct_lots` par `_may_send`, ou ranger leurs lots dans
     `_lots`, retient le second kill derrière le cooldown et le total n'est plus atteint à 500 s.
@@ -744,8 +744,8 @@ def test_every_kill_is_ten_zombies_at_its_tick_whatever_the_budget(runtime, budg
     for kill in range(1, 101):
         duel.kill(5 * kill)
         assert pop_units_at(duel, 5 * kill) == 10, kill
-    assert duel.units("B", "spawn_pop") == 990
-    assert duel.units("B", "spawn_sprinter") == 10
+    assert duel.units("B", "spawn_pop") == 970
+    assert duel.units("B", "spawn_sprinter") == 30
     assert duel.of_type("effect_capped") == []
     assert duel.units("A", "spawn_pop") == duel.units("A", "spawn_sprinter") == 0
 
@@ -757,7 +757,7 @@ def pop_units_at(duel: Duel, mt_s: float) -> int:
 def test_the_sprinter_count_is_per_target_side(runtime):
     """Chaque camp a son propre `k` : les kills de B ne rapprochent pas le sprinter de B.
 
-    Mutation : un compteur unique pour les deux camps place le premier sprinter au 5e kill
+    Mutation : un compteur unique pour les deux camps place le premier sprinter au 2e kill
     de chacun.
     """
     duel = Duel(runtime)
@@ -768,8 +768,8 @@ def test_the_sprinter_count_is_per_target_side(runtime):
     for side, target in (("A", "B"), ("B", "A")):
         mine = [r["data"] for r in fired if r["side"] == side]
         assert [data["index"] for data in mine] == list(range(10, 101, 10))
-        assert [data["sprinter"] for data in mine].index(True) == 9
-        assert duel.units(target, "spawn_sprinter") == 1
+        assert [data["sprinter"] for data in mine].index(True) == 3
+        assert duel.units(target, "spawn_sprinter") == 3
 
 
 def test_the_count_starts_again_with_each_match(runtime):
@@ -820,7 +820,7 @@ def test_cap_per_min_counts_sprinters_in_the_total(runtime):
 
 def test_tables_without_the_key_keep_their_journal(runtime):
     """Sans `sprinter_percent`, `rule_fired` reste tel quel : aucun sprinter, aucun rang."""
-    duel = Duel(runtime, "demo")
+    duel = Duel(runtime, "demo", drop=("sprinter_percent",))
     duel.kill(1)
     (fired,) = duel.of_type("rule_fired")
     assert set(fired["data"]) == {"rule", "event", "multipliers"}
@@ -1362,7 +1362,8 @@ def test_the_safety_bound_limits_and_says_from_which_volume(runtime):
     }  # fmt: skip
     assert len(kill_rules(duel, "A")) == 3
     duel.kill(61, "A")
-    assert duel.sent_at(61) == [("B", "spawn_pop", 10)]
+    # Après les 25 premiers zombies admis, ce lot contient le 34e.
+    assert duel.sent_at(61) == [("B", "spawn_pop", 9), ("B", "spawn_sprinter", 1)]
 
 
 def test_a_journal_without_the_bound_replays_without_one(runtime):

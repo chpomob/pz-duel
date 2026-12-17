@@ -629,6 +629,15 @@ def test_write_session_replaces_in_one_block(channel, mod):
     assert mod.read_session()["boot"] == 2
 
 
+def test_start_weapon_only_in_first_session_of_each_match(channel, mod):
+    channel.write_session("first", 1, 0, start_weapon="Base.BaseballBat")
+    assert mod.read_session()["start_weapon"] == "Base.BaseballBat"
+    channel.prepare_restart([])
+    assert "start_weapon" not in mod.read_session()
+    channel.write_session("next", 1, 0, start_weapon="Base.Axe")
+    assert mod.read_session()["start_weapon"] == "Base.Axe"
+
+
 def test_restart_is_at_most_once(channel, mod):
     reader = OutReader(mod.out_path, "A", CATALOG)
     written(channel, 1, 2, 3)

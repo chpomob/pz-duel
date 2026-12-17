@@ -66,10 +66,13 @@ from .proofs import PROOFS_NAME, HookProofs
 from .protocol import PROTOCOL_VERSION, SIDES, dump_line, parse_command
 from .rules import (
     MS_PER_S,
+    OUTFIT,
     PLAYER_DEATH,
     RESTARTING,
+    SEX,
     MatchCore,
     TableError,
+    excluded_vehicle_kill,
     go_timing_seconds,
     guest_wait_seconds,
     idle_quit_seconds,
@@ -589,7 +592,9 @@ class ContractWindow:
         )
 
 
-def _feed_line(record: Mapping[str, Any]) -> tuple[str, str, dict[str, Any]] | None:
+def _feed_line(
+    record: Mapping[str, Any], *, count_vehicle_kills: bool = False
+) -> tuple[str, str, dict[str, Any]] | None:
     """Rend le texte, le camp et le fait d'une ligne du fil de match, `None` si elle n'y figure pas.
 
     Le fait (`what`) nomme ce qui s'est passé sans phrase : la page en tire une ligne lisible,
@@ -604,6 +609,8 @@ def _feed_line(record: Mapping[str, Any]) -> tuple[str, str, dict[str, Any]] | N
             what["n"] = command["n"]
         return f"{command['kind']}{units} vers {side}", side, what
     if record["type"] == EVENT and side is not None and data["kind"] not in (BEAT, CAPS, HOOK_SEEN):
+        if excluded_vehicle_kill(data, count_vehicle_kills):
+            return None
         return f"{side} : {data['kind']}", side, {"event": data["kind"], "by": side}
     return None
 
@@ -799,7 +806,8 @@ class RealMatch:
         """
         reset = self._reset_worlds() if self._settings.get("monde_neuf") else None
         prepare_worlds(self.pair, self._store, prepare_launch=self._prepare_launch)
-        self._prepare_launch()
+        # Seul le démarrage du duel reçoit l'arme, jamais la création des mondes ni une relance.
+        self._prepare_launch(start_weapon=self.table.get("start_weapon"))
         self._journal = Journal(self.match_dir, lambda: self._clock() * MS_PER_S)
         self._journal.write(
             "match_start",
@@ -867,7 +875,7 @@ class RealMatch:
                 LOGGER.warning("ancienne sauvegarde conservée dans %s : %s", self._world_backup, exc)
             self._world_backup = None
 
-    def _prepare_launch(self) -> bool:
+    def _prepare_launch(self, *, start_weapon: str | None = None) -> bool:
         """Idempotent, mêmes secrets à chaque appel, et jamais avec un serveur en marche.
 
         Un `SandboxVars` absent n'existe pas encore : PZ le crée à son premier départ. Rend
@@ -903,7 +911,9 @@ class RealMatch:
                 )
             except FileNotFoundError:
                 complete = False
-            channel.write_session(self.match_id, FIRST_BOOT, FIRST_CMD_FLOOR)
+            channel.write_session(
+                self.match_id, FIRST_BOOT, FIRST_CMD_FLOOR, start_weapon=start_weapon
+            )
             channel.reset()
         return complete
 
@@ -1591,7 +1601,11 @@ class RealMatch:
             "drift_s": self._drift_s,
         }
         score = dict(core.scores)
-        feed = [line for line in map(_feed_line, records) if line is not None]
+        count_vehicle_kills = self.table.get("count_vehicle_kills", False)
+        feed = [
+            line for record in records
+            if (line := _feed_line(record, count_vehicle_kills=count_vehicle_kills)) is not None
+        ]
 
         def change(state: MatchState) -> None:
             state.score = score
@@ -1778,6 +1792,9 @@ class RealMatch:
             for death in pending.values():
                 if death["boot"] == self._channels[side].boot:
                     self._take_event(side, death, now_ms)
+        if data.get("start_weapon_dropped") is False:
+            message = f"Camp {side} · Échec du dépôt de l’arme de départ"
+            self._on_state(lambda state: state.log(message, "warn"))
         self._beat_ms[side] = now_ms
         if self.players[side] is not None:
             self._seen_ms[side] = now_ms
@@ -1879,6 +1896,7 @@ class RealMatch:
                 "v": PROTOCOL_VERSION,
                 "seq": seq,
                 "kind": PROBE_KIND,
+                **{key: self.table[key] for key in (OUTFIT, SEX) if key in self.table},
                 **self.runtime["probe_spawn"],
             }
             # Non journalisée, elle ne part pas : l'échéance rend la sonde en échec.

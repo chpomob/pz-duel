@@ -1,7 +1,7 @@
 -- DuelCore : capte les faits de jeu, publie ses capacités, applique les commandes.
 --
 -- Le mod ne décide rien. Il échange avec le service par fichiers dans ~/Zomboid/mod_storage/duelcore
--- (contrat v1) ; les quantités et le contenu arrivent par les commandes. Les délais
+-- (contrat v1). Les réglages arrivent par la session et les commandes. Les délais
 -- ci-dessous sont ceux du contrat, pas des réglages : le mod ne lit pas runtime.json.
 --
 -- Constats dans les classes du jeu 42.21, qui fixent la capture :
@@ -47,7 +47,7 @@ local READ_MS = 1000
 local ACK_MS = 5000
 local BEAT_MS = 10000
 
--- Garde-fou de sécurité, pas un équilibrage : aucun effet sous ce rayon du joueur.
+-- Distance minimale des effets de zone. Le dépôt de départ se fait sur la case du joueur.
 local MIN_DISTANCE = 10
 local PLACE_ATTEMPTS = 32
 -- Borne haute de `spacing`, la même que celle de l'arbitre (`service/rules.py`).
@@ -369,6 +369,28 @@ local function onlinePlayers()
     return list
 end
 
+-- Un seul joueur par serveur. Sa case peut encore manquer au premier tick en ligne.
+local startWeaponDropped = nil
+local function dropStartWeapon()
+    local player = onlinePlayers()[1]
+    if not player or player:isDead() then return end
+    local square = player:getCurrentSquare()
+    if not square then return end
+
+    local weapon = session.start_weapon
+    -- Consommer la demande avant l'appel au jeu, même si le joueur se reconnecte.
+    session.start_weapon = nil
+    local ok, item = pcall(function()
+        local x = player:getX() - square:getX()
+        local y = player:getY() - square:getY()
+        return square:AddWorldInventoryItem(weapon, x, y, 0)
+    end)
+    startWeaponDropped = ok and item ~= nil
+    if not startWeaponDropped then
+        logError("dépôt impossible de " .. weapon .. " (" .. tostring(item) .. ")")
+    end
+end
+
 local function emitBeat()
     local names = {}
     local players = onlinePlayers()
@@ -381,7 +403,9 @@ local function emitBeat()
         players = jsonArray(names),
         hp = player and player:getBodyDamage():getOverallBodyHealth() or NULL,
         kills = player and player:getZombieKills() or NULL,
+        start_weapon_dropped = startWeaponDropped,
     }, side)
+    startWeaponDropped = nil
 end
 
 -- Capture -------------------------------------------------------------------------
@@ -466,6 +490,8 @@ local function onZombieDead(zombie)
     modData[DUEL_MARK] = nil
 
     local data = authoredBy(author, { w = weaponOf(author), origin = origin })
+    -- Même critère pour le conducteur et les passagers, quelle que soit l'arme.
+    if isPlayer(author) then data.in_vehicle = author:getVehicle() ~= nil end
     emit("zombie_kill", positionData(zombie, data), sideOf(author))
 end
 
@@ -836,10 +862,11 @@ handlers.horde_area = function(cmd, player)
     local center = pickSquare(player, cmd.distance)
     if not center then return NO_SQUARE end
     local radius = needNumber(cmd, "radius")
+    local outfit, sex = outfitOf(cmd), sexOf(cmd)
     local spawned = 0
     for _ = 1, needNumber(cmd, "n") do
         local square = pickAround(player, center, radius)
-        if square then spawned = spawned + spawnAt(square, 1, nil, nil) end
+        if square then spawned = spawned + spawnAt(square, 1, nil, nil, outfit, sex) end
     end
     return spawnResult(spawned)
 end
@@ -1202,6 +1229,9 @@ local function step()
         if not session then return end
     end
 
+    if session.boot == 1 and type(session.start_weapon) == "string" then
+        dropStartWeapon()
+    end
     if now >= nextRead then
         nextRead = now + READ_MS
         local lines = readCommandLines()

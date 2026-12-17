@@ -172,6 +172,10 @@ def test_data_is_only_checked_where_the_service_reads_it():
     assert parse_catalog_event(event(data=data))["data"] == data
 
 
+def test_vehicle_flag_must_be_boolean():
+    assert_rejected("bad_field", parse_catalog_event, event(data={"in_vehicle": 1}))
+
+
 def test_zombie_origin_is_enumerated():
     assert_rejected("bad_field", parse_catalog_event, event(data={"origin": "ailleurs"}))
 
@@ -384,6 +388,12 @@ def test_ack_rejects_bad_fields(overrides):
 )
 def test_session_rejects_bad_fields(overrides):
     assert_rejected("bad_field", parse_session, {**json.loads(SESSION), **overrides})
+
+
+@pytest.mark.parametrize("boot, weapon", [(1, "Base.Pills"), (1, 7), (2, "Base.Crowbar")])
+def test_session_limits_start_weapons_to_the_first_boot(boot, weapon):
+    raw = {**json.loads(SESSION), "boot": boot, "start_weapon": weapon}
+    assert_rejected("bad_field", parse_session, raw)
 
 
 def test_parse_leaves_its_input_untouched():

@@ -12,6 +12,7 @@
     {"id": "explosion_horde", "when": "atom(explosion)", "effects": [{"kind": "horde_area", "n": 30, "radius": 20, "distance": [50, 80], "warn_s": 12}]},
     {"id": "repair_noise", "when": "atom(vehicle_repair)", "effects": [{"kind": "noise", "radius": 40, "distance": [30, 60], "warn_s": 0}]}
   ],
+  "sprinter_percent": 3,
   "spacing": 4,
   "aggro": 0.6,
   "modifiers": {},
@@ -20,6 +21,7 @@
   "disconnect_grace_s": 120,
   "summary": [
     "1 zombie tué → 3 zombies chez l'adversaire (max 90/min)",
+    "3 % de sprinters dans les vagues par kill",
     "5 kills en 10 s → 2 rôdeurs rapides",
     "1 explosion → horde de 30",
     "1 réparation de véhicule → bruit sur 40 cases"

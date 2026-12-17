@@ -33,7 +33,7 @@ MALE_ONLY = (
     "Inmate", "PrisonGuard", "Stripper", "CowboyStripper", "PoliceStripper", "FiremanStripper",
 )  # fmt: skip
 BOTH = ("ShellSuit_Pink", "HazardSuit", "Police", "Nurse", "WaiterStripper")
-RANDOM_ONLY = [("random", "Aléatoire (comme aujourd'hui)")]
+RANDOM_ONLY = [("random", "Aléatoire (tirage du jeu)")]
 
 
 def offer() -> list[tuple[str, str]]:
@@ -115,6 +115,17 @@ def test_name_missing_from_the_registry_leaves_the_offer_and_is_reported(tmp_pat
     assert engine.snapshot()["phase"] == "idle"
     with pytest.raises(world_settings.SettingsRefused, match="zombie_outfit"):
         world_settings.validate({"zombie_outfit": "Inmate"})
+
+
+def test_missing_police_uniform_falls_back_to_random(tmp_path, outfit_registry):
+    path = registry_without(outfit_registry, tmp_path / "clothing.xml", "Police")
+    world_settings.use_outfit_registry(path)
+    served = outfit_field(Engine("mock").settings_catalog(PRESET)["fields"])
+    assert "Police" in served["notice"]
+    assert served["defaut"] == "random"
+    assert world_settings.validate({}, read_preset(PRESET))["zombie_outfit"] == "random"
+    world_settings.use_outfit_registry(outfit_registry)
+    assert world_settings.defaults()["zombie_outfit"] == "Police"
 
 
 @pytest.mark.parametrize("content", [None, "<outfitManager><m_FemaleOutfits>", "<outfitManager/>"])

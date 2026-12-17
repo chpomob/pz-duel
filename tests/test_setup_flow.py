@@ -1601,6 +1601,11 @@ def test_p9f15_settings_panel_is_flat_and_built_from_the_served_catalog():
     for field in catalog["fields"]:
         assert esc_html(field["label"]) in html, field["key"]
     assert html.count('type="checkbox"') == sum(f["type"] == "bool" for f in catalog["fields"])
+    weapon = re.search(r'<select id="set-start_weapon">(.*?)</select>', html, re.S)
+    assert weapon and '<option value="none" selected>Aucune</option>' in weapon.group()
+    assert '<option value="Base.Crowbar" ' in weapon.group()
+    vehicle = re.search(r'<input id="set-count_vehicle_kills" type="checkbox"[^>]*>', html)
+    assert vehicle and "checked" not in vehicle.group()
     assert 'id="set-pop_distance-0"' in html and 'id="set-pop_distance-1"' in html
     assert 'data-action="settings-defaults"' in html and "Valeurs par défaut" in html
 
@@ -2072,6 +2077,22 @@ const fetch = path => new Promise(resolve => pending[path] = value => resolve({j
   draft = newDraft();
   setup = {ok: true};
   renderConfig();
+  const withOutfit = value => ({
+    ...catalogs.duel_rapide,
+    fields: catalogs.duel_rapide.fields.map(f => f.key === 'zombie_outfit' ? {...f, defaut: value} : f),
+  });
+  const refresh = async value => {
+    const done = loadCatalog('duel_rapide');
+    pending['/api/settings?preset=duel_rapide'](withOutfit(value));
+    await done;
+  };
+  await refresh('random');
+  assert.equal(draft.settings.zombie_outfit, 'random');
+  await refresh('Police');
+  assert.equal(draft.settings.zombie_outfit, 'Police');
+  draft.settings.zombie_outfit = 'Fireman';
+  await refresh('random');
+  assert.equal(draft.settings.zombie_outfit, 'Fireman');
   const select = value => fields['#f-preset'].onchange({target: {value}});
   const first = select('hardcore'), second = select('demo');
   assert(!settingsReady());

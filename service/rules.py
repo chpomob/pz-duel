@@ -27,6 +27,7 @@ from typing import Any, NoReturn
 
 from . import paths
 from .protocol import PROTOCOL_VERSION
+from .weapons import START_WEAPONS
 
 RUNTIME_PATH = paths.resource_root() / "service" / "runtime.json"
 EFFECTS_PATH = paths.resource_root() / "service" / "effects.json"
@@ -90,7 +91,7 @@ TABLE_KEYS = (
     "disconnect_grace_s",
     "summary",
 )
-OPTIONAL_TABLE_KEYS = (SPRINTER_PERCENT, *POP_SETTINGS)
+OPTIONAL_TABLE_KEYS = ("start_weapon", "count_vehicle_kills", SPRINTER_PERCENT, *POP_SETTINGS)
 BOUNDED_PARAMS = {
     "n": (1, "max_n"),
     "warn_s": (0, "max_warn_s"),
@@ -339,6 +340,12 @@ def load_table(
     where = "section table"
     _check_keys(raw, where, "", TABLE_KEYS, OPTIONAL_TABLE_KEYS)
     _check_header(raw, where, file_stem)
+    if "start_weapon" in raw:
+        _check_text(raw["start_weapon"], where, "start_weapon")
+        if raw["start_weapon"] not in START_WEAPONS:
+            _fail(where, "start_weapon", "arme de départ inconnue")
+    if "count_vehicle_kills" in raw and not isinstance(raw["count_vehicle_kills"], bool):
+        _fail(where, "count_vehicle_kills", "booléen attendu")
     if SPRINTER_PERCENT in raw:
         _check_int(raw[SPRINTER_PERCENT], where, SPRINTER_PERCENT, 0, PERCENT)
     if SPACING in raw:
@@ -660,6 +667,10 @@ def _check_param(
         _check_int(value, where, field, minimum, limits[limit])
     elif key == "distance":
         _check_distance(value, where, field, limits)
+    elif key == OUTFIT:
+        _check_outfit(value, where, field)
+    elif key == SEX:
+        _check_int(value, where, field, 0, PERCENT)
     elif key == "items":
         _check_items(value, where, field, catalog, limits)
     elif key == "target":
@@ -730,6 +741,15 @@ def _rule_state(rule: Mapping[str, Any]) -> _RuleState:
     return _RuleState(rule, when, rule.get("every", 1), None)
 
 
+def excluded_vehicle_kill(event: Mapping[str, Any], count_vehicle_kills: bool) -> bool:
+    """Un ancien journal sans indicateur conserve tous ses kills."""
+    return (
+        not count_vehicle_kills
+        and event["kind"] == KILL_ATOM
+        and event.get("data", {}).get("in_vehicle") is True
+    )
+
+
 class RuleEvaluator:
     """Règles et modificateurs d'un camp, sur une table validée par `load_table`.
 
@@ -743,6 +763,7 @@ class RuleEvaluator:
         self.combo_series = 0
         self._scores = scores
         self._points = table["score"]["points"]
+        self._count_vehicle_kills = table.get("count_vehicle_kills", False)
         self._atoms = frozenset(table["atoms"])
         self._combo = table["modifiers"].get("combo")
         self._gap = table["modifiers"].get("score_gap")
@@ -763,6 +784,9 @@ class RuleEvaluator:
         """
         kind = event["kind"]
         if event["side"] != self.side or te_ms < 0:
+            return []
+        # Le journal conserve le fait brut pour l'attribution et le rejeu.
+        if excluded_vehicle_kill(event, self._count_vehicle_kills):
             return []
         self._scores[self.side] += self._points.get(kind, 0)
         if kind not in self._atoms:

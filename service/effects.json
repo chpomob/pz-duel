@@ -19,7 +19,7 @@
     },
     "horde_area": {
       "required": ["n", "radius", "distance", "warn_s"],
-      "optional": ["cap_per_min", "target"],
+      "optional": ["cap_per_min", "target", "outfit", "sex"],
       "table": true
     },
     "noise": {

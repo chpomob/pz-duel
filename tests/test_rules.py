@@ -221,6 +221,37 @@ def units(fired) -> int:
     return fired.effects[0].params["n"]
 
 
+@pytest.mark.parametrize("enabled", [None, False, True])
+def test_vehicle_kill_score_combo_and_count_window(enabled):
+    table = make_table(rule("atom(zombie_kill).count(2).within(10s)"), modifiers={"combo": COMBO})
+    if enabled is not None:
+        table["count_vehicle_kills"] = enabled
+    scores = {"A": 0, "B": 0}
+    ev = RuleEvaluator(table, "A", scores)
+    vehicle = event()
+    vehicle["data"]["in_vehicle"] = True
+    assert ev.feed(vehicle, 1000) == []
+    assert bool(feed(ev, 2)) is bool(enabled)
+    expected = 2 if enabled else 1
+    assert scores == {"A": expected, "B": 0}
+    assert ev.combo_series == expected
+
+
+@pytest.mark.parametrize("value", ["Base.Pills", "Crowbar", ["Base.Axe"], None])
+def test_table_refuses_a_weapon_outside_the_selection(runtime, value):
+    table = make_table(rule("atom(zombie_kill)"))
+    table["start_weapon"] = value
+    with pytest.raises(rules.TableError, match="start_weapon"):
+        load_table(table, load_effects(), runtime["limits"])
+
+
+def test_table_rejects_non_boolean_vehicle_rule(runtime):
+    table = make_table(rule("atom(zombie_kill)"))
+    table["count_vehicle_kills"] = 1
+    with pytest.raises(rules.TableError, match="count_vehicle_kills"):
+        load_table(table, load_effects(), runtime["limits"])
+
+
 def test_count_within_consumes():
     when = "atom(zombie_kill).count(3).within(10s)"
     assert fired_at(evaluator(rule(when)), range(6)) == [2, 5]

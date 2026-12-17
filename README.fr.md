@@ -45,7 +45,7 @@ indépendante de cette idée, sans lien avec lui ; l'idée, elle, est la sienne.
 
 ## Pour les streamers
 
-[Guide de démarrage en une page](docs/demarrage.fr.md) · [Bêta Windows v0.1.0-beta.3](https://github.com/chpomob/pz-duel/releases/tag/v0.1.0-beta.3)
+[Guide de démarrage en une page](docs/demarrage.fr.md) · [Bêta Windows v0.1.0-beta.4](https://github.com/chpomob/pz-duel/releases/tag/v0.1.0-beta.4)
 
 Préparez le duel hors antenne. Activez **Streamer mode** et vérifiez le voyant vert avant de
 capturer cette page. La vue remplace les pseudos par A et B et masque les accès, QR codes, chemins,
@@ -72,9 +72,9 @@ bruts sont exclus. Le bouton n’envoie rien. Relisez le fichier avant de le par
 Aucun terminal n'est nécessaire. Les deux joueurs ont besoin de Project Zomboid **42.23.0 ou plus récent**
 sur Steam, sous Windows. Utilisez la même version du jeu sur les deux postes.
 
-**Pour passer de la bêta 1 à la bêta 3**, fermez le jeu et l’ancien PZ Duel. Ouvrez la bêta 3, cliquez sur
-**Install mod** dans **Setup**, puis envoyez une nouvelle invitation. La bêta 3 utilise
-le stockage par mod de PZ 42.23. Les anciens fichiers de transport peuvent rester dans `Zomboid/Lua`.
+**Pour passer à la bêta 4**, fermez le jeu et l’ancien PZ Duel. Ouvrez la bêta 4, cliquez sur
+**Install mod** dans **Setup** si le bouton apparaît, puis envoyez une nouvelle invitation.
+La mise à jour de DuelCore est nécessaire pour les armes de départ et les kills en véhicule.
 
 L'hôte fait tourner les deux serveurs et a besoin d'environ 6 Go de RAM disponible. Rien d'autre à
 installer : PZ Duel lance les deux serveurs avec le JRE que le jeu embarque (`jre64\bin\java.exe`) et se
@@ -496,19 +496,29 @@ de l'invité : quiconque l'a peut entrer. Envoyez-le à votre adversaire seul, e
 ne connaît aucun réglage : elle lit le catalogue servi par `GET /api/settings` (`?preset=` en donne
 les défauts de ce preset), et `Valeurs par défaut` les remet.
 
-- **Monde** : population de base (`Zombies`, 1 Hardcore … 6 Aucun, défaut 3 *Élevé* ; écrit aussi
+- **Monde** : population de base (`Zombies`, 1 Hardcore … 6 Aucun, défaut 5 *Faible*, avec
   les multiplicateurs de `ZombieConfig`, ceux que lit un serveur dédié), vision, ouïe, force,
   résistance (défaut *Normaux*), intelligence, mémoire des zombies, infection (inchangée : sang et
   salive), heure de départ (9 h), mois de départ (juillet), durée du jour (4 h, de 15 min à 4 h), et **Monde neuf**
   (coché par défaut).
-- **Règles** : zombies par kill (10, jusqu'à 30), type de zombie envoyé (*Aléatoire* par défaut), % de
-  sprinters (1), distance des pops (12–20 cases), agressivité (0,6), espacement (4), préavis (6 s),
+- **Règles** : zombies par kill (10, jusqu'à 30), type de zombie envoyé (*Policier* par défaut),
+  sprinters (3 %), distance des pops (12–20 cases), agressivité (0,6), espacement (4), préavis (6 s),
   caisse de soin sur blessure (oui), durée du match (25 min).
+- **Arme de départ** (`start_weapon`) est réglée sur *Aucune* par défaut. Choisissez un pied de
+  biche, une batte de baseball, un couteau de chasse, un marteau, une hachette, une hache, une
+  matraque de police ou une machette. Chaque joueur trouve la même arme au sol à ses pieds dès
+  son arrivée, avant le décompte. Une reconnexion ou un redémarrage du serveur pendant le duel
+  ne donne pas de deuxième arme.
+- **Compter les kills en véhicule** (`count_vehicle_kills`) est décoché par défaut. Si le joueur
+  est conducteur ou passager à la mort du zombie, le kill ne rapporte aucun point, ne déclenche
+  aucune vague et ne fait pas progresser les combos. Cochez la case pour compter ces kills
+  normalement, écrasements et tirs compris.
 - **Type de zombie envoyé** (`zombie_outfit`) : une liste d'uniformes pour les zombies envoyés chez
   l'adversaire — combinaisons colorées (rose, bleue, verte, turquoise, noire), combinaison hazmat,
   détenu, pompier, policier, médecin, infirmière, gardien de prison, puis les déguisements de
-  strip-teaseuse (le dernier, *nue*, est libellé « déconseillé en stream »). *Aléatoire* garde le
-  tirage du jeu, exactement comme avant. Les sprinters portent le même uniforme. La valeur doit être
+  strip-teaseuse (le dernier, *nue*, est libellé « déconseillé en stream »). Le choix vaut pour la
+  première cible, les vagues normales, les sprinters et les hordes. Si la tenue *Policier* manque au
+  registre du jeu, *Aléatoire* devient le choix par défaut et le jeu tire la tenue. La valeur doit être
   exactement une de la liste : toute autre refuse le départ, et le message donne la clé et la liste
   acceptée. Le nom demandé est écrit dans chaque commande de pop du journal (`outfit`). Un nom
   d'uniforme que le jeu installé ne connaît pas ne lève **aucune erreur** : les zombies sortent
@@ -659,10 +669,10 @@ mondes). Ne le lancez pas pendant un duel : le préflight refuserait les ports.
 
 C'est la seule preuve des points ci-dessus. Elle demande deux personnes, l'hôte sur A et l'invité
 sur B, et le preset **Duel rapide** (`zombie_kill`, `damage_taken`, `spawn_pop` à 12-20 cases, là
-où le premier duel réel les a vus ; un zombie sur 100 envoyés chez un camp est un sprinter, à la
-place d'un zombie ordinaire : le 100e, le 200e…, réglé par `sprinter_percent`). Une journée de jeu
-dure 240 min (`day_length` 7) et le duel commence à 9 h : 25 min de partie font environ 2 h 30 en
-jeu, de jour.
+où le premier duel réel les a vus). Par défaut, les vagues portent la tenue de policier. Sur 100
+zombies envoyés à chaque camp, les 34e, 67e et 100e sont des sprinters (`sprinter_percent` à 3).
+Une journée de jeu dure 240 min (`day_length` 7) et le duel commence à 9 h. Les 25 min de partie
+correspondent à environ 2 h 30 en jeu, de jour.
 
 1. Lancer en `--mode real`, durée courte, connecter les deux joueurs. Noter si l'invité entre avec le
    mod copié, et si un invité sans le mod est refusé.

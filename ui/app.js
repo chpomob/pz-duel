@@ -148,7 +148,7 @@ async function refreshSetup() {
     setup = null;
   }
   // P9F25: the outfits on offer are read in the game folder this check just measured. The
-  // catalogue is fetched after it, and the draft keeps its values: the service refuses one that left.
+  // catalogue is fetched after it so an untouched choice follows the detected game folder.
   if (setup && setup.measured) await loadCatalog(draft ? draft.preset : null);
   render();
 }
@@ -280,6 +280,15 @@ async function loadCatalog(presetId) {
     if (request !== catalogRequest) return;
     if (!res || !Array.isArray(res.fields) || (presetId && res.preset !== presetId)) {
       throw new Error('Invalid settings catalogue');
+    }
+    if (draft && draft.settingsPreset === res.preset && catalog?.preset === res.preset) {
+      // A game folder discovered after boot may offer a different default outfit.
+      const previous = catalogDefaults();
+      for (const f of res.fields) {
+        if (f.type === 'choice' && draft.settings[f.key] === previous[f.key]) {
+          draft.settings[f.key] = f.defaut;
+        }
+      }
     }
     catalog = res;
     if (draft && draft.settingsPreset !== res.preset) {

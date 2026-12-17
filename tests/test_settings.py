@@ -15,6 +15,7 @@ import pytest
 
 import test_snapshots
 from doubles.fake_mod import FakeMod
+from doubles.outfits import outfit_registry  # noqa: F401
 from test_contract import (  # noqa: F401
     BUILD,
     HOOK,
@@ -41,7 +42,7 @@ from service.servers import read_sandbox, write_sandbox
 
 PRESET = "duel_rapide"
 SPEC_DEFAULTS = {
-    "Zombies": 3,
+    "Zombies": 5,
     "ZombieLore.Sight": 2,
     "ZombieLore.Hearing": 2,
     "ZombieLore.Strength": 2,
@@ -53,10 +54,12 @@ SPEC_DEFAULTS = {
     "StartMonth": 7,
     "DayLength": 7,
     "monde_neuf": True,
+    "start_weapon": "none",
+    "count_vehicle_kills": False,
     "zombies_par_kill": 10,
-    "zombie_outfit": "random",
+    "zombie_outfit": "Police",
     "zombie_sex": "auto",
-    "sprinter_percent": 1,
+    "sprinter_percent": 3,
     "pop_distance": [12, 20],
     "aggro": 0.6,
     "spacing": 4,
@@ -65,8 +68,9 @@ SPEC_DEFAULTS = {
     "duration_s": 1500,
 }
 SPEC_SUMMARY = (
-    "Élevé (3) · vision 2 · ouïe 2 · zombies normaux · 10 z par kill · 1 % sprinter "
-    "· pops à 12–20 cases · monde neuf · 25 min"
+    "Faible (5) · vision 2 · ouïe 2 · zombies normaux · 10 z par kill · "
+    "Kills en véhicule exclus · 3 % sprinter "
+    "· pops à 12–20 cases · uniforme : Policier · monde neuf · 25 min"
 )
 LOCKED = ("ZombieLore.Speed", "ZombieLore.SprinterPercentage")
 # Le `SandboxVars` du double, avec les clés que PZ 42 écrit : `Speed` et `SprinterPercentage`
@@ -131,6 +135,60 @@ def test_catalog_is_served_by_the_api():
     assert {f["key"]: f["defaut"] for f in demo["fields"]}["zombies_par_kill"] == 2
 
 
+@pytest.mark.parametrize("preset_id", ["demo", "duel_rapide", "hardcore", "pression"])
+def test_vehicle_kills_are_opt_in_for_each_preset(preset_id):
+    engine = Engine("mock")
+    preset = engine.preset(preset_id)
+    key = "count_vehicle_kills"
+    fields = engine.settings_catalog(preset_id)["fields"]
+    field = next(f for f in fields if f["key"] == key)
+    assert (field["group"], field["type"]) == ("regles", "bool")
+    assert field["defaut"] is False
+    for changes, expected in (({}, False), ({key: True}, True)):
+        table, settings = engine._settled_table({"settings": changes}, preset)
+        assert table[key] is settings[key] is expected
+        assert key not in world_settings.sandbox_values(settings)
+
+
+@pytest.mark.parametrize("preset_id", ["demo", "duel_rapide", "hardcore", "pression"])
+def test_default_population_sprinters_and_outfit(preset_id):
+    engine = Engine("mock")
+    fields = engine.settings_catalog(preset_id)["fields"]
+    form = {f["key"]: f["defaut"] for f in fields}
+    assert (form["Zombies"], form["sprinter_percent"], form["zombie_outfit"]) == (5, 3, "Police")
+    table, settings = engine._settled_table({"settings": {}}, engine.preset(preset_id))
+    assert settings == form
+    assert (table["sprinter_percent"], table["outfit"]) == (3, "Police")
+
+
+@pytest.mark.parametrize("preset_id", ["demo", "duel_rapide", "hardcore", "pression"])
+def test_start_weapon_choices_are_optional_and_sealed(preset_id):
+    engine = Engine("mock")
+    preset = engine.preset(preset_id)
+    fields = engine.settings_catalog(preset_id)["fields"]
+    field = next(f for f in fields if f["key"] == "start_weapon")
+    assert (field["group"], field["type"], field["defaut"]) == ("regles", "choice", "none")
+    choices = {c["value"]: c["label"] for c in field["choices"]}
+    assert choices == {
+        "none": "Aucune", "Base.Crowbar": "Pied de biche",
+        "Base.BaseballBat": "Batte de baseball", "Base.HuntingKnife": "Couteau de chasse",
+        "Base.Hammer": "Marteau", "Base.HandAxe": "Hachette", "Base.Axe": "Hache",
+        "Base.Nightstick": "Matraque de police", "Base.Machete": "Machette",
+    }
+    default, _ = engine._settled_table({"settings": {}}, preset)
+    assert "start_weapon" not in default
+    for weapon, label in choices.items():
+        table, settings = engine._settled_table({"settings": {"start_weapon": weapon}}, preset)
+        assert "start_weapon" not in world_settings.sandbox_values(settings)
+        if weapon == "none":
+            assert table == default
+        else:
+            assert table["start_weapon"] == weapon
+            assert label in world_settings.summary(settings)
+            assert label in " ".join(table["summary"])
+            assert engine_module.rules_hash(table) != engine_module.rules_hash(default)
+
+
 def test_page_names_no_setting():
     """Aucun nombre ni aucune clé de réglage dans la page. Mutation : l'ancien sélecteur de durée."""
     page = (Path(__file__).parent.parent / "ui" / "app.js").read_text(encoding="utf-8")
@@ -156,6 +214,9 @@ def test_page_names_no_setting():
         ({"duration_s": 299}, ["duration_s", "borne min 300", "299"]),
         ({"DayLength": 8}, ["DayLength", "borne max 7", "8"]),
         ({"StartTime": 0}, ["StartTime", "borne min 1", "0"]),
+        ({"start_weapon": "Base.Pills"}, ["start_weapon", "Base.Crowbar"]),
+        ({"start_weapon": None}, ["start_weapon", "none"]),
+        ({"count_vehicle_kills": 1}, ["count_vehicle_kills", "vrai ou faux"]),
         ({"monde_neuf": "oui"}, ["monde_neuf", "'oui'"]),
         ({"warn_s": 6.5}, ["warn_s", "entier", "6.5"]),
         ({"inconnu": 1}, ["inconnu"]),
@@ -298,13 +359,15 @@ def test_summary_matches_the_settings():
     engine = Engine("mock")
     assert engine.settings_catalog()["summary"] == SPEC_SUMMARY
     settings = {"Zombies": 4, "ZombieLore.Toughness": 3, "zombies_par_kill": 20,
-                "sprinter_percent": 0, "pop_distance": [10, 40], "monde_neuf": False,
-                "duration_s": 600, "ZombieLore.Sight": 1}
+                "count_vehicle_kills": True, "sprinter_percent": 0, "pop_distance": [10, 40],
+                "monde_neuf": False, "duration_s": 600, "ZombieLore.Sight": 1,
+                "zombie_outfit": "random"}
     ok, message = engine.action("start", {"preset": PRESET, "settings": settings})
     assert ok, message
     engine._stop.set()
     assert engine.snapshot()["config"]["settings_summary"] == (
-        "Normal (4) · vision 1 · ouïe 2 · zombies fragiles · 20 z par kill · 0 % sprinter "
+        "Normal (4) · vision 1 · ouïe 2 · zombies fragiles · 20 z par kill · "
+        "Kills en véhicule comptés · 0 % sprinter "
         "· pops à 10–40 cases · monde gardé · 10 min"
     )
 
@@ -346,8 +409,11 @@ class SettledLobby(Lobby):
 
 
 @pytest.fixture
-def full_sandbox(engine_rig, monkeypatch):
+def full_sandbox(engine_rig, monkeypatch, outfit_registry):
     """Le double crée un `SandboxVars` qui porte les clés réglées, comme PZ 42."""
+    registry = engine_rig.pz_dir / "media" / "clothing" / "clothing.xml"
+    registry.parent.mkdir(parents=True, exist_ok=True)
+    registry.write_bytes(outfit_registry.read_bytes())
     monkeypatch.setattr(test_snapshots, "ENGINE_SANDBOX", FULL_SANDBOX)
     engine_rig.sandbox_file.write_text(sandbox_text(), encoding="utf-8")
     for side in SIDES:
@@ -375,7 +441,9 @@ def test_new_world_erases_then_journals(full_sandbox):
         (snapshots / f"duel{side}" / "world" / "chunk.bin").write_bytes(b"old snapshot")
         (snapshots / f"duel{side}" / f"duel{side}.db").write_bytes(b"old db")
 
-    lobby = SettledLobby(rig, {"monde_neuf": True, "zombies_par_kill": 12})
+    lobby = SettledLobby(rig, {
+        "monde_neuf": True, "zombies_par_kill": 12, "count_vehicle_kills": True,
+    })
 
     records = lobby.rig.journal(lobby.match_id)
     reset = next(r for r in records if r["type"] == "world_reset")["data"]
@@ -396,7 +464,10 @@ def test_new_world_erases_then_journals(full_sandbox):
 
     start = next(r for r in records if r["type"] == "match_start")["data"]
     assert not Path(reset["backup"]).exists()
+    for mod in lobby.mods.values():
+        assert "start_weapon" not in json.loads(mod.session_path.read_bytes())
     assert start["settings"]["zombies_par_kill"] == 12
+    assert start["preset"]["count_vehicle_kills"] is start["settings"]["count_vehicle_kills"] is True
     assert start["settings"]["monde_neuf"] is True
     kill = next(rule for rule in start["preset"]["rules"] if rule["id"] == "kill_baseline")
     assert kill["effects"][0]["n"] == 12
@@ -404,8 +475,9 @@ def test_new_world_erases_then_journals(full_sandbox):
     for side in SIDES:
         text = sandbox_of(rig, side)
         assert "    Speed = 4,\n" in text and "    SprinterPercentage = 0,\n" in text
-        assert "    Toughness = 2,\n" in text and "\nZombies = 3,\n" in text
-        assert "    PopulationMultiplier = 1.2,\n" in text
+        assert "    Toughness = 2,\n" in text and "\nZombies = 5,\n" in text
+        assert "    PopulationMultiplier = 0.15,\n" in text
+        assert "    PopulationStartMultiplier = 0.5,\n" in text
         assert "\nStartTime = 2,\n" in text and text.startswith("DayLength = 7,\n")
 
 
@@ -429,10 +501,21 @@ def test_kept_world_is_left_alone(full_sandbox):
 def test_settled_table_passes_the_seal_at_countdown(full_sandbox):
     """Le recontrôle du preset refait la table réglée. Mutation : relire le fichier brut
     dans `_rules_refusal` donne « preset modifié » au décompte."""
-    lobby = SettledLobby(full_sandbox, {"monde_neuf": False, "zombies_par_kill": 30})
+    lobby = SettledLobby(full_sandbox, {
+        "monde_neuf": False, "zombies_par_kill": 30, "start_weapon": "Base.HuntingKnife",
+    })
+    for mod in lobby.mods.values():
+        session = json.loads(mod.session_path.read_bytes())
+        assert session["start_weapon"] == "Base.HuntingKnife"
+    [start] = lobby.records("match_start")
+    assert start["data"]["settings"]["start_weapon"] == "Base.HuntingKnife"
+    assert start["data"]["preset"]["start_weapon"] == "Base.HuntingKnife"
     lobby.join_and_resolve()
     state = full_sandbox.wait("error", "countdown")
     assert state["phase"] == "countdown", state["error"]
+    probes = [r["data"]["command"] for r in lobby.records("command")
+              if r["data"]["command"]["kind"] == "probe_spawn"]
+    assert [cmd["outfit"] for cmd in probes] == ["Police", "Police"]
 
 
 def test_failed_world_creation_keeps_previous_files(full_sandbox, monkeypatch):

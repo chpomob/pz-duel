@@ -288,7 +288,9 @@ class CommandChannel:
             del self._awaiting_ack[seq]
         return [Anomaly(ACK_TIMEOUT, self.side, {"seq": seq}) for seq in expired]
 
-    def write_session(self, match: str, boot: int, cmd_floor: int) -> None:
+    def write_session(
+        self, match: str, boot: int, cmd_floor: int, *, start_weapon: str | None = None
+    ) -> None:
         """Remplace `session` d'un bloc et fait de `boot` le `boot` courant.
 
         Le mod ne traite aucune commande sur une session illisible : le contenu est
@@ -302,6 +304,8 @@ class CommandChannel:
             "boot": boot,
             "cmd_floor": cmd_floor,
         }
+        if start_weapon is not None:
+            session["start_weapon"] = start_weapon
         parse_session(session)
         temporary = self.session_path.with_name(self.session_path.name + ".tmp")
         try:

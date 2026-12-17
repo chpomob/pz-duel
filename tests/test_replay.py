@@ -634,6 +634,26 @@ def test_fixture_is_the_script_output(tmp_path, name):
     assert path.read_bytes() == fixture(name).read_bytes()
 
 
+@pytest.mark.parametrize("enabled", [False, True])
+def test_vehicle_kill_replays_with_the_match_rule(tmp_path, enabled):
+    table = json.loads(PRESET_PATH.read_text("utf-8"))
+    table["count_vehicle_kills"] = enabled
+    flow = Flow(tmp_path, table, load_runtime(), load_effects(), duration_s=5)
+    flow.start()
+    flow.send(0.25, data={"in_vehicle": True, "origin": "duel"})
+    flow.send(0.5, data={"in_vehicle": False, "origin": "world"})
+    flow.to(flow.duration_s)
+    flow.close()
+
+    records = records_of(flow.journal.path)
+    assert len(of_type(records, "event")) == 2
+    expected = 2 if enabled else 1
+    for lines in (records, replay.replay_records(records)):
+        [end] = of_type(lines, "match_end")
+        assert end["data"]["score"] == {"A": expected, "B": 0}
+        assert len(of_type(lines, "command")) == expected
+
+
 def test_replay_matches_and_detects_tamper(tmp_path, capsys):
     records = records_of(fixture("replay_1000"))
     events = of_type(records, "event")

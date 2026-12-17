@@ -13,6 +13,7 @@
     {"id": "builder_payoff", "when": "atom(build).count(3).within(120s).then(atom(zombie_kill), within=30s)", "effects": [{"kind": "horde_area", "n": 25, "radius": 20, "distance": [50, 80], "warn_s": 12}]},
     {"id": "hurt_supply", "when": "atom(damage_taken)", "effects": [{"kind": "supply_drop", "distance": [25, 40], "warn_s": 3, "items": [{"item": "Base.Bandage", "count": 2}, {"item": "Base.Disinfectant", "count": 1}], "target": "self"}]}
   ],
+  "sprinter_percent": 3,
   "spacing": 4,
   "aggro": 0.6,
   "modifiers": {
@@ -24,6 +25,7 @@
   "disconnect_grace_s": 120,
   "summary": [
     "1 zombie tué → 2 zombies chez l'adversaire (max 60/min)",
+    "3 % de sprinters dans les vagues par kill",
     "3 kills en 10 s → 1 rôdeur rapide en plus",
     "3 constructions puis 1 kill en 30 s → horde de 25 dans un rayon de 20",
     "10 kills en 60 s sans être touché → pluie de 90 s",
