@@ -214,7 +214,7 @@ def test_version_of_the_binary_exits_zero_through_the_entry(tmp_path):
 
     done = subprocess.run(
         [sys.executable, "-c", script],
-        env=env,
+        env={**env, "PYTHONIOENCODING": "utf-8"},
         capture_output=True,
         encoding="utf-8",
         timeout=TIMEOUT_S,
@@ -293,6 +293,7 @@ def test_version_from_the_sources_says_dev():
     done = subprocess.run(
         [sys.executable, "-m", "service.main", "--version"],
         cwd=REPO,
+        env={**os.environ, "PYTHONIOENCODING": "utf-8"},
         capture_output=True,
         encoding="utf-8",
         timeout=TIMEOUT_S,

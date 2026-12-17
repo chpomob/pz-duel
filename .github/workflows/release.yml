@@ -4,6 +4,10 @@ on:
   push:
     tags: ["v*"]
 
+# Même délai que dans tests.yml pour attendre les processus sur les runners partagés.
+env:
+  PZDUEL_TEST_WAIT_S: "60"
+
 # Lecture seule pour tout le workflow : les suites n'écrivent rien, quels que soient les droits par
 # défaut du dépôt. Seul le job qui crée la release reçoit `contents: write`, et rien d'autre.
 permissions:

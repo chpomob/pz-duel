@@ -21,7 +21,7 @@ from doubles import waiting
 from doubles.waiting import DEFAULT_WAIT_S, WAIT_ENV, wait_budget_s, wait_until
 
 REPO = Path(__file__).resolve().parent.parent
-TESTS_YML = REPO / ".github" / "workflows" / "tests.yml"
+WORKFLOWS = REPO / ".github" / "workflows"
 CI_WAIT_S = 60.0
 # Les fichiers qui prennent `WAIT_S` à la source : la valeur lue doit y arriver telle quelle.
 WAITING_FILES = (
@@ -82,7 +82,7 @@ def test_every_waiting_file_takes_its_budget_from_the_environment():
         "seen['doubles.waiting'] = waiting.WAIT_S\n"
         "print(json.dumps(seen))\n"
     )
-    env = {**os.environ, WAIT_ENV: "42.5"}
+    env = {**os.environ, WAIT_ENV: "42.5", "PYTHONIOENCODING": "utf-8"}
     done = subprocess.run(
         [sys.executable, "-c", program],
         cwd=REPO,
@@ -97,9 +97,12 @@ def test_every_waiting_file_takes_its_budget_from_the_environment():
     assert seen == {name: 42.5 for name in [*WAITING_FILES, "doubles.waiting"]}
 
 
-def test_ci_gives_every_job_sixty_seconds():
-    """Au niveau du workflow, la variable vaut pour tous les jobs de `tests.yml`."""
-    workflow = yaml.safe_load(TESTS_YML.read_text(encoding="utf-8"))
-    assert float(workflow["env"][WAIT_ENV]) == CI_WAIT_S
+@pytest.mark.parametrize("filename", ["tests.yml", "release.yml"])
+def test_ci_gives_every_job_sixty_seconds(filename):
+    """Les tests de branche et de publication ont la même attente sur les runners partagés."""
+    workflow = yaml.safe_load((WORKFLOWS / filename).read_text(encoding="utf-8"))
+    assert float(workflow.get("env", {}).get(WAIT_ENV, 0)) == CI_WAIT_S
     for name, job in workflow["jobs"].items():
         assert WAIT_ENV not in job.get("env", {}), f"{name} redéfinit le budget"
+        for step in job.get("steps", []):
+            assert WAIT_ENV not in step.get("env", {}), f"une étape de {name} redéfinit le budget"
