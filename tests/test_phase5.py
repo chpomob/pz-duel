@@ -28,7 +28,7 @@ from test_phase4 import (  # noqa: F401
     start_records, start_timing,
 )
 from test_share import (  # noqa: F401
-    port_of, raw, ready_body, split_answer, start_json, start_request, start_share,
+    handle_start_bytes, port_of, ready_body, split_answer, start_http, start_json, start_request, start_share,
 )
 
 
@@ -470,9 +470,9 @@ def test_p7_http_exact_selected_fields_and_types(start_share, contract, side, me
     ("GET", "start", "start_status"), ("POST", "ready", "submit_ready"),
 ])
 def test_p7_invalid_http_contract_never_calls_engine(
-    start_share, monkeypatch, selection, side, phase, method, suffix, operation,
+    start_http, monkeypatch, selection, side, phase, method, suffix, operation,
 ):
-    engine, mono, match = start_share
+    engine, mono, match = start_http
     if phase == "arrival":
         lobby = engine.state.start.lobby_id
         engine.submit_ready("A", lobby)
@@ -491,12 +491,11 @@ def test_p7_invalid_http_contract_never_calls_engine(
 
     monkeypatch.setattr(engine, operation, watched)
     token = engine._share_token_a if side == "A" else engine._share_token
-    listener = engine._share_a if side == "A" else engine._share
     body = json.dumps(ready_body(engine, side)).encode() if method == "POST" else b""
     head = (f"{method} /{token}/{suffix} HTTP/1.1\r\nHost: x\r\n"
             f"X-PZDuel-Start-Contract: {selection}\r\n"
             f"Content-Type: application/json\r\nContent-Length: {len(body)}\r\n\r\n").encode()
-    answer = raw(port_of(listener), head + body)
+    answer = handle_start_bytes(engine, side, head + body)
     code, headers, response = split_answer(answer)
     assert code == 400
     assert b"Cache-Control: no-store" in headers and b"Content-Type: application/json" in headers

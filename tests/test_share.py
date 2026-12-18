@@ -2,31 +2,36 @@
 
 from __future__ import annotations
 
-import http.client
 import base64
+import errno
 import hashlib
-import itertools
+import http.client
 import inspect
+import io
+import itertools
 import json
 import logging
+import random
 import re
 import socket
 import threading
 import time
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 from urllib.parse import urlsplit
 
 import pytest
 
 from doubles.launcher_check import CODE_REFUSED
-from doubles.waiting import WAIT_S
+from doubles.waiting import WAIT_S, wait_until
 from test_contract import Lobby
 from test_guest_launcher import run_embedded_check
 from test_match import Duel, launcher_checked  # noqa: F401
 from test_modes import FastClock, settle, wait_phase
 from test_preflight import free_ports
-from test_snapshots import PLAYER_PASSWORD, engine_rig, free_port  # noqa: F401
+from test_snapshots import PLAYER_PASSWORD, engine_rig  # noqa: F401
 from service import engine as engine_module
 from service.api import CONNECTIONS_MAX, LAUNCHER_NAME, make_server
 from service.http_kit import REQUEST_READ_S, claim_address, turned_away
@@ -107,22 +112,31 @@ OTHER_LOOPBACK = "127.0.0.2"
 OTHER_METHODS = ("POST", "PUT", "DELETE", "HEAD", "OPTIONS", "PATCH", "TRACE", "CONNECT", "FOO")
 
 
-@pytest.fixture(autouse=True)
-def free_share_port(runtime):
-    """Réserve le couple arbitre : un port B libre ne garantit pas que B + 1 l'est."""
-    for _ in range(100):
+def share_port_pair():
+    """Probe the same wildcard addresses as the two listeners.
+
+    Keep both ports outside the default dynamic client ranges of Linux and
+    Windows. Never retry a failed HTTP request or a failure of the engine.
+    """
+    for port in random.SystemRandom().sample(range(20000, 30000, 2), 100):
         with socket.socket() as port_b, socket.socket() as port_a:
-            port_b.bind(("", 0))
-            port = port_b.getsockname()[1]
-            if port == 65535:
-                continue
+            claim_address(port_b)
+            claim_address(port_a)
             try:
-                port_a.bind(("", port + 1))
-            except OSError:
+                port_b.bind(("", port))
+                port_a.bind(("", port + engine_module.SIDE_A_SHARE_OFFSET))
+            except OSError as exc:
+                if exc.errno != errno.EADDRINUSE and getattr(exc, "winerror", None) not in (10013, 10048):
+                    raise
                 continue
-            runtime["share_port"] = port
-            return
+            return port
     pytest.fail("aucun couple de ports de partage disponible")
+
+
+@pytest.fixture(autouse=True)
+def free_share_port(runtime, request):
+    if "engine_rig" in request.fixturenames or "mock_lobby" in request.fixturenames:
+        runtime["share_port"] = share_port_pair()
 
 
 def detect(monkeypatch, address: str) -> list[str]:
@@ -1060,8 +1074,7 @@ class StubEngine:
 def stub_share():
     """Écouteur seul, sur un moteur factice. AC40 mesure la limite globale : un pair la remplit."""
     engine = StubEngine()
-    port = free_port(socket.SOCK_STREAM)
-    share = ShareServer(engine, STUB_TOKEN, port, POLL_S, peer_max=CONNECTIONS_MAX)
+    share = ShareServer(engine, STUB_TOKEN, 0, POLL_S, peer_max=CONNECTIONS_MAX)
     yield share, engine
     share.close()
 
@@ -1070,9 +1083,10 @@ def port_of(share: ShareServer) -> int:
     return share._httpd.server_address[1]
 
 
-def raw(port: int, data: bytes) -> bytes:
+def raw(port: int, data: bytes, *, source: str | None = None) -> bytes:
     """Rend tout ce que le serveur répond à `data`, jusqu'à ce qu'il ferme."""
-    with socket.create_connection((LOOPBACK, port), timeout=WAIT_S) as conn:
+    address = (source, 0) if source else None
+    with socket.create_connection((LOOPBACK, port), timeout=WAIT_S, source_address=address) as conn:
         conn.sendall(data)
         answer = b""
         while chunk := conn.recv(1 << 16):
@@ -1209,8 +1223,7 @@ def test_binding_asks_no_name_resolution(monkeypatch):
         raise AssertionError("résolution de nom à la liaison")
 
     monkeypatch.setattr(socket, "getfqdn", refuse)
-    port = free_port(socket.SOCK_STREAM)
-    ShareServer(StubEngine(), STUB_TOKEN, port, POLL_S, peer_max=PEER_MAX).close()
+    ShareServer(StubEngine(), STUB_TOKEN, 0, POLL_S, peer_max=PEER_MAX).close()
 
 
 # -- AC39 --------------------------------------------------------------------
@@ -1473,21 +1486,12 @@ def test_ac40_status_change_before_the_lobby_keeps_the_listener(lobby):
 def test_ac40_connections_are_capped(stub_share):
     share, engine = stub_share
     port = port_of(share)
-    held = [socket.create_connection((LOOPBACK, port)) for _ in range(CONNECTIONS_MAX)]
-    slots = share._httpd._slots
-    deadline = time.monotonic() + WAIT_S
-    try:
-        while slots._value and time.monotonic() < deadline:
-            time.sleep(POLL_S)
-        assert slots._value == 0
-
-        assert split_answer(raw(port, get_line(STUB_PATH)))[0] == 503
+    with hold_connections(share, CONNECTIONS_MAX):
+        # A fresh address still has its entire peer budget. Only the global
+        # limit can reject this request.
+        answer = raw(port, get_line(STUB_PATH), source=OTHER_LOOPBACK)
+        assert answer == turned_away(CONNECTIONS_MAX)
         assert engine.calls == 0
-    finally:
-        for conn in held:
-            conn.close()
-    while slots._value < CONNECTIONS_MAX and time.monotonic() < deadline:
-        time.sleep(POLL_S)
     assert split_answer(raw(port, get_line(STUB_PATH)))[0] == 200
 
 
@@ -1495,25 +1499,36 @@ def test_ac40_connections_are_capped(stub_share):
 def peer_share():
     """Écouteur seul, au budget par pair livré dans `runtime.json`."""
     engine = StubEngine()
-    port = free_port(socket.SOCK_STREAM)
-    share = ShareServer(engine, STUB_TOKEN, port, POLL_S, peer_max=PEER_MAX)
+    share = ShareServer(engine, STUB_TOKEN, 0, POLL_S, peer_max=PEER_MAX)
     yield share, engine
     share.close()
 
 
-def hold(port: int, count: int, source: str = LOOPBACK) -> list[socket.socket]:
-    return [
-        socket.create_connection((LOOPBACK, port), timeout=WAIT_S, source_address=(source, 0))
-        for _ in range(count)
-    ]
-
-
 def wait_free_slots(share: ShareServer, free: int) -> None:
-    slots = share._httpd._slots
-    deadline = time.monotonic() + WAIT_S
-    while slots._value != free and time.monotonic() < deadline:
-        time.sleep(POLL_S)
-    assert slots._value == free
+    """Returning a global slot and releasing the per-address slot are separate steps."""
+    server = share._httpd
+
+    def snapshot():
+        with server._peers_lock:
+            return server._slots._value, dict(server._peers)
+
+    def ready():
+        available, peers = snapshot()
+        return available == free and sum(peers.values()) == server.connections_max - free
+
+    wait_until(ready, what=f"{free} free connections and matching per-address counts",
+               observe=snapshot)
+
+
+@contextmanager
+def hold_connections(share: ShareServer, count: int):
+    """Close even a partially opened batch, then check both budgets recover."""
+    with ExitStack() as stack:
+        for _ in range(count):
+            stack.enter_context(socket.create_connection((LOOPBACK, port_of(share)), timeout=WAIT_S))
+        wait_free_slots(share, CONNECTIONS_MAX - count)
+        yield
+    wait_free_slots(share, CONNECTIONS_MAX)
 
 
 def test_a1_shipped_peer_budget_leaves_room_for_the_guest():
@@ -1529,9 +1544,7 @@ def test_a1_one_peer_cannot_take_every_place(peer_share):
     """`PEER_MAX` connexions lentes d'une adresse : la suivante reçoit le refus de saturation."""
     share, engine = peer_share
     port = port_of(share)
-    held = hold(port, PEER_MAX)
-    try:
-        wait_free_slots(share, CONNECTIONS_MAX - PEER_MAX)
+    with hold_connections(share, PEER_MAX):
         refusal = raw(port, get_line(STUB_PATH))
         # Le même 503 JSON que la saturation de toutes les places, octet pour octet.
         assert refusal == turned_away(CONNECTIONS_MAX)
@@ -1542,10 +1555,6 @@ def test_a1_one_peer_cannot_take_every_place(peer_share):
         assert engine.calls == 0
         # Le refus n'a pris aucune place : les autres restent libres.
         assert share._httpd._slots._value == CONNECTIONS_MAX - PEER_MAX
-    finally:
-        for conn in held:
-            conn.close()
-    wait_free_slots(share, CONNECTIONS_MAX)
     assert share._httpd._peers == {}
     assert split_answer(raw(port, get_line(STUB_PATH)))[0] == 200
 
@@ -1553,9 +1562,7 @@ def test_a1_one_peer_cannot_take_every_place(peer_share):
 def test_a1_another_address_keeps_its_place(peer_share):
     share, engine = peer_share
     port = port_of(share)
-    held = hold(port, PEER_MAX)
-    try:
-        wait_free_slots(share, CONNECTIONS_MAX - PEER_MAX)
+    with hold_connections(share, PEER_MAX):
         assert split_answer(raw(port, get_line(STUB_PATH)))[0] == 503
         with socket.create_connection(
             (LOOPBACK, port), timeout=WAIT_S, source_address=(OTHER_LOOPBACK, 0)
@@ -1566,28 +1573,13 @@ def test_a1_another_address_keeps_its_place(peer_share):
                 answer += chunk
         assert split_answer(answer)[0] == 200
         assert engine.calls == 1
-    finally:
-        for conn in held:
-            conn.close()
 
 
 def test_a1_peer_budget_is_bounded_by_the_listener():
     for peer_max in (0, CONNECTIONS_MAX + 1):
         with pytest.raises(ValueError):
-            ShareServer(StubEngine(), STUB_TOKEN, free_port(socket.SOCK_STREAM), POLL_S,
+            ShareServer(StubEngine(), STUB_TOKEN, 0, POLL_S,
                         peer_max=peer_max)  # fmt: skip
-
-
-def fill_slots(share: ShareServer) -> list[socket.socket]:
-    """Prend toutes les places : la connexion suivante est refusée."""
-    port = port_of(share)
-    held = [socket.create_connection((LOOPBACK, port)) for _ in range(CONNECTIONS_MAX)]
-    slots = share._httpd._slots
-    deadline = time.monotonic() + WAIT_S
-    while slots._value and time.monotonic() < deadline:
-        time.sleep(POLL_S)
-    assert slots._value == 0
-    return held
 
 
 def test_ac40_request_sent_after_the_refusal_does_not_reset_it(stub_share, monkeypatch):
@@ -1599,8 +1591,7 @@ def test_ac40_request_sent_after_the_refusal_does_not_reset_it(stub_share, monke
     # Le budget réel est le test suivant : celui-ci ne doit pas dépendre d'un runner chargé.
     monkeypatch.setattr("service.http_kit.REFUSAL_DRAIN_S", WAIT_S)
     share, engine = stub_share
-    held = fill_slots(share)
-    try:
+    with hold_connections(share, CONNECTIONS_MAX):
         with socket.create_connection((LOOPBACK, port_of(share)), timeout=WAIT_S) as conn:
             assert conn.recv(1, socket.MSG_PEEK) == b"H"  # le refus est là, encore non lu
             time.sleep(LATE_REQUEST_S)
@@ -1610,9 +1601,6 @@ def test_ac40_request_sent_after_the_refusal_does_not_reset_it(stub_share, monke
             answer = b""
             while chunk := conn.recv(1 << 16):
                 answer += chunk
-    finally:
-        for conn in held:
-            conn.close()
 
     assert answer.startswith(b"HTTP/1.0 503 ")
     assert engine.calls == 0
@@ -1649,10 +1637,7 @@ def test_connection_accepted_before_closing_gets_a_refusal(stub_share):
     share, engine = stub_share
     with socket.create_connection((LOOPBACK, port_of(share)), timeout=WAIT_S) as conn:
         conn.sendall(b"GET ")
-        slots = share._httpd._slots
-        deadline = time.monotonic() + WAIT_S
-        while slots._value == CONNECTIONS_MAX and time.monotonic() < deadline:
-            time.sleep(POLL_S)
+        wait_free_slots(share, CONNECTIONS_MAX - 1)
         share.close()
         conn.sendall(get_line(STUB_PATH)[len(b"GET ") :])
         answer = b""
@@ -1678,8 +1663,7 @@ def test_close_is_idempotent(stub_share):
 
 def test_close_right_after_opening_does_not_hang():
     for _ in range(20):
-        port = free_port(socket.SOCK_STREAM)
-        share = ShareServer(StubEngine(), STUB_TOKEN, port, POLL_S, peer_max=PEER_MAX)
+        share = ShareServer(StubEngine(), STUB_TOKEN, 0, POLL_S, peer_max=PEER_MAX)
         closer = threading.Thread(target=share.close, daemon=True)
         closer.start()
         closer.join(WAIT_S)
@@ -2068,13 +2052,12 @@ def test_qr_holds_the_link_of_the_longest_host(lobby):
     assert len(text.encode("ascii")) <= qr_capacity(level, QR_VERSIONS)
 
 
-# P6: real HTTP handlers and coordinator, without game clients or external I/O.
-@pytest.fixture
-def start_share(runtime, tmp_path, request):
-    from types import SimpleNamespace
+# Both transports use the actual coordinator, journal and invitation authority.
+@contextmanager
+def start_lobby_context(runtime, tmp_path, timeout_s):
     from test_phase4 import CoordinatorMatch
 
-    runtime.update(go_timeout_s=getattr(request, "param", 12), go_poll_s=0.25, go_request_timeout_s=2)
+    runtime.update(go_timeout_s=timeout_s, go_poll_s=0.25, go_request_timeout_s=2)
     mono = SimpleNamespace(now=10.0)
     wall = SimpleNamespace(now=1000.0)
     engine = Engine("real", runtime=runtime, clock=lambda: wall.now, monotonic=lambda: mono.now)
@@ -2087,29 +2070,69 @@ def start_share(runtime, tmp_path, request):
     match.enter_phase("contract")
     match.enter_phase("lobby")
     engine._share_token, engine._share_token_a = STUB_TOKEN, "f" * 32
-    # Reserve both adjacent referee ports; a free B port alone says nothing about A.
-    for _ in range(100):
-        with socket.socket() as port_b, socket.socket() as port_a:
-            port_b.bind((LOOPBACK, 0))
-            port = port_b.getsockname()[1]
-            if port == 65535:
-                continue
-            try:
-                port_a.bind((LOOPBACK, port + 1))
-            except OSError:
-                continue
-        runtime["share_port"] = port
-        engine._open_share()
-        if engine._share is not None and engine._share_a is not None:
-            break
-        engine._close_share()
-        engine._share_token, engine._share_token_a = STUB_TOKEN, "f" * 32
-    assert engine._share is not None and engine._share_a is not None
     try:
         yield engine, mono, match
     finally:
         engine._close_share()
         match.close()
+
+
+@pytest.fixture
+def start_share(runtime, tmp_path, request):
+    """Real listeners for network, concurrency, launcher and lifecycle tests."""
+    runtime["share_port"] = share_port_pair()
+    with start_lobby_context(runtime, tmp_path, getattr(request, "param", 12)) as context:
+        engine, _, _ = context
+        engine._open_share()
+        assert engine._share is not None and engine._share_a is not None, engine.state.logs
+        yield context
+
+
+@pytest.fixture
+def start_http(runtime, tmp_path):
+    """Request parsing and state transitions need no listening port or thread."""
+    with start_lobby_context(runtime, tmp_path, 12) as context:
+        yield context
+
+
+def handle_start_bytes(engine, side, data):
+    """Run the actual ShareHandler on bytes, including duplicate or malformed headers."""
+    token = engine._share_token_a if side == "A" else engine._share_token
+    server = SimpleNamespace(
+        engine=engine_module._SideShare(engine, side), side=side,
+        lobby_id=engine.state.start.lobby_id, closed=threading.Event(),
+        start_routes={name: f"/{token}/{name}".encode() for name in ("ready", "start")},
+        route=f"/{token}/{LAUNCHER_NAME}".encode(),
+        request_timeout_s=engine.go_timing["go_request_timeout_s"],
+    )
+    incoming, outgoing = io.BytesIO(data), io.BytesIO()
+    connection = Mock(spec=socket.socket)
+    connection.makefile.return_value = io.BytesIO()
+    connection.recv_into.side_effect = incoming.readinto
+    connection.recv.side_effect = incoming.read
+    connection.sendall.side_effect = outgoing.write
+    ShareHandler(connection, (LOOPBACK, 0), server)
+    return outgoing.getvalue()
+
+
+@pytest.mark.parametrize("side", ["A", "B"])
+@pytest.mark.parametrize("method,contract,expected", [
+    ("GET", "2", 200), ("POST", "2", 200),
+    ("GET", "02", 400), ("POST", "2\r\nX-PZDuel-Start-Contract: 2", 400),
+])
+def test_start_handler_matches_tcp(start_share, side, method, contract, expected):
+    """The same frozen clock and idempotent readiness make the full response comparable."""
+    engine, _, _ = start_share
+    listener = engine._share_a if side == "A" else engine._share
+    token = engine._share_token_a if side == "A" else engine._share_token
+    suffix = "ready" if method == "POST" else "start"
+    body = json.dumps(ready_body(engine, side)).encode() if method == "POST" else b""
+    data = (f"{method} /{token}/{suffix} HTTP/1.1\r\nHost: x\r\n"
+            f"X-PZDuel-Start-Contract: {contract}\r\n"
+            f"Content-Type: application/json\r\nContent-Length: {len(body)}\r\n\r\n").encode() + body
+    wire = raw(port_of(listener), data)
+    assert split_answer(wire)[0] == expected
+    assert handle_start_bytes(engine, side, data) == wire
 
 
 def start_request(engine, side="B", method="GET", *, body=None, path=None, headers=None):
@@ -2138,7 +2161,9 @@ def contract_headers(request):
     return request.param
 
 
-def test_p6_concurrent_ready_and_status_are_side_bound_and_idempotent(start_share, contract_headers):
+def test_p6_concurrent_ready_and_status_are_side_bound_and_idempotent(
+    start_share, contract_headers, monkeypatch,
+):
     from concurrent.futures import ThreadPoolExecutor
     from test_phase4 import start_records
 
@@ -2146,15 +2171,35 @@ def test_p6_concurrent_ready_and_status_are_side_bound_and_idempotent(start_shar
     assert engine._share._httpd.request_timeout_s == 2
     assert engine.runtime["upnp"]["request_timeout_s"] == 3
     assert start_json(start_request(engine, headers=contract_headers))["go"] is None
-    for side in ("A", "B"):
-        with ThreadPoolExecutor(max_workers=4) as pool:
+    wait_free_slots(engine._share, CONNECTIONS_MAX)
+
+    # Prove four requests reach the server together, even on a fast runner.
+    # A client receiving its response does not imply its server thread has exited.
+    width = 4
+    admitted = threading.Barrier(width, timeout=WAIT_S)
+    handle = ShareHandler.handle_one_request
+
+    def synchronized(handler):
+        admitted.wait()
+        return handle(handler)
+
+    monkeypatch.setattr(ShareHandler, "handle_one_request", synchronized)
+
+    def burst(side, method):
+        body = ready_body(engine, side) if method == "POST" else None
+        listener = engine._share_a if side == "A" else engine._share
+        with ThreadPoolExecutor(max_workers=width) as pool:
             answers = list(pool.map(lambda _: start_request(
-                engine, side, "POST", body=ready_body(engine, side), headers=contract_headers), range(8)))
-        for answer in answers:
-            status = start_json(answer)
-            assert status["side"] == side and status["explicit_ready"] is True
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        statuses = list(pool.map(lambda _: start_json(start_request(engine, headers=contract_headers)), range(12)))
+                engine, side, method, body=body, headers=contract_headers), range(width)))
+        replies = [start_json(answer) for answer in answers]
+        wait_free_slots(listener, CONNECTIONS_MAX)
+        return replies
+
+    for side in ("A", "B"):
+        for _ in range(2):
+            for status in burst(side, "POST"):
+                assert status["side"] == side and status["explicit_ready"] is True
+    statuses = [status for _ in range(3) for status in burst("B", "GET")]
     go = engine.state.start.go
     assert go and {s["go"] for s in statuses} == {go}
     assert all(s["launch_authorized"] for s in statuses)
@@ -2291,8 +2336,8 @@ def test_p6_timeout_latch_late_readiness_and_arrival_renewal(start_share, side):
     ("Content-Length: 0", b"", 400),
     ("Content-Length: 23", b'{"side":"B","side":"A"}', 400),
 ])
-def test_p6_framing_and_json_are_checked_before_mutation(start_share, framing, body, code, contract_headers):
-    engine, _, _ = start_share
+def test_p6_framing_and_json_are_checked_before_mutation(start_http, framing, body, code, contract_headers):
+    engine, _, _ = start_http
     head = (f"POST /{STUB_TOKEN}/ready HTTP/1.1\r\nHost: x\r\n"
             f"Content-Type: application/json\r\n{framing}\r\n\r\n").encode()
     # Content-type cases supply their own type (and deliberately duplicated types).
@@ -2300,7 +2345,7 @@ def test_p6_framing_and_json_are_checked_before_mutation(start_share, framing, b
         head = head.replace(b"Content-Type: application/json\r\n", b"", 1)
     for name, value in contract_headers.items():
         head = head.replace(b"Host: x\r\n", f"Host: x\r\n{name}: {value}\r\n".encode())
-    answer = raw(port_of(engine._share), head + body)
+    answer = handle_start_bytes(engine, "B", head + body)
     status, headers, response = split_answer(answer)
     assert status == code
     assert b"Cache-Control: no-store" in headers
@@ -2314,14 +2359,14 @@ def test_p6_framing_and_json_are_checked_before_mutation(start_share, framing, b
     "application/json", "application/json; charset=utf-8", "application/json;charset=utf-8",
     'application/json; charset="utf-8"', 'Application/JSON; CHARSET="UTF-8"',
 ])
-def test_p6_equivalent_json_content_types_are_accepted(start_share, content_type, contract_headers):
-    engine, _, _ = start_share
+def test_p6_equivalent_json_content_types_are_accepted(start_http, content_type, contract_headers):
+    engine, _, _ = start_http
     body = json.dumps(ready_body(engine)).encode()
     head = (f"POST /{STUB_TOKEN}/ready HTTP/1.1\r\nHost: x\r\n"
             f"Content-Type: {content_type}\r\nContent-Length: {len(body)}\r\n\r\n").encode()
     for name, value in contract_headers.items():
         head = head.replace(b"Host: x\r\n", f"Host: x\r\n{name}: {value}\r\n".encode())
-    status, _, response = split_answer(raw(port_of(engine._share), head + body))
+    status, _, response = split_answer(handle_start_bytes(engine, "B", head + body))
     assert status == 200
     assert json.loads(response)["explicit_ready"] is True
 
@@ -2504,9 +2549,7 @@ def test_p6_start_routes_keep_the_peer_cap_and_leave_room_for_another_peer(
     engine, _, _ = start_share
     listener = engine._share
     port = port_of(listener)
-    held = hold(port, PEER_MAX)
-    try:
-        wait_free_slots(listener, CONNECTIONS_MAX - PEER_MAX)
+    with hold_connections(listener, PEER_MAX):
         head = get_line(f"/{STUB_TOKEN}/{suffix}", method)
         selection = "".join(f"{name}: {value}\r\n" for name, value in contract_headers.items()).encode()
         head = head[:-2] + selection + b"\r\n"
@@ -2522,10 +2565,6 @@ def test_p6_start_routes_keep_the_peer_cap_and_leave_room_for_another_peer(
                 answer += chunk
         assert split_answer(answer)[0] == 200
         assert b"Cache-Control: no-store" in answer
-    finally:
-        for conn in held:
-            conn.close()
-    wait_free_slots(listener, CONNECTIONS_MAX)
 
 
 def test_p6_start_transitions_and_refusals_never_log_submitted_secrets(start_share, caplog, capfd):
